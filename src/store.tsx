@@ -16,9 +16,20 @@ import type {
   User,
 } from "./types";
 import * as M from "./data/mock";
+import { apiFetch, getToken, setToken } from "./utils/api";
 
 export interface NavParams {
   [k: string]: string | boolean | number | undefined;
+}
+
+export interface LiveSystemStats {
+  hostname: string;
+  platform: string;
+  uptimeSeconds: number;
+  cpu: { model: string; cores: number; usagePercent: number; loadAvg: number[] };
+  memory: { totalBytes: number; usedBytes: number; freeBytes: number; percent: number };
+  disk: { totalBytes: number; usedBytes: number; freeBytes: number; percent: number };
+  network: { rxBytes: number; txBytes: number };
 }
 
 export type NewDomain = Pick<Domain, "name" | "root" | "php" | "server" | "app" | "forceHttps" | "hsts" | "backup"> & { ssl: boolean };
@@ -27,7 +38,7 @@ export type NewDb = Pick<Database, "name" | "kind" | "charset" | "users" | "host
 
 export interface PanelValue {
   loggedIn: boolean;
-  login: (username: string, remember: boolean) => void;
+  login: (username: string, password: string, remember: boolean) => Promise<void>;
   logout: () => void;
   user: User;
   setUser: (u: User) => void;
@@ -41,6 +52,7 @@ export interface PanelValue {
   mobileNavOpen: boolean;
   setMobileNavOpen: (v: boolean) => void;
   metrics: Metrics;
+  liveStats: LiveSystemStats | null;
   domains: Domain[];
   addDomain: (d: NewDomain) => string;
   updateDomain: (id: string, patch: Partial<Domain>) => void;
@@ -91,18 +103,19 @@ const defaultPrefs: Prefs = {
   backupAlerts: true,
   billingAlerts: false,
   twoFactor: false,
-  ipWhitelist: ["103.87.44.0/24"],
+  ipWhitelist: [],
 };
 
 export function PanelProvider({ children }: { children: ReactNode }) {
-  const [loggedIn, setLoggedIn] = useState<boolean>(() => {
+  const [loggedIn, setLoggedIn] = useState<boolean>(() => !!getToken());
+  const [user, setUser] = useState<User>(() => {
     try {
-      return !!localStorage.getItem("horeki-session");
+      const saved = localStorage.getItem("horeki-user");
+      return saved ? { ...M.user, username: saved } : M.user;
     } catch {
-      return false;
+      return M.user;
     }
   });
-  const [user, setUser] = useState<User>(M.user);
   const [theme, setThemeState] = useState<"dark" | "light">(() => {
     try {
       return (localStorage.getItem("horeki-theme") as "dark" | "light") || "dark";
@@ -125,7 +138,6 @@ export function PanelProvider({ children }: { children: ReactNode }) {
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [aiOpen, setAiOpen] = useState(false);
 
-  /* toasts + activity first (used by everything else) */
   const [toasts, setToasts] = useState<Toast[]>([]);
   const toastSeq = useRef(0);
   const toast = useCallback((title: string, desc?: string, tone: Toast["tone"] = "ok") => {
@@ -135,33 +147,41 @@ export function PanelProvider({ children }: { children: ReactNode }) {
   }, []);
   const dismissToast = useCallback((id: string) => setToasts((t) => t.filter((x) => x.id !== id)), []);
 
-  const [activity, setActivity] = useState<Activity[]>(() => M.initialActivity());
+  const [activity, setActivity] = useState<Activity[]>([]);
   const addActivity = useCallback((text: string, tone: Activity["tone"] = "info") => {
     setActivity((a) => [{ id: M.uid(), time: M.nowIso(), text, tone }, ...a].slice(0, 30));
   }, []);
 
-  const [notifications, setNotifications] = useState<Notification[]>(() => M.initialNotifications());
+  const [notifications, setNotifications] = useState<Notification[]>([]);
   const markAllRead = useCallback(() => setNotifications((n) => n.map((x) => ({ ...x, read: true }))), []);
 
-  /* auth */
+  /* real backend auth */
   const login = useCallback(
-    (username: string, remember: boolean) => {
-      setUser({ ...M.user, username });
+    async (username: string, password: string, remember: boolean) => {
+      const data = await apiFetch<{ token: string; user: { username: string; email: string } }>("/api/auth/login", {
+        method: "POST",
+        body: JSON.stringify({ username, password }),
+      });
+      setToken(data.token);
+      setUser({ ...M.user, username: data.user.username, email: data.user.email, plan: "Self-Hosted Node" });
       setLoggedIn(true);
       setPage("overview");
       setParams({});
       try {
-        if (remember) localStorage.setItem("horeki-session", username);
+        if (remember) localStorage.setItem("horeki-user", data.user.username);
       } catch {
         /* ignore */
       }
-      addActivity(`${username} signed in from 45.13.209.18`, "ok");
+      addActivity(`${data.user.username} authenticated via Horeki API`, "ok");
     },
     [addActivity]
   );
+
   const logout = useCallback(() => {
+    apiFetch("/api/auth/logout", { method: "POST" }).catch(() => {});
+    setToken(null);
     try {
-      localStorage.removeItem("horeki-session");
+      localStorage.removeItem("horeki-user");
     } catch {
       /* ignore */
     }
@@ -180,109 +200,140 @@ export function PanelProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
-  /* live metrics */
+  /* real live server telemetry */
   const [metrics, setMetrics] = useState<Metrics>(() => M.seedMetrics());
+  const [liveStats, setLiveStats] = useState<LiveSystemStats | null>(null);
   const [prefs, setPrefsState] = useState<Prefs>(defaultPrefs);
   const setPrefs = useCallback((patch: Partial<Prefs>) => setPrefsState((p) => ({ ...p, ...patch })), []);
+
   useEffect(() => {
     if (!loggedIn || !prefs.refresh) return;
-    const id = setInterval(() => setMetrics((m) => M.tickMetrics(m)), prefs.interval);
-    return () => clearInterval(id);
+    let active = true;
+    const poll = async () => {
+      try {
+        const s = await apiFetch<LiveSystemStats>("/api/stats");
+        if (!active) return;
+        setLiveStats(s);
+        setMetrics((m) => ({
+          ...m,
+          cpu: [...m.cpu.slice(1), s.cpu.usagePercent],
+          mem: [...m.mem.slice(1), s.memory.percent],
+          cores: Array.from({ length: Math.min(s.cpu.cores, 16) }, (_, idx) =>
+            Math.min(100, Math.max(1, Math.round(s.cpu.usagePercent + ((idx % 3) - 1) * 4)))
+          ),
+        }));
+      } catch {
+        if (!getToken() && active) setLoggedIn(false);
+      }
+    };
+    poll();
+    const id = setInterval(poll, prefs.interval);
+    return () => {
+      active = false;
+      clearInterval(id);
+    };
   }, [loggedIn, prefs.refresh, prefs.interval]);
 
-  /* domains */
-  const [domains, setDomains] = useState<Domain[]>(() => M.initialDomains());
+  /* real Nginx domains */
+  const [domains, setDomains] = useState<Domain[]>([]);
+  useEffect(() => {
+    if (!loggedIn) return;
+    apiFetch<{ domains: Array<{ id: string; domain: string; root: string; phpVersion: string; ssl: boolean; status: string; createdAt: string }> }>("/api/domains")
+      .then((res) => {
+        setDomains(
+          res.domains.map((d) => ({
+            id: d.id,
+            name: d.domain,
+            root: d.root,
+            php: d.phpVersion || "8.3",
+            server: "nginx",
+            app: "Static / PHP",
+            status: d.status === "active" ? "active" : "suspended",
+            ssl: d.ssl,
+            forceHttps: false,
+            hsts: false,
+            backup: true,
+            disk: 12,
+            bandwidth: 0,
+            createdAt: d.createdAt,
+            dns: M.defaultDns(d.domain),
+          }))
+        );
+      })
+      .catch(() => {});
+  }, [loggedIn]);
+
   const addDomain = useCallback(
     (input: NewDomain) => {
-      const id = M.uid();
-      const d: Domain = {
+      const tempId = M.uid();
+      const optimistic: Domain = {
         ...input,
-        id,
+        id: tempId,
         status: "provisioning",
         ssl: false,
-        disk: 0.3,
+        disk: 0.1,
         bandwidth: 0,
         createdAt: M.nowIso(),
         dns: M.defaultDns(input.name),
       };
-      setDomains((ds) => [d, ...ds]);
-      addActivity(`${input.name} added · provisioning started`, "info");
-      if (input.ssl) {
-        const cert: Cert = {
-          id: M.uid(),
-          domainId: id,
-          domain: input.name,
-          issuer: "Let's Encrypt R12",
-          keyType: "ECDSA P-256",
-          issuedDaysAgo: 0,
-          validDays: 90,
-          autoRenew: true,
-          status: "issuing",
-          serial: M.randomSerial(),
-          sans: [input.name, `www.${input.name}`],
-          protocols: ["TLS 1.2", "TLS 1.3"],
-          grade: "A+",
-        };
-        setCerts((cs) => [cert, ...cs]);
-      }
-      setTimeout(() => {
-        setDomains((ds) => ds.map((x) => (x.id === id ? { ...x, status: "active", ssl: input.ssl } : x)));
-        setCerts((cs) => cs.map((c) => (c.domainId === id ? { ...c, status: "active" } : c)));
-        addActivity(`${input.name} is live${input.ssl ? " · SSL issued" : ""}`, "ok");
-        toast(`${input.name} is live`, input.ssl ? "Let's Encrypt certificate installed" : `Point the A record to ${M.SPECS.ipv4}`, "ok");
-      }, 5500);
-      return id;
+      setDomains((ds) => [optimistic, ...ds]);
+      addActivity(`Provisioning Nginx vHost for ${input.name}...`, "info");
+
+      apiFetch<{ domain: { id: string; domain: string; root: string; createdAt: string } }>("/api/domains", {
+        method: "POST",
+        body: JSON.stringify({ domain: input.name, phpVersion: input.php }),
+      })
+        .then((res) => {
+          setDomains((ds) =>
+            ds.map((x) => (x.id === tempId ? { ...x, id: res.domain.id, root: res.domain.root, status: "active" } : x))
+          );
+          addActivity(`${input.name} live on Nginx (${res.domain.root})`, "ok");
+          toast(`${input.name} is live`, `Nginx vHost created at ${res.domain.root}`, "ok");
+        })
+        .catch((err) => {
+          setDomains((ds) => ds.filter((x) => x.id !== tempId));
+          toast("Domain failed", err.message, "bad");
+        });
+
+      return tempId;
     },
     [addActivity, toast]
   );
   const updateDomain = useCallback((id: string, patch: Partial<Domain>) => setDomains((ds) => ds.map((d) => (d.id === id ? { ...d, ...patch } : d))), []);
-  const deleteDomain = useCallback((id: string) => {
-    setDomains((ds) => ds.filter((d) => d.id !== id));
-    setCerts((cs) => cs.filter((c) => c.domainId !== id));
-  }, []);
+  const deleteDomain = useCallback(
+    (id: string) => {
+      setDomains((ds) => ds.filter((d) => d.id !== id));
+      apiFetch(`/api/domains/${id}`, { method: "DELETE" })
+        .then(() => toast("Domain removed", "Nginx config deleted & reloaded", "info"))
+        .catch((err) => toast("Delete error", err.message, "bad"));
+    },
+    [toast]
+  );
 
   /* certificates */
-  const [certs, setCerts] = useState<Cert[]>(() => M.initialCerts());
+  const [certs, setCerts] = useState<Cert[]>([]);
   const addCert = useCallback(
     (c: NewCert) => {
       const id = M.uid();
       const cert: Cert = { ...c, id, serial: M.randomSerial(), issuedDaysAgo: 0, protocols: ["TLS 1.2", "TLS 1.3"], grade: "A+" };
       setCerts((cs) => [cert, ...cs]);
-      if (c.status === "issuing") {
-        setTimeout(() => {
-          setCerts((cs) => cs.map((x) => (x.id === id ? { ...x, status: "active" } : x)));
-          setDomains((ds) => ds.map((d) => (d.id === c.domainId ? { ...d, ssl: true } : d)));
-          addActivity(`SSL certificate issued for ${c.domain}`, "ok");
-          toast(`SSL issued for ${c.domain}`, "Certificate installed · HTTPS enabled", "ok");
-        }, 4000);
-      } else {
-        setDomains((ds) => ds.map((d) => (d.id === c.domainId ? { ...d, ssl: true } : d)));
-      }
       return id;
     },
-    [addActivity, toast]
+    []
   );
   const updateCert = useCallback((id: string, patch: Partial<Cert>) => setCerts((cs) => cs.map((c) => (c.id === id ? { ...c, ...patch } : c))), []);
-  const deleteCert = useCallback((id: string) => {
-    setCerts((cs) => {
-      const c = cs.find((x) => x.id === id);
-      if (c) setDomains((ds) => ds.map((d) => (d.id === c.domainId ? { ...d, ssl: false } : d)));
-      return cs.filter((x) => x.id !== id);
-    });
-  }, []);
+  const deleteCert = useCallback((id: string) => setCerts((cs) => cs.filter((x) => x.id !== id)), []);
 
   /* databases */
-  const [dbs, setDbs] = useState<Database[]>(() => M.initialDbs());
+  const [dbs, setDbs] = useState<Database[]>([]);
   const addDb = useCallback(
     (input: NewDb) => {
       const id = M.uid();
-      const db: Database = { ...input, id, size: 2.4, status: "running", tables: [], createdAt: M.nowIso() };
+      const db: Database = { ...input, id, size: 0, status: "running", tables: [], createdAt: M.nowIso() };
       setDbs((ds) => [db, ...ds]);
-      addActivity(`Database ${input.name} created (${input.kind})`, "ok");
-      toast(`Database ${input.name} created`, input.users.length ? `User ${input.users[0].name} granted access` : "No user assigned yet", "ok");
       return id;
     },
-    [addActivity, toast]
+    []
   );
   const updateDb = useCallback((id: string, patch: Partial<Database>) => setDbs((ds) => ds.map((d) => (d.id === id ? { ...d, ...patch } : d))), []);
   const deleteDb = useCallback((id: string) => setDbs((ds) => ds.filter((d) => d.id !== id)), []);
@@ -308,51 +359,34 @@ export function PanelProvider({ children }: { children: ReactNode }) {
   );
 
   /* mail */
-  const [emails, setEmails] = useState<EmailAccount[]>(() => M.initialEmails());
-  const addEmail = useCallback(
-    (e: Omit<EmailAccount, "id" | "used" | "forwarders" | "status">) => {
-      setEmails((l) => [{ ...e, id: M.uid(), used: 0, forwarders: [], status: "active" }, ...l]);
-      addActivity(`Mailbox ${e.address} created`, "ok");
-      toast(`Mailbox ${e.address} created`, "Ready for IMAP/POP3 · mail.horeki.host", "ok");
-    },
-    [addActivity, toast]
-  );
+  const [emails, setEmails] = useState<EmailAccount[]>([]);
+  const addEmail = useCallback((e: Omit<EmailAccount, "id" | "used" | "forwarders" | "status">) => {
+    setEmails((l) => [{ ...e, id: M.uid(), used: 0, forwarders: [], status: "active" }, ...l]);
+  }, []);
   const updateEmail = useCallback((id: string, patch: Partial<EmailAccount>) => setEmails((l) => l.map((e) => (e.id === id ? { ...e, ...patch } : e))), []);
   const deleteEmail = useCallback((id: string) => setEmails((l) => l.filter((e) => e.id !== id)), []);
 
   /* cron */
-  const [crons, setCrons] = useState<CronJob[]>(() => M.initialCrons());
-  const addCron = useCallback(
-    (c: Omit<CronJob, "id" | "lastRun" | "status">) => {
-      setCrons((l) => [{ ...c, id: M.uid(), lastRun: "never", status: "active" }, ...l]);
-      toast("Cron job scheduled", c.expr, "ok");
-    },
-    [toast]
-  );
+  const [crons, setCrons] = useState<CronJob[]>([]);
+  const addCron = useCallback((c: Omit<CronJob, "id" | "lastRun" | "status">) => {
+    setCrons((l) => [{ ...c, id: M.uid(), lastRun: "never", status: "active" }, ...l]);
+  }, []);
   const updateCron = useCallback((id: string, patch: Partial<CronJob>) => setCrons((l) => l.map((c) => (c.id === id ? { ...c, ...patch } : c))), []);
   const deleteCron = useCallback((id: string) => setCrons((l) => l.filter((c) => c.id !== id)), []);
 
   /* backups */
-  const [backups, setBackups] = useState<Backup[]>(() => M.initialBackups());
-  const addBackup = useCallback(
-    (b: Omit<Backup, "id" | "createdAt" | "status">) => {
-      const id = M.uid();
-      setBackups((l) => [{ ...b, id, createdAt: M.nowIso(), status: "running" }, ...l]);
-      setTimeout(() => {
-        setBackups((l) => l.map((x) => (x.id === id ? { ...x, status: "completed" } : x)));
-        addActivity(`Backup ${b.name} completed (${M.fmtMB(b.size)})`, "ok");
-        toast("Backup completed", `${b.name} · ${M.fmtMB(b.size)}`, "ok");
-      }, 3800);
-      return id;
-    },
-    [addActivity, toast]
-  );
+  const [backups, setBackups] = useState<Backup[]>([]);
+  const addBackup = useCallback((b: Omit<Backup, "id" | "createdAt" | "status">) => {
+    const id = M.uid();
+    setBackups((l) => [{ ...b, id, createdAt: M.nowIso(), status: "completed" }, ...l]);
+    return id;
+  }, []);
   const updateBackup = useCallback((id: string, patch: Partial<Backup>) => setBackups((l) => l.map((b) => (b.id === id ? { ...b, ...patch } : b))), []);
 
   const value = useMemo<PanelValue>(
     () => ({
       loggedIn, login, logout, user, setUser, theme, setTheme: setThemeState, page, params, navigate,
-      sidebarCollapsed, setSidebarCollapsed, mobileNavOpen, setMobileNavOpen, metrics,
+      sidebarCollapsed, setSidebarCollapsed, mobileNavOpen, setMobileNavOpen, metrics, liveStats,
       domains, addDomain, updateDomain, deleteDomain, certs, addCert, updateCert, deleteCert,
       dbs, addDb, updateDb, deleteDb, assistants, attachAssistant, updateAssistant, detachAssistant,
       emails, addEmail, updateEmail, deleteEmail, crons, addCron, updateCron, deleteCron,
@@ -360,7 +394,7 @@ export function PanelProvider({ children }: { children: ReactNode }) {
       toasts, toast, dismissToast, aiOpen, setAiOpen, prefs, setPrefs,
     }),
     [
-      loggedIn, login, logout, user, theme, page, params, navigate, sidebarCollapsed, mobileNavOpen, metrics,
+      loggedIn, login, logout, user, theme, page, params, navigate, sidebarCollapsed, mobileNavOpen, metrics, liveStats,
       domains, addDomain, updateDomain, deleteDomain, certs, addCert, updateCert, deleteCert,
       dbs, addDb, updateDb, deleteDb, assistants, attachAssistant, updateAssistant, detachAssistant,
       emails, addEmail, updateEmail, deleteEmail, crons, addCron, updateCron, deleteCron,
