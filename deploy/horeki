@@ -1,0 +1,190 @@
+#!/usr/bin/env bash
+# ─────────────────────────────────────────────────────────────────────────────
+#  Horeki c-Panel — server helper. Installed as /usr/local/bin/horeki by
+#  deploy/install.sh. Same idea as 1Panel's "1pctl".
+#
+#    horeki status              installed version, URL, paths
+#    horeki update              git pull → rebuild → reload nginx   (after every push)
+#    horeki build               rebuild from the current code, no pull
+#    horeki rollback            swap back to the previous build (dist.prev)
+#    horeki logs [N]            last N lines of the panel's nginx logs (default 50)
+#    horeki uninstall [--yes]   remove the nginx site, this command and /opt/horeki
+# ─────────────────────────────────────────────────────────────────────────────
+set -euo pipefail
+umask 022
+
+CONF="/etc/horeki.conf"
+APP_HOME="/opt/horeki"; APP_DIR="/opt/horeki/app"; APP_USER="horeki"
+DOMAIN=""; PORT="80"; BRANCH="main"; CREATED_USER="0"
+# shellcheck disable=SC1090
+[[ -r "$CONF" ]] && . "$CONF"
+
+c_g='' c_y='' c_r='' c_b='' c_0=''
+if [[ -t 1 ]] && tput setaf 2 >/dev/null 2>&1; then
+  c_g=$'\e[32m'; c_y=$'\e[33m'; c_r=$'\e[31m'; c_b=$'\e[1m'; c_0=$'\e[0m'
+fi
+info() { printf '\n%s\n' "${c_b}==>${c_0} $*"; }
+step() { printf '    %s\n' "$*"; }
+ok()   { printf '%s\n' "${c_g}  ✓${c_0} $*"; }
+warn() { printf '%s\n' "${c_y}  !${c_0} $*" >&2; }
+die()  { printf '%s\n' "${c_r}  ✗ $*${c_0}" >&2; exit 1; }
+usage() {
+  cat <<'EOF'
+Horeki c-Panel — server helper
+
+  sudo horeki status              what is installed, where, which version
+  sudo horeki update              git pull → rebuild → reload nginx  (run after every push)
+  sudo horeki build               rebuild from the current code, no pull
+  sudo horeki rollback            swap back to the previous build
+  sudo horeki logs [N]            tail the panel's nginx logs
+  sudo horeki uninstall [--yes]   remove the nginx site, this command and /opt/horeki
+EOF
+}
+
+# ── helpers ──
+need_root() { [[ ${EUID} -eq 0 ]] || die "Run with sudo:  sudo horeki $1"; }
+as_app() { runuser -u "$APP_USER" -- env HOME="$APP_HOME" "$@"; }
+installed() { [[ -f "$APP_DIR/package.json" && -f "$APP_DIR/dist/index.html" ]]; }
+is_git() { as_app git -C "$APP_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; }
+cur_branch() { as_app git -C "$APP_DIR" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "?"; }
+installed_version() { as_app git -C "$APP_DIR" log -1 --format='%h (%cs)' 2>/dev/null || echo "unknown"; }
+field() { local v; v="$(grep -o "\"$1\":\"[^\"]*\"" "$APP_DIR/dist/version.json" 2>/dev/null | head -1 | cut -d'"' -f4)"; echo "${v:—}"; }
+server_ip() { hostname -I 2>/dev/null | awk '{print $1}'; }
+panel_url() {
+  if [[ -n "$DOMAIN" ]]; then echo "https://$DOMAIN"; else echo "http://$(server_ip):$PORT"; fi
+}
+nginx_ctl() {
+  nginx -t >/dev/null 2>&1 || { nginx -t 2>&1 | tail -n 5 >&2; die "nginx configuration test failed"; }
+  if command -v systemctl >/dev/null 2>&1 && systemctl reload nginx >/dev/null 2>&1; then return 0; fi
+  nginx -s reload >/dev/null 2>&1 || nginx >/dev/null 2>&1 || die "Could not start nginx"
+}
+npm_install() {
+  step "Installing dependencies"
+  as_app env APP_DIR="$APP_DIR" bash -c '
+    set -euo pipefail
+    cd "$APP_DIR"
+    if [[ -f package-lock.json ]]; then npm ci --no-audit --no-fund --loglevel=error
+    else npm install --no-audit --no-fund --loglevel=error; fi'
+}
+build_dist() {  # builds into dist.new, then swaps: dist → dist.prev, dist.new → dist
+  step "Building (as $APP_USER)"
+  as_app env APP_DIR="$APP_DIR" bash -c '
+    set -euo pipefail
+    cd "$APP_DIR"
+    rm -rf dist.new
+    npm run build -- --outDir dist.new --logLevel warn
+    node deploy/build-info.mjs dist.new 2>/dev/null || true
+    rm -rf dist.prev
+    if [[ -d dist ]]; then mv dist dist.prev; fi
+    mv dist.new dist'
+}
+install_self() {
+  if [[ -f "$APP_DIR/deploy/horeki" ]]; then
+    cp "$APP_DIR/deploy/horeki" /usr/local/bin/horeki.new && chmod 755 /usr/local/bin/horeki.new && mv -f /usr/local/bin/horeki.new /usr/local/bin/horeki
+  fi
+}
+lock_hash() { as_app git -C "$APP_DIR" hash-object package-lock.json 2>/dev/null || echo "none"; }
+
+# ── commands ──
+cmd_status() {
+  need_root status
+  installed || die "Horeki is not installed in $APP_DIR — run deploy/install.sh first."
+  local ng="inactive"
+  if pgrep -x nginx >/dev/null 2>&1 || systemctl is-active --quiet nginx 2>/dev/null; then ng="running"; fi
+  cat <<EOF
+${c_b}Horeki c-Panel${c_0}
+  Version    $(field version)   commit $(field commit | cut -c1-7)   built $(field built)
+  Code       $(installed_version) on branch $(cur_branch)
+  URL        $(panel_url)
+  App        $APP_DIR
+  Web root   $APP_DIR/dist
+  Nginx      $ng   ($SITE_HINT)
+EOF
+}
+SITE_HINT="/etc/nginx/sites-available/horeki.conf"
+
+cmd_update() {
+  need_root update
+  installed || die "Horeki is not installed in $APP_DIR — run deploy/install.sh first."
+  is_git || die "$APP_DIR is not a git checkout, so there is nothing to pull. Run deploy/install.sh from the new code instead."
+  local before after
+  before="$(lock_hash)"
+  info "Pulling latest code (branch $(cur_branch))"
+  if ! as_app git -C "$APP_DIR" pull --ff-only --quiet; then
+    as_app git -C "$APP_DIR" status --short 2>/dev/null | head -n 20 >&2 || true
+    die "git pull failed (see above). If someone edited files on the server, undo it with:  sudo -u $APP_USER git -C $APP_DIR checkout -- ."
+  fi
+  after="$(lock_hash)"
+  if [[ "$before" != "$after" ]]; then info "Dependencies changed"; npm_install; fi
+  info "Rebuilding"
+  build_dist
+  nginx_ctl
+  install_self
+  ok "Now running $(installed_version). Reload the panel in your browser (Ctrl+Shift+R). Previous build kept — sudo horeki rollback if needed."
+}
+
+cmd_build() {
+  need_root build
+  installed || die "Horeki is not installed in $APP_DIR."
+  info "Rebuilding from the current code"
+  build_dist
+  nginx_ctl
+  ok "Built $(field version) from $(installed_version)"
+}
+
+cmd_rollback() {
+  need_root rollback
+  installed || die "Horeki is not installed in $APP_DIR."
+  [[ -d "$APP_DIR/dist.prev" ]] || die "No previous build found (dist.prev) — nothing to roll back to."
+  info "Rolling back to the previous build"
+  as_app env APP_DIR="$APP_DIR" bash -c 'set -e; cd "$APP_DIR"; mv dist dist.cur; mv dist.prev dist; mv dist.cur dist.prev'
+  nginx_ctl
+  ok "Now serving commit $(field commit | cut -c1-7) ($(field built)). Reload the panel (Ctrl+Shift+R)."
+}
+
+cmd_logs() {
+  need_root logs
+  local n="${1:-50}" f
+  for f in /var/log/nginx/horeki.error.log /var/log/nginx/horeki.access.log; do
+    if [[ -f "$f" ]]; then
+      printf '── %s (last %s lines) ──\n' "$f" "$n"
+      tail -n "$n" "$f"
+      printf '\n'
+    fi
+  done
+}
+
+cmd_uninstall() {
+  need_root uninstall
+  local yes=0
+  if [[ "${1:-}" == "--yes" ]]; then yes=1; fi
+  if [[ $yes -eq 0 ]]; then
+    [[ -t 0 ]] || die "Refusing to uninstall without confirmation — re-run with: sudo horeki uninstall --yes"
+    read -r -p "Remove the Horeki nginx site, the horeki command and $APP_DIR? nginx itself and certificates stay. [y/N] " ans
+    case "${ans,,}" in y|yes) ;; *) info "Cancelled."; exit 0 ;; esac
+  fi
+  rm -f /etc/nginx/sites-enabled/horeki.conf /etc/nginx/sites-available/horeki.conf /etc/nginx/snippets/horeki-static.conf
+  if command -v nginx >/dev/null 2>&1 && nginx -t >/dev/null 2>&1; then
+    nginx -s reload >/dev/null 2>&1 || systemctl reload nginx >/dev/null 2>&1 || true
+  fi
+  if [[ -f "$APP_DIR/package.json" && -f "$APP_DIR/vite.config.ts" && "$APP_DIR" != "/" ]]; then
+    rm -rf -- "$APP_DIR"
+  else
+    warn "Not deleting $APP_DIR — it doesn't look like the app."
+  fi
+  if [[ "$APP_HOME" == "/opt/horeki" ]]; then rm -rf -- "$APP_HOME"; elif [[ -d "$APP_HOME" && -z "$(ls -A "$APP_HOME" 2>/dev/null)" ]]; then rmdir "$APP_HOME"; fi
+  rm -f /usr/local/bin/horeki "$CONF"
+  if [[ "$CREATED_USER" == "1" ]]; then userdel "$APP_USER" 2>/dev/null || true; fi
+  ok "Horeki removed. nginx and any Let's Encrypt certificates were left in place."
+}
+
+case "${1:-help}" in
+  status)    cmd_status ;;
+  update)    cmd_update ;;
+  build)     cmd_build ;;
+  rollback)  cmd_rollback ;;
+  logs)      shift; cmd_logs "${1:-50}" ;;
+  uninstall) cmd_uninstall "${2:-}" ;;
+  help|-h|--help) usage ;;
+  *) usage; die "Unknown command: $1" ;;
+esac

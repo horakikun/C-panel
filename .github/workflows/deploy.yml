@@ -1,0 +1,89 @@
+# Build on every push to main, then publish — pick ONE deploy target with a
+# repository variable named DEPLOY_METHOD:
+#
+#   pages  → GitHub Pages (free, zero server)        https://<user>.github.io/<repo>/
+#   ssh    → your own server over SSH (rsync dist/ to DEPLOY_PATH)
+#
+# Set it under Settings → Secrets and variables → Actions → Variables.
+# Without the variable only the build runs (a safe default: nothing is deployed).
+name: Build & deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NODE_VERSION: "22"
+
+jobs:
+  build:
+    name: Build dist/index.html
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: node deploy/build-info.mjs dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: panel
+          path: dist
+          if-no-files-found: error
+
+  deploy-pages:
+    name: Publish to GitHub Pages
+    needs: build
+    if: ${{ vars.DEPLOY_METHOD == 'pages' }}
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: panel
+          path: dist
+      - uses: actions/configure-pages@v4
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist
+      - id: deployment
+        uses: actions/deploy-pages@v4
+
+  deploy-ssh:
+    name: Deploy to server over SSH
+    needs: build
+    if: ${{ vars.DEPLOY_METHOD == 'ssh' }}
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: panel
+          path: dist
+      - name: Rsync dist/ to the server
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          DEPLOY_USER: ${{ vars.DEPLOY_USER }}
+          DEPLOY_HOST: ${{ vars.DEPLOY_HOST }}
+          DEPLOY_PATH: ${{ vars.DEPLOY_PATH }}
+        run: |
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/deploy_key && chmod 600 ~/.ssh/deploy_key
+          rsync -az --delete -e "ssh -i ~/.ssh/deploy_key -o StrictHostKeyChecking=accept-new" \
+            dist/ "$DEPLOY_USER@$DEPLOY_HOST:$DEPLOY_PATH/"
+          echo "Deployed to $DEPLOY_USER@$DEPLOY_HOST:$DEPLOY_PATH"
