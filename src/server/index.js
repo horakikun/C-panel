@@ -3,7 +3,7 @@ import cors from 'cors';
 import fs from 'node:fs';
 import os from 'node:os';
 import crypto from 'node:crypto';
-import { execSync } from 'node:child_process';
+import { execSync, spawn } from 'node:child_process';
 
 const app = express();
 const PORT = process.env.HOREKI_API_PORT || 8091;
@@ -200,29 +200,88 @@ app.get('/api/stats', requireAuth, (_req, res) => {
   });
 });
 
-// --- Real Web Terminal Execution ---
+// --- Persistent Bash Web Terminal ---
+const shellSessions = new Map();
+
+function getOrCreateShell(sessionKey) {
+  let entry = shellSessions.get(sessionKey);
+  if (entry) return entry;
+
+  const proc = spawn('/bin/bash', ['--noprofile', '--norc', '-i'], {
+    cwd: '/root',
+    env: { ...process.env, TERM: 'xterm-256color', PS1: `${os.userInfo().username || 'root'}@${os.hostname()}:\\w# ` }
+  });
+
+  entry = { proc, cwd: '/root', lastActive: Date.now() };
+  proc.on('exit', () => shellSessions.delete(sessionKey));
+  shellSessions.set(sessionKey, entry);
+  return entry;
+}
+
 app.post('/api/shell/exec', requireAuth, (req, res) => {
-  const { command, cwd = '/opt/horeki/app' } = req.body || {};
+  const token = (req.headers.authorization || '').replace('Bearer ', '').trim() || 'default';
+  const { command } = req.body || {};
   const cmd = String(command || '').trim();
   if (!cmd) return res.status(400).json({ error: 'Empty command' });
 
-  try {
-    const safeCwd = fs.existsSync(cwd) ? cwd : '/root';
-    const output = execSync(cmd, {
-      cwd: safeCwd,
-      timeout: 15000,
-      maxBuffer: 1024 * 1024,
-      encoding: 'utf8',
-      stdio: ['pipe', 'pipe', 'pipe']
-    });
-    res.json({ ok: true, output: output || '(command exited with 0)', cwd: safeCwd });
-  } catch (err) {
+  const session = getOrCreateShell(token);
+  session.lastActive = Date.now();
+
+  const marker = `__HOREKI_END_${Date.now()}_${Math.random().toString(36).slice(2)}__`;
+  let stdout = '';
+  let stderr = '';
+  let finished = false;
+
+  const cleanupAndRespond = () => {
+    if (finished) return;
+    finished = true;
+    clearTimeout(timer);
+    session.proc.stdout.off('data', onData);
+    session.proc.stderr.off('data', onErr);
+
+    const cleaned = stdout
+      .split(marker)[0]
+      .replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '')
+      .split('\n')
+      .filter((line) => !line.includes(marker) && !line.includes('pwd;echo __HOREKI_END_'))
+      .join('\n')
+      .trim();
+
+    const lines = cleaned.split('\n');
+    const lastLine = (lines[lines.length - 1] || '').trim();
+    if (lastLine.startsWith('/')) {
+      session.cwd = lastLine;
+      lines.pop();
+    }
+
+    const userName = os.userInfo().username || 'root';
+    const hostName = os.hostname();
+    const shortDir = session.cwd === '/root' ? '~' : session.cwd;
+    const finalOut = (lines.join('\n').trim() + (stderr.trim() ? `\n${stderr.trim()}` : '')).trim();
+
     res.json({
-      ok: false,
-      output: (err.stdout || '') + (err.stderr || err.message || 'Command failed'),
-      cwd
+      ok: !stderr.trim(),
+      output: finalOut || '(ok)',
+      cwd: session.cwd,
+      prompt: `${userName}@${hostName}:${shortDir}#`
     });
-  }
+  };
+
+  const onData = (chunk) => {
+    stdout += chunk.toString('utf8');
+    if (stdout.includes(marker)) {
+      cleanupAndRespond();
+    }
+  };
+
+  const onErr = (chunk) => {
+    stderr += chunk.toString('utf8');
+  };
+
+  const timer = setTimeout(cleanupAndRespond, 12000);
+  session.proc.stdout.on('data', onData);
+  session.proc.stderr.on('data', onErr);
+  session.proc.stdin.write(`${cmd}; pwd; echo ${marker}\n`);
 });
 
 // --- Real Domain & Nginx Management ---
