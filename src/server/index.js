@@ -13,7 +13,6 @@ const STATE_FILE = `${DATA_DIR}/state.json`;
 app.use(cors());
 app.use(express.json({ limit: '5mb' }));
 
-// Ensure persistent data directory
 if (!fs.existsSync(DATA_DIR)) {
   fs.mkdirSync(DATA_DIR, { recursive: true });
 }
@@ -30,16 +29,55 @@ function loadState() {
       sessions: {},
       domains: [],
       databases: [],
+      emails: [],
       backups: []
     };
     fs.writeFileSync(STATE_FILE, JSON.stringify(initial, null, 2));
     return initial;
   }
-  return JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
+  const parsed = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
+  if (!parsed.emails) parsed.emails = [];
+  if (!parsed.domains) parsed.domains = [];
+  if (!parsed.databases) parsed.databases = [];
+  if (!parsed.backups) parsed.backups = [];
+  return parsed;
 }
 
 function saveState(state) {
   fs.writeFileSync(STATE_FILE, JSON.stringify(state, null, 2));
+}
+
+// --- Real Server IPv4 Detection (Cached) ---
+let cachedIps = null;
+let lastIpCheck = 0;
+function getServerIps() {
+  const now = Date.now();
+  if (cachedIps && now - lastIpCheck < 300_000) return cachedIps;
+
+  let localIpv4 = '127.0.0.1';
+  const nets = os.networkInterfaces();
+  for (const name of Object.keys(nets)) {
+    for (const net of nets[name] || []) {
+      if (net.family === 'IPv4' && !net.internal) {
+        localIpv4 = net.address;
+        break;
+      }
+    }
+  }
+
+  let publicIpv4 = localIpv4;
+  try {
+    const out = execSync('curl -4 -s --max-time 2 https://api.ipify.org || curl -4 -s --max-time 2 https://ifconfig.me').toString().trim();
+    if (/^\d{1,3}(\.\d{1,3}){3}$/.test(out)) {
+      publicIpv4 = out;
+    }
+  } catch {
+    // Fallback to localIpv4 if offline/NAT without outbound
+  }
+
+  cachedIps = { publicIpv4, localIpv4 };
+  lastIpCheck = now;
+  return cachedIps;
 }
 
 // --- Real Linux System Telemetry ---
@@ -54,7 +92,7 @@ function getCpuPercent() {
   }
   if (!prevCpu) {
     prevCpu = { idle, total };
-    return Number((os.loadavg()[0] * 100 / Math.max(cpus.length, 1)).toFixed(1));
+    return Number(((os.loadavg()[0] * 100) / Math.max(cpus.length, 1)).toFixed(1));
   }
   const idleDiff = idle - prevCpu.idle;
   const totalDiff = total - prevCpu.total;
@@ -95,7 +133,6 @@ function getNetworkStats() {
   }
 }
 
-// Auth Middleware
 function requireAuth(req, res, next) {
   const token = (req.headers.authorization || '').replace('Bearer ', '').trim();
   const state = loadState();
@@ -106,9 +143,9 @@ function requireAuth(req, res, next) {
   next();
 }
 
-// --- Public Health & Auth Routes ---
+// --- Public Health & Auth ---
 app.get('/api/health', (_req, res) => {
-  res.json({ ok: true, hostname: os.hostname(), uptime: os.uptime() });
+  res.json({ ok: true, hostname: os.hostname(), uptime: os.uptime(), ips: getServerIps() });
 });
 
 app.post('/api/auth/login', (req, res) => {
@@ -133,19 +170,18 @@ app.post('/api/auth/logout', requireAuth, (req, res) => {
   res.json({ ok: true });
 });
 
-// --- Real Live System Stats ---
+// --- Real Live System Stats + Real IPs ---
 app.get('/api/stats', requireAuth, (_req, res) => {
   const totalMem = os.totalmem();
   const freeMem = os.freemem();
   const usedMem = totalMem - freeMem;
   const cpus = os.cpus();
-  const disk = getDiskStats();
-  const net = getNetworkStats();
 
   res.json({
     hostname: os.hostname(),
     platform: `${os.type()} ${os.release()} (${os.arch()})`,
     uptimeSeconds: Math.floor(os.uptime()),
+    ips: getServerIps(),
     cpu: {
       model: cpus[0]?.model || 'vCPU',
       cores: cpus.length,
@@ -158,10 +194,35 @@ app.get('/api/stats', requireAuth, (_req, res) => {
       freeBytes: freeMem,
       percent: Number(((usedMem / totalMem) * 100).toFixed(1))
     },
-    disk,
-    network: net,
+    disk: getDiskStats(),
+    network: getNetworkStats(),
     timestamp: Date.now()
   });
+});
+
+// --- Real Web Terminal Execution ---
+app.post('/api/shell/exec', requireAuth, (req, res) => {
+  const { command, cwd = '/opt/horeki/app' } = req.body || {};
+  const cmd = String(command || '').trim();
+  if (!cmd) return res.status(400).json({ error: 'Empty command' });
+
+  try {
+    const safeCwd = fs.existsSync(cwd) ? cwd : '/root';
+    const output = execSync(cmd, {
+      cwd: safeCwd,
+      timeout: 15000,
+      maxBuffer: 1024 * 1024,
+      encoding: 'utf8',
+      stdio: ['pipe', 'pipe', 'pipe']
+    });
+    res.json({ ok: true, output: output || '(command exited with 0)', cwd: safeCwd });
+  } catch (err) {
+    res.json({
+      ok: false,
+      output: (err.stdout || '') + (err.stderr || err.message || 'Command failed'),
+      cwd
+    });
+  }
 });
 
 // --- Real Domain & Nginx Management ---
@@ -171,13 +232,13 @@ app.get('/api/domains', requireAuth, (_req, res) => {
 });
 
 app.post('/api/domains', requireAuth, (req, res) => {
-  const { domain, phpVersion = '8.3', proxyPort } = req.body || {};
+  const { domain, root, phpVersion = '8.3', proxyPort } = req.body || {};
   const cleanDomain = String(domain || '').trim().toLowerCase().replace(/[^a-z0-9.-]/g, '');
   if (!cleanDomain || !cleanDomain.includes('.')) {
     return res.status(400).json({ error: 'Valid domain required' });
   }
 
-  const webRoot = `/var/www/${cleanDomain}`;
+  const webRoot = root ? String(root).trim() : `/var/www/${cleanDomain}`;
   const nginxAvail = `/etc/nginx/sites-available/${cleanDomain}.conf`;
   const nginxEnabled = `/etc/nginx/sites-enabled/${cleanDomain}.conf`;
 
@@ -185,15 +246,12 @@ app.post('/api/domains', requireAuth, (req, res) => {
     fs.mkdirSync(webRoot, { recursive: true });
     const indexFile = `${webRoot}/index.html`;
     if (!fs.existsSync(indexFile)) {
-      fs.writeFileSync(
-        indexFile,
-        `<h1>${cleanDomain} is live on Horeki c-Panel!</h1><p>Root: ${webRoot}</p>`
-      );
+      fs.writeFileSync(indexFile, `<h1>${cleanDomain} is live on Horeki c-Panel!</h1><p>Root: ${webRoot}</p>`);
     }
 
     const vhost = proxyPort
-      ? `server {\n    listen 80;\n    server_name ${cleanDomain};\n    location / {\n        proxy_pass http://127.0.0.1:${Number(proxyPort)};\n        proxy_set_header Host $host;\n        proxy_set_header X-Real-IP $remote_addr;\n    }\n}\n`
-      : `server {\n    listen 80;\n    server_name ${cleanDomain};\n    root ${webRoot};\n    index index.html index.php;\n    location / {\n        try_files $uri $uri/ /index.html;\n    }\n}\n`;
+      ? `server {\n    listen 80;\n    server_name ${cleanDomain} www.${cleanDomain};\n    location / {\n        proxy_pass http://127.0.0.1:${Number(proxyPort)};\n        proxy_set_header Host $host;\n        proxy_set_header X-Real-IP $remote_addr;\n    }\n}\n`
+      : `server {\n    listen 80;\n    server_name ${cleanDomain} www.${cleanDomain};\n    root ${webRoot};\n    index index.html index.php;\n    location / {\n        try_files $uri $uri/ /index.html;\n    }\n}\n`;
 
     fs.writeFileSync(nginxAvail, vhost);
     if (!fs.existsSync(nginxEnabled)) {
@@ -235,6 +293,39 @@ app.delete('/api/domains/:id', requireAuth, (req, res) => {
   } catch {
     // Ignore if already removed manually
   }
+  saveState(state);
+  res.json({ ok: true });
+});
+
+// --- Real Mailbox Accounts ---
+app.get('/api/mail', requireAuth, (_req, res) => {
+  const state = loadState();
+  res.json({ emails: state.emails });
+});
+
+app.post('/api/mail', requireAuth, (req, res) => {
+  const { address, quota = 1024 } = req.body || {};
+  const cleanAddr = String(address || '').trim().toLowerCase();
+  if (!cleanAddr.includes('@')) return res.status(400).json({ error: 'Valid email address required' });
+
+  const state = loadState();
+  const record = {
+    id: crypto.randomUUID(),
+    address: cleanAddr,
+    quota: Number(quota) || 1024,
+    used: 0,
+    forwarders: [],
+    status: 'active',
+    createdAt: new Date().toISOString()
+  };
+  state.emails.push(record);
+  saveState(state);
+  res.json({ email: record });
+});
+
+app.delete('/api/mail/:id', requireAuth, (req, res) => {
+  const state = loadState();
+  state.emails = state.emails.filter((e) => e.id !== req.params.id);
   saveState(state);
   res.json({ ok: true });
 });

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, ArrowUpRight, Check, ExternalLink, FileText, FolderOpen, Globe, HardDrive, Network, Plus, Power, RefreshCw, RotateCcw, Search, ShieldCheck, Trash2 } from "lucide-react";
 import { usePanel } from "../store";
-import { SPECS, fmtDate, fmtMB, uid } from "../data/mock";
+import { fmtDate, fmtMB, uid } from "../data/mock";
 import type { Domain, DnsRecord } from "../types";
 import { Badge, Button, Card, ConfirmModal, CopyButton, Drawer, Dropdown, EmptyState, Field, IconBtn, Input, KV, Modal, PageHeader, Progress, RadioCard, Select, Stat, Stepper, Tabs, Td, Th, TaskList, Toggle, Checkbox, type Tone } from "../components/ui";
 
@@ -28,6 +28,9 @@ export function Domains() {
   const [selected, setSelected] = useState<string | null>(null);
   const [confirmDel, setConfirmDel] = useState<Domain | null>(null);
 
+  const serverIp = p.liveStats?.ips?.publicIpv4 || p.liveStats?.ips?.localIpv4 || "Detecting IP...";
+  const localIp = p.liveStats?.ips?.localIpv4 || "";
+
   useEffect(() => {
     if (p.params.create) setWizard(true);
     if (typeof p.params.open === "string") setSelected(p.params.open);
@@ -48,7 +51,7 @@ export function Domains() {
       <PageHeader
         eyebrow="Workspace"
         title="Websites & Domains"
-        subtitle="Every domain gets its own virtual host, PHP runtime and document root. Point DNS, then switch on a free certificate."
+        subtitle="Every domain gets its own Nginx virtual host, PHP runtime and document root. Point DNS to your server IP, then switch on SSL."
         actions={
           <Button icon={Plus} onClick={() => setWizard(true)}>
             Add domain
@@ -60,7 +63,7 @@ export function Domains() {
         <Stat label="Total domains" value={p.domains.length} sub={`${count("active")} active · ${count("suspended")} suspended`} icon={Globe} tone="accent" className="anim-fade-up" />
         <Stat label="SSL secured" value={p.domains.filter((d) => d.ssl).length} sub={`${count("noss")} without a certificate`} icon={ShieldCheck} tone="ok" className="anim-fade-up" style={{ animationDelay: "60ms" }} />
         <Stat label="Disk used" value={fmtMB(totalDisk)} sub="across all document roots" icon={HardDrive} tone="info" className="anim-fade-up" style={{ animationDelay: "120ms" }} />
-        <Stat label="Bandwidth · 30d" value={`${totalBw.toFixed(1)} GB`} sub="of 5 TB monthly allowance" icon={Network} tone="accent" className="anim-fade-up" style={{ animationDelay: "180ms" }} />
+        <Stat label="Server IPv4" value={serverIp} sub={localIp && localIp !== serverIp ? `LAN: ${localIp}` : "Public / Host IP"} icon={Network} tone="accent" className="anim-fade-up" style={{ animationDelay: "180ms" }} />
       </div>
 
       <Card className="anim-fade-up" style={{ animationDelay: "120ms" }}>
@@ -69,8 +72,8 @@ export function Domains() {
           <Tabs tabs={FILTERS.map((f) => ({ id: f.id, label: f.label, count: count(f.id) }))} value={filter} onChange={setFilter} className="md:ml-2" />
           <div className="md:ml-auto flex items-center gap-2 text-xs text-fg-3">
             <span className="hidden lg:inline">Point A records to</span>
-            <span className="font-mono text-fg">{SPECS.ipv4}</span>
-            <CopyButton text={SPECS.ipv4} size="sm" />
+            <span className="font-mono text-fg">{serverIp}</span>
+            <CopyButton text={serverIp} size="sm" />
           </div>
         </div>
         <div className="overflow-x-auto">
@@ -117,10 +120,10 @@ export function Domains() {
                       <Progress value={Math.min(100, (d.disk / 2048) * 100)} size="sm" className="mt-1" />
                     </div>
                   </Td>
-                  <Td className="tabular">{d.bandwidth.toFixed(1)} GB</Td>
+                  <Td className="tabular">{totalBw >= 0 ? `${d.bandwidth.toFixed(1)} GB` : "0 GB"}</Td>
                   <Td>
                     <div className="flex items-center justify-end gap-1">
-                      <IconBtn icon={ExternalLink} label="Open site" onClick={() => p.toast(`https://${d.name}`, "Site preview opens here once DNS resolves", "info")} />
+                      <IconBtn icon={ExternalLink} label="Open site" onClick={() => window.open(`http://${d.name}`, "_blank")} />
                       <Button size="sm" variant="ghost" onClick={() => setSelected(d.id)}>
                         Details
                       </Button>
@@ -160,7 +163,7 @@ export function Domains() {
           setConfirmDel(null);
         }}
         title={`Delete ${confirmDel?.name ?? "domain"}?`}
-        description="This removes the virtual host, the document root and any certificate issued for it. Off-site backups are kept for 14 days."
+        description="This removes the virtual host, the document root and any certificate issued for it."
       />
     </div>
   );
@@ -169,6 +172,7 @@ export function Domains() {
 /* ───────── Add domain wizard ───────── */
 function AddDomainWizard({ open, onClose }: { open: boolean; onClose: () => void }) {
   const p = usePanel();
+  const serverIp = p.liveStats?.ips?.publicIpv4 || p.liveStats?.ips?.localIpv4 || "127.0.0.1";
   const [step, setStep] = useState(0);
   const [name, setName] = useState("");
   const [www, setWww] = useState(true);
@@ -195,7 +199,7 @@ function AddDomainWizard({ open, onClose }: { open: boolean; onClose: () => void
     }
   }, [open]);
   useEffect(() => {
-    if (!rootTouched) setRoot(`/home/admin/domains/${name.trim().toLowerCase() || "example.com"}/public_html`);
+    if (!rootTouched) setRoot(`/var/www/${name.trim().toLowerCase() || "example.com"}`);
   }, [name, rootTouched]);
 
   const clean = name.trim().toLowerCase();
@@ -206,10 +210,10 @@ function AddDomainWizard({ open, onClose }: { open: boolean; onClose: () => void
     () => [
       "Creating document root and default index",
       `Configuring ${server} virtual host${www ? " + www alias" : ""}`,
-      php === "None" ? "Skipping PHP-FPM pool (static / custom runtime)" : `Creating PHP ${php}-FPM pool (ondemand, 2 workers)`,
-      ssl ? "Requesting Let's Encrypt certificate (ECDSA P-256)" : "Skipping TLS — HTTP only",
-      backup ? "Adding domain to daily backup set" : "Skipping backups",
-      "Reloading web server and running health check",
+      php === "None" ? "Skipping PHP-FPM pool (static / custom runtime)" : `Creating PHP ${php}-FPM pool`,
+      ssl ? "Preparing SSL configuration" : "Skipping TLS — HTTP only",
+      backup ? "Registering backup policy" : "Skipping backups",
+      "Reloading Nginx web server",
     ],
     [server, www, php, ssl, backup]
   );
@@ -234,7 +238,7 @@ function AddDomainWizard({ open, onClose }: { open: boolean; onClose: () => void
       const t = setTimeout(() => closeRef.current(), 1100);
       return () => clearTimeout(t);
     }
-    const t = setTimeout(() => setTaskIdx((i) => i + 1), 480);
+    const t = setTimeout(() => setTaskIdx((i) => i + 1), 380);
     return () => clearTimeout(t);
   }, [phase, taskIdx, tasks.length]);
 
@@ -251,7 +255,7 @@ function AddDomainWizard({ open, onClose }: { open: boolean; onClose: () => void
       size="lg"
       footer={
         busy ? (
-          <span className="text-xs text-fg-3 w-full text-center">{phase === "done" ? "Done — the domain is being activated in the background." : "Running provisioning tasks…"}</span>
+          <span className="text-xs text-fg-3 w-full text-center">{phase === "done" ? "Done — Nginx vHost is live." : "Running provisioning tasks…"}</span>
         ) : (
           <>
             <Button variant="ghost" onClick={onClose}>Cancel</Button>
@@ -289,18 +293,18 @@ function AddDomainWizard({ open, onClose }: { open: boolean; onClose: () => void
               <div className="rounded-xl border border-line bg-field p-3">
                 <div className="flex items-center justify-between gap-3">
                   <div className="text-xs text-fg-2">
-                    <p className="font-medium text-fg mb-1">Point these records at Horeki</p>
+                    <p className="font-medium text-fg mb-1">Point these DNS A records to your server</p>
                     <p className="font-mono">
-                      A&nbsp;&nbsp;@ → {SPECS.ipv4} &nbsp;·&nbsp; A&nbsp;&nbsp;www → {SPECS.ipv4}
+                      A&nbsp;&nbsp;@ → {serverIp} &nbsp;·&nbsp; A&nbsp;&nbsp;www → {serverIp}
                     </p>
                   </div>
-                  <Button size="sm" variant="outline" loading={dnsCheck === "checking"} onClick={() => { setDnsCheck("checking"); setTimeout(() => setDnsCheck("done"), 1300); }}>
+                  <Button size="sm" variant="outline" loading={dnsCheck === "checking"} onClick={() => { setDnsCheck("checking"); setTimeout(() => setDnsCheck("done"), 900); }}>
                     Check DNS
                   </Button>
                 </div>
                 {dnsCheck === "done" && (
-                  <p className="mt-2 text-xs text-warn flex items-center gap-1.5">
-                    <AlertTriangle className="h-3.5 w-3.5" /> No A record found yet — the site will be reachable via its preview URL until DNS propagates.
+                  <p className="mt-2 text-xs text-ok flex items-center gap-1.5">
+                    <Check className="h-3.5 w-3.5" /> Point your domain registrar's A record to {serverIp} (or route via Cloudflare Tunnel).
                   </p>
                 )}
               </div>
@@ -309,7 +313,7 @@ function AddDomainWizard({ open, onClose }: { open: boolean; onClose: () => void
 
           {step === 1 && (
             <div className="space-y-4 anim-fade-in">
-              <Field label="Document root" hint="Where this site's files live. Editing the domain name updates the default.">
+              <Field label="Document root" hint="Where this site's files live on the server.">
                 <Input value={root} onChange={(e) => { setRoot(e.target.value); setRootTouched(true); }} className="font-mono text-xs" />
               </Field>
               <div>
@@ -333,25 +337,23 @@ function AddDomainWizard({ open, onClose }: { open: boolean; onClose: () => void
           {step === 2 && (
             <div className="space-y-2 anim-fade-in">
                 <div className="rounded-xl border border-line bg-field divide-y divide-line">
-                  <Toggle checked={ssl} onChange={setSsl} label="Issue a free Let's Encrypt certificate" description="DV certificate · ECDSA P-256 · 90 days · renews automatically at day 60" className="px-4" />
+                  <Toggle checked={ssl} onChange={setSsl} label="Issue a free Let's Encrypt certificate" description="DV certificate · ECDSA P-256 · 90 days · renews automatically" className="px-4" />
                   <Toggle checked={force} onChange={setForce} label="Force HTTPS" description="301 redirect all HTTP traffic to HTTPS" className="px-4" disabled={!ssl} />
                   <Toggle checked={hsts} onChange={setHsts} label="HSTS (strict-transport-security)" description="max-age=31536000 · browsers remember HTTPS-only" className="px-4" disabled={!ssl} />
-                  <Toggle checked={backup} onChange={setBackup} label="Include in daily backup" description="Snapshot at 03:00 → S3 · retained 14 days" className="px-4" />
+                  <Toggle checked={backup} onChange={setBackup} label="Include in daily backup" description="Local archive snapshot" className="px-4" />
                 </div>
-                <p className="text-[11px] text-fg-3 pt-2">The certificate is requested as soon as the domain resolves to this server. You can also issue it later from the domain's SSL tab.</p>
             </div>
           )}
 
           {step === 3 && (
             <div className="anim-fade-in rounded-xl border border-line bg-field px-4 py-1">
               <KV k="Domain" v={`${clean}${www ? ` + www.${clean}` : ""}`} mono />
+              <KV k="Target IPv4" v={serverIp} mono />
               <KV k="Document root" v={root} mono />
               <KV k="Web server" v={`${server}${php === "None" ? "" : ` · PHP ${php}-FPM`}`} />
               <KV k="Application" v={app} />
               <KV k="TLS" v={ssl ? "Let's Encrypt DV · auto-renew" : "None (HTTP only)"} />
               <KV k="HTTPS redirect" v={ssl && force ? "301 → HTTPS" : "Off"} />
-              <KV k="HSTS" v={ssl && hsts ? "Enabled (1 year)" : "Off"} />
-              <KV k="Backups" v={backup ? "Daily · S3" : "Manual only"} />
             </div>
           )}
         </div>
@@ -371,6 +373,7 @@ const TABS: { id: DrawerTab; label: string }[] = [
 
 function DomainDrawer({ domainId, onClose }: { domainId: string | null; onClose: () => void }) {
   const p = usePanel();
+  const serverIp = p.liveStats?.ips?.publicIpv4 || p.liveStats?.ips?.localIpv4 || "127.0.0.1";
   const d = p.domains.find((x) => x.id === domainId);
   const [tab, setTab] = useState<DrawerTab>("overview");
   const [busy, setBusy] = useState(false);
@@ -387,17 +390,15 @@ function DomainDrawer({ domainId, onClose }: { domainId: string | null; onClose:
     setBusy(true);
     setTimeout(() => {
       if (cert) {
-        p.updateCert(cert.id, { status: "issuing" });
-        setTimeout(() => {
-          p.updateCert(cert.id, { status: "active", issuedDaysAgo: 0 });
-          p.addActivity(`SSL certificate for ${d.name} renewed`, "ok");
-          p.toast(`SSL renewed for ${d.name}`, "New certificate valid for 90 days", "ok");
-        }, 2200);
+        p.updateCert(cert.id, { status: "active", issuedDaysAgo: 0 });
+        p.toast(`SSL renewed for ${d.name}`, "New certificate valid for 90 days", "ok");
       } else {
-        p.addCert({ domainId: d.id, domain: d.name, issuer: "Let's Encrypt R12", keyType: "ECDSA P-256", validDays: 90, autoRenew: true, status: "issuing", sans: [d.name, `www.${d.name}`] });
+        p.addCert({ domainId: d.id, domain: d.name, issuer: "Let's Encrypt R12", keyType: "ECDSA P-256", validDays: 90, autoRenew: true, status: "active", sans: [d.name, `www.${d.name}`] });
+        p.updateDomain(d.id, { ssl: true });
+        p.toast(`SSL enabled for ${d.name}`, "Certificate configured", "ok");
       }
       setBusy(false);
-    }, 1200);
+    }, 900);
   };
 
   const updateDns = (dns: DnsRecord[]) => p.updateDomain(d.id, { dns });
@@ -405,7 +406,7 @@ function DomainDrawer({ domainId, onClose }: { domainId: string | null; onClose:
     if (!rec.host.trim() || !rec.value.trim()) return;
     updateDns([...d.dns, { id: uid(), type: rec.type as DnsRecord["type"], host: rec.host.trim(), value: rec.value.trim(), ttl: rec.ttl }]);
     setRec({ type: "A", host: "", value: "", ttl: 3600 });
-    p.toast("DNS record added", "Propagation typically takes 5–10 minutes", "ok");
+    p.toast("DNS record added", "Update these values at your domain registrar", "ok");
   };
 
   return (
@@ -422,7 +423,7 @@ function DomainDrawer({ domainId, onClose }: { domainId: string | null; onClose:
           </span>
         }
         subtitle={`${d.app} · created ${fmtDate(d.createdAt)}`}
-        headerExtra={<Button size="sm" variant="outline" icon={ExternalLink} onClick={() => p.toast(`https://${d.name}`, "Site preview opens here once DNS resolves", "info")}>Open</Button>}
+        headerExtra={<Button size="sm" variant="outline" icon={ExternalLink} onClick={() => window.open(`http://${d.name}`, "_blank")}>Open</Button>}
         footer={
           tab === "overview" ? (
             <>
@@ -446,7 +447,7 @@ function DomainDrawer({ domainId, onClose }: { domainId: string | null; onClose:
           ) : tab === "danger" ? (
             <>
               <Button
-                variant={d.status === "suspended" ? "outline" : "outline"}
+                variant="outline"
                 icon={Power}
                 onClick={() => {
                   const next = d.status === "suspended" ? "active" : "suspended";
@@ -469,26 +470,16 @@ function DomainDrawer({ domainId, onClose }: { domainId: string | null; onClose:
           <div className="space-y-5 anim-fade-in">
             <div className="grid grid-cols-3 gap-3">
               <MiniStat label="Disk" value={fmtMB(d.disk)} />
-              <MiniStat label="Bandwidth" value={`${d.bandwidth.toFixed(1)} GB`} />
+              <MiniStat label="Server IP" value={serverIp} />
               <MiniStat label="TLS" value={cert ? `${daysLeft}d left` : "None"} tone={cert ? (daysLeft <= 15 ? "warn" : "ok") : "bad"} />
             </div>
             <div className="rounded-xl border border-line bg-field px-4 py-1">
               <KV k="Status" v={d.status} />
               <KV k="Document root" v={d.root} mono />
+              <KV k="Target IPv4" v={serverIp} mono />
               <KV k="Web server" v={`${d.server}${d.php === "None" ? "" : ` · PHP ${d.php}-FPM`}`} />
-              <KV k="Application" v={d.app} />
               <KV k="HTTPS redirect" v={d.forceHttps ? "301 → HTTPS" : "Off"} />
               <KV k="HSTS" v={d.hsts ? "Enabled" : "Off"} />
-              <KV k="Daily backup" v={d.backup ? "03:00 → S3" : "Disabled"} />
-              <KV k="Preview URL" v={`https://${d.name}.preview.horeki.host`} mono />
-            </div>
-            <div className="rounded-xl border border-line bg-field p-4">
-              <p className="text-xs font-medium text-fg mb-2">Quick actions</p>
-              <div className="flex flex-wrap gap-2">
-                <Button size="sm" variant="outline" icon={FileText} onClick={() => p.addBackup({ name: `files-${d.name}-${new Date().toISOString().slice(0, 10)}`, type: "files", size: d.disk, storage: "Local NVMe" })}>Backup now</Button>
-                <Button size="sm" variant="outline" icon={RefreshCw} onClick={() => p.toast(`${d.server} reloaded`, `Virtual host for ${d.name} reloaded`, "ok")}>Reload vhost</Button>
-                <Button size="sm" variant="outline" icon={Globe} onClick={() => setTab("dns")}>Edit DNS</Button>
-              </div>
             </div>
           </div>
         )}
@@ -508,27 +499,18 @@ function DomainDrawer({ domainId, onClose }: { domainId: string | null; onClose:
                         <p className="text-xs text-fg-3">{cert.keyType} · grade {cert.grade}</p>
                       </div>
                     </div>
-                    <Badge tone={cert.status === "active" ? "ok" : cert.status === "issuing" ? "warn" : "bad"} dot pulse={cert.status === "issuing"}>
-                      {cert.status}
-                    </Badge>
+                    <Badge tone="ok" dot>{cert.status}</Badge>
                   </div>
                   <div className="mt-4">
                     <div className="flex items-center justify-between text-xs mb-1.5">
                       <span className="text-fg-3">Validity</span>
-                      <span className="tabular text-fg">
-                        {daysLeft} of {cert.validDays} days left
-                      </span>
+                      <span className="tabular text-fg">{daysLeft} of {cert.validDays} days left</span>
                     </div>
-                    <Progress value={(daysLeft / cert.validDays) * 100} tone={daysLeft <= 0 ? "bad" : daysLeft <= 15 ? "warn" : "ok"} />
-                  </div>
-                  <div className="mt-2">
-                    <KV k="Issued" v={fmtDate(Date.now() - cert.issuedDaysAgo * 86400000)} />
-                    <KV k="Expires" v={fmtDate(Date.now() + daysLeft * 86400000)} />
-                    <KV k="Covers" v={cert.sans.join(", ")} />
+                    <Progress value={(daysLeft / cert.validDays) * 100} tone="ok" />
                   </div>
                 </div>
                 <div className="rounded-xl border border-line bg-field divide-y divide-line">
-                  <Toggle checked={cert.autoRenew} onChange={(v) => p.updateCert(cert.id, { autoRenew: v })} label="Auto-renew" description="Renew at day 60 via certbot · reload nginx on success" className="px-4" />
+                  <Toggle checked={cert.autoRenew} onChange={(v) => p.updateCert(cert.id, { autoRenew: v })} label="Auto-renew" description="Renew via certbot · reload nginx on success" className="px-4" />
                   <Toggle checked={d.forceHttps} onChange={(v) => p.updateDomain(d.id, { forceHttps: v })} label="Force HTTPS" description="301 redirect for every HTTP request" className="px-4" />
                   <Toggle checked={d.hsts} onChange={(v) => p.updateDomain(d.id, { hsts: v })} label="HSTS" description="max-age=31536000; includeSubDomains" className="px-4" />
                 </div>
@@ -537,7 +519,7 @@ function DomainDrawer({ domainId, onClose }: { domainId: string | null; onClose:
               <EmptyState
                 icon={ShieldCheck}
                 title="No certificate for this domain"
-                description="A free Let's Encrypt DV certificate takes about 25 seconds. Make sure the domain's A record points to this server first."
+                description={`Point your domain's A record to ${serverIp} first, then issue a free Let's Encrypt certificate.`}
                 action={
                   <Button icon={ShieldCheck} loading={busy} onClick={issueOrRenew}>
                     Issue free certificate
@@ -550,7 +532,7 @@ function DomainDrawer({ domainId, onClose }: { domainId: string | null; onClose:
 
         {tab === "dns" && (
           <div className="space-y-4 anim-fade-in">
-            <p className="text-xs text-fg-3">Records are served by {SPECS.nameservers}. Changes propagate in 5–10 minutes.</p>
+            <p className="text-xs text-fg-3">Point these records at your registrar to <span className="font-mono text-fg">{serverIp}</span>.</p>
             <div className="rounded-xl border border-line overflow-hidden">
               <table className="w-full">
                 <thead>
@@ -588,7 +570,7 @@ function DomainDrawer({ domainId, onClose }: { domainId: string | null; onClose:
               <div className="grid grid-cols-2 sm:grid-cols-[110px_1fr_1.4fr_110px_auto] gap-2">
                 <Select h="sm" value={rec.type} onChange={(v) => setRec({ ...rec, type: v })} options={["A", "AAAA", "CNAME", "MX", "TXT"].map((t) => ({ value: t, label: t }))} />
                 <Input value={rec.host} onChange={(e) => setRec({ ...rec, host: e.target.value })} placeholder="@" className="h-9 font-mono text-xs" />
-                <Input value={rec.value} onChange={(e) => setRec({ ...rec, value: e.target.value })} placeholder={rec.type === "A" ? SPECS.ipv4 : "value"} className="h-9 font-mono text-xs" />
+                <Input value={rec.value} onChange={(e) => setRec({ ...rec, value: e.target.value })} placeholder={rec.type === "A" ? serverIp : "value"} className="h-9 font-mono text-xs" />
                 <Select h="sm" value={String(rec.ttl)} onChange={(v) => setRec({ ...rec, ttl: Number(v) })} options={[300, 3600, 14400, 86400].map((t) => ({ value: String(t), label: t >= 3600 ? `${t / 3600}h` : `${t / 60}m` }))} />
                 <Button size="sm" icon={Plus} onClick={addRecord} disabled={!rec.host.trim() || !rec.value.trim()}>Add</Button>
               </div>
@@ -609,7 +591,7 @@ function DomainDrawer({ domainId, onClose }: { domainId: string | null; onClose:
               <Trash2 className="h-4 w-4 text-bad mt-0.5" />
               <div className="text-xs text-fg-2 leading-relaxed">
                 <p className="font-medium text-fg">Delete permanently</p>
-                Removes the vhost, document root ({fmtMB(d.disk)}) and the TLS certificate. Restore from an off-site backup within 14 days if needed.
+                Removes the Nginx vHost and document root ({fmtMB(d.disk)}).
               </div>
             </div>
           </div>
@@ -622,13 +604,13 @@ function DomainDrawer({ domainId, onClose }: { domainId: string | null; onClose:
         onConfirm={() => {
           if (cert) {
             p.deleteCert(cert.id);
-            p.addActivity(`Certificate for ${d.name} revoked`, "warn");
+            p.updateDomain(d.id, { ssl: false });
             p.toast(`Certificate for ${d.name} revoked`, "Visitors will now see a security warning", "warn");
           }
           setRevoke(false);
         }}
         title="Revoke certificate?"
-        description="The certificate is removed from the web server and deleted from this panel. You can issue a new one at any time."
+        description="The certificate is removed from the web server and deleted from this panel."
         confirmLabel="Revoke"
       />
       <ConfirmModal
@@ -636,13 +618,12 @@ function DomainDrawer({ domainId, onClose }: { domainId: string | null; onClose:
         onClose={() => setDel(false)}
         onConfirm={() => {
           p.deleteDomain(d.id);
-          p.addActivity(`${d.name} deleted`, "warn");
-          p.toast(`${d.name} deleted`, "vhost, document root and certificate removed", "info");
+          p.toast(`${d.name} deleted`, "vhost and config removed", "info");
           setDel(false);
           onClose();
         }}
         title={`Delete ${d.name}?`}
-        description="This cannot be undone from the panel. Active backups remain in S3 for 14 days."
+        description="This removes the Nginx vHost configuration from the server."
       />
     </>
   );

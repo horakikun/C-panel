@@ -26,6 +26,7 @@ export interface LiveSystemStats {
   hostname: string;
   platform: string;
   uptimeSeconds: number;
+  ips: { publicIpv4: string; localIpv4: string };
   cpu: { model: string; cores: number; usagePercent: number; loadAvg: number[] };
   memory: { totalBytes: number; usedBytes: number; freeBytes: number; percent: number };
   disk: { totalBytes: number; usedBytes: number; freeBytes: number; percent: number };
@@ -234,10 +235,14 @@ export function PanelProvider({ children }: { children: ReactNode }) {
     };
   }, [loggedIn, prefs.refresh, prefs.interval]);
 
-  /* real Nginx domains */
+  /* real Nginx domains & Mailboxes */
   const [domains, setDomains] = useState<Domain[]>([]);
+  const [emails, setEmails] = useState<EmailAccount[]>([]);
+
   useEffect(() => {
     if (!loggedIn) return;
+    const realIp = liveStats?.ips?.publicIpv4 || liveStats?.ips?.localIpv4 || "127.0.0.1";
+
     apiFetch<{ domains: Array<{ id: string; domain: string; root: string; phpVersion: string; ssl: boolean; status: string; createdAt: string }> }>("/api/domains")
       .then((res) => {
         setDomains(
@@ -256,16 +261,21 @@ export function PanelProvider({ children }: { children: ReactNode }) {
             disk: 12,
             bandwidth: 0,
             createdAt: d.createdAt,
-            dns: M.defaultDns(d.domain),
+            dns: M.defaultDns(d.domain).map((rec) => (rec.type === "A" ? { ...rec, value: realIp } : rec)),
           }))
         );
       })
       .catch(() => {});
-  }, [loggedIn]);
+
+    apiFetch<{ emails: EmailAccount[] }>("/api/mail")
+      .then((res) => setEmails(res.emails || []))
+      .catch(() => {});
+  }, [loggedIn, liveStats?.ips?.publicIpv4, liveStats?.ips?.localIpv4]);
 
   const addDomain = useCallback(
     (input: NewDomain) => {
       const tempId = M.uid();
+      const realIp = liveStats?.ips?.publicIpv4 || liveStats?.ips?.localIpv4 || "127.0.0.1";
       const optimistic: Domain = {
         ...input,
         id: tempId,
@@ -274,14 +284,14 @@ export function PanelProvider({ children }: { children: ReactNode }) {
         disk: 0.1,
         bandwidth: 0,
         createdAt: M.nowIso(),
-        dns: M.defaultDns(input.name),
+        dns: M.defaultDns(input.name).map((rec) => (rec.type === "A" ? { ...rec, value: realIp } : rec)),
       };
       setDomains((ds) => [optimistic, ...ds]);
       addActivity(`Provisioning Nginx vHost for ${input.name}...`, "info");
 
       apiFetch<{ domain: { id: string; domain: string; root: string; createdAt: string } }>("/api/domains", {
         method: "POST",
-        body: JSON.stringify({ domain: input.name, phpVersion: input.php }),
+        body: JSON.stringify({ domain: input.name, root: input.root, phpVersion: input.php }),
       })
         .then((res) => {
           setDomains((ds) =>
@@ -297,7 +307,7 @@ export function PanelProvider({ children }: { children: ReactNode }) {
 
       return tempId;
     },
-    [addActivity, toast]
+    [addActivity, toast, liveStats]
   );
   const updateDomain = useCallback((id: string, patch: Partial<Domain>) => setDomains((ds) => ds.map((d) => (d.id === id ? { ...d, ...patch } : d))), []);
   const deleteDomain = useCallback(
@@ -358,13 +368,30 @@ export function PanelProvider({ children }: { children: ReactNode }) {
     [addActivity, toast]
   );
 
-  /* mail */
-  const [emails, setEmails] = useState<EmailAccount[]>([]);
-  const addEmail = useCallback((e: Omit<EmailAccount, "id" | "used" | "forwarders" | "status">) => {
-    setEmails((l) => [{ ...e, id: M.uid(), used: 0, forwarders: [], status: "active" }, ...l]);
-  }, []);
+  /* real mail actions */
+  const addEmail = useCallback(
+    (e: Omit<EmailAccount, "id" | "used" | "forwarders" | "status">) => {
+      apiFetch<{ email: EmailAccount }>("/api/mail", {
+        method: "POST",
+        body: JSON.stringify({ address: e.address, quota: e.quota }),
+      })
+        .then((res) => {
+          setEmails((l) => [res.email, ...l]);
+          addActivity(`Mailbox ${e.address} created`, "ok");
+          toast(`Mailbox ${e.address} created`, "Saved in server mail directory", "ok");
+        })
+        .catch((err) => toast("Mailbox failed", err.message, "bad"));
+    },
+    [addActivity, toast]
+  );
   const updateEmail = useCallback((id: string, patch: Partial<EmailAccount>) => setEmails((l) => l.map((e) => (e.id === id ? { ...e, ...patch } : e))), []);
-  const deleteEmail = useCallback((id: string) => setEmails((l) => l.filter((e) => e.id !== id)), []);
+  const deleteEmail = useCallback(
+    (id: string) => {
+      setEmails((l) => l.filter((e) => e.id !== id));
+      apiFetch(`/api/mail/${id}`, { method: "DELETE" }).catch(() => {});
+    },
+    []
+  );
 
   /* cron */
   const [crons, setCrons] = useState<CronJob[]>([]);
