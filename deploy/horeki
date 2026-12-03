@@ -66,7 +66,7 @@ npm_install() {
     if [[ -f package-lock.json ]]; then npm ci --no-audit --no-fund --loglevel=error
     else npm install --no-audit --no-fund --loglevel=error; fi'
 }
-build_dist() {  # builds into dist.new, then swaps: dist → dist.prev, dist.new → dist
+build_dist() {  # builds into dist.new, then swaps: dist -> dist.prev, dist.new -> dist
   step "Building (as $APP_USER)"
   as_app env APP_DIR="$APP_DIR" bash -c '
     set -euo pipefail
@@ -77,6 +77,11 @@ build_dist() {  # builds into dist.new, then swaps: dist → dist.prev, dist.new
     rm -rf dist.prev
     if [[ -d dist ]]; then mv dist dist.prev; fi
     mv dist.new dist'
+  if [[ -d "$APP_DIR/src/server" ]]; then
+    step "Updating backend API"
+    (cd "$APP_DIR/src/server" && npm install --omit=dev --silent)
+    systemctl restart horeki-api 2>/dev/null || true
+  fi
 }
 install_self() {
   if [[ -f "$APP_DIR/deploy/horeki" ]]; then
