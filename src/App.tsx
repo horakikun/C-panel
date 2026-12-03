@@ -11,6 +11,7 @@ import { Files } from "./pages/Files";
 import { DeployPage } from "./pages/Deploy";
 import { BackupsPage, CronPage, EmailPage, LogsPage, SettingsPage, SoftwarePage } from "./pages/Extras";
 import { AIChatDrawer } from "./components/ai";
+import { WebTerminal } from "./components/WebTerminal";
 import { Button, Logo, ToneIcon } from "./components/ui";
 
 class ErrorBoundary extends Component<{ children: ReactNode; full?: boolean }, { error: Error | null }> {
@@ -100,7 +101,12 @@ function Root() {
       page = <CronPage />;
       break;
     case "logs":
-      page = <LogsPage />;
+      page = (
+        <div className="space-y-6">
+          <WebTerminal />
+          <LogsPage />
+        </div>
+      );
       break;
     case "settings":
       page = <SettingsPage />;
