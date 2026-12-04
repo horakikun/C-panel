@@ -20,7 +20,7 @@ import {
   Upload,
 } from "lucide-react";
 import { usePanel } from "../store";
-import { apiFetch, getToken } from "../utils/api";
+import { apiFetch } from "../utils/api";
 import { fmtDateTime } from "../data/mock";
 import { Badge, Button, Card, ConfirmModal, CopyButton, Field, IconBtn, Input, Modal, Td, Th } from "../components/ui";
 
@@ -56,11 +56,22 @@ const iconFor = (n: FsItem) => {
   return File;
 };
 
+function arrayBufferToBase64(buf: ArrayBuffer): string {
+  const bytes = new Uint8Array(buf);
+  const chunkSize = 0x8000;
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
 export function Files() {
   const p = usePanel();
   const [currentDir, setCurrentDir] = useState("/var/www");
   const [items, setItems] = useState<FsItem[]>([]);
   const [loading, setLoading] = useState(false);
+  const [uploading, setUploading] = useState(false);
   const [q, setQ] = useState("");
   const [creating, setCreating] = useState<"dir" | "file" | null>(null);
   const [newName, setNewName] = useState("");
@@ -130,25 +141,42 @@ export function Files() {
       setCreating(null);
       setNewName("");
       p.toast(type === "dir" ? "Folder created" : "File created", full, "ok");
-      loadDir(currentDir);
+      await loadDir(currentDir);
     } catch (err: any) {
       p.toast("Create failed", err.message, "bad");
     }
   };
 
   const uploadFiles = async (files: FileList | null) => {
-    if (!files || !files.length) return;
-    let count = 0;
-    for (const file of Array.from(files)) {
-      const text = await file.text();
-      await apiFetch("/api/files/save", {
-        method: "POST",
-        body: JSON.stringify({ path: joinPath(currentDir, file.name), content: text }),
-      });
-      count++;
+    if (!files || !files.length || uploading) return;
+    setUploading(true);
+    let uploadedCount = 0;
+    try {
+      for (const file of Array.from(files)) {
+        if (file.size > 35 * 1024 * 1024) {
+          p.toast("File too large", `${file.name} exceeds 35MB upload limit`, "warn");
+          continue;
+        }
+        const buf = await file.arrayBuffer();
+        const base64 = arrayBufferToBase64(buf);
+        await apiFetch("/api/files/upload", {
+          method: "POST",
+          body: JSON.stringify({
+            path: joinPath(currentDir, file.name),
+            base64,
+          }),
+        });
+        uploadedCount++;
+      }
+      if (uploadedCount > 0) {
+        p.toast(`Uploaded ${uploadedCount} file${uploadedCount > 1 ? "s" : ""}`, currentDir, "ok");
+        await loadDir(currentDir);
+      }
+    } catch (err: any) {
+      p.toast("Upload failed", err.message || "Check connection or file size", "bad");
+    } finally {
+      setUploading(false);
     }
-    p.toast(`Uploaded ${count} file${count > 1 ? "s" : ""}`, currentDir, "ok");
-    loadDir(currentDir);
   };
 
   const openItem = async (item: FsItem) => {
@@ -175,7 +203,7 @@ export function Files() {
       });
       p.toast("File saved", editing.fullPath, "ok");
       setEditing(null);
-      loadDir(currentDir);
+      await loadDir(currentDir);
     } catch (err: any) {
       p.toast("Save failed", err.message, "bad");
     } finally {
@@ -196,7 +224,7 @@ export function Files() {
       });
       setRenaming(null);
       p.toast("Renamed", `${oldName} → ${clean}`, "ok");
-      loadDir(currentDir);
+      await loadDir(currentDir);
     } catch (err: any) {
       p.toast("Rename failed", err.message, "bad");
     }
@@ -209,7 +237,7 @@ export function Files() {
         body: JSON.stringify({ path: joinPath(currentDir, item.name) }),
       });
       p.toast("Deleted", item.name, "info");
-      loadDir(currentDir);
+      await loadDir(currentDir);
     } catch (err: any) {
       p.toast("Delete failed", err.message, "bad");
     }
@@ -265,7 +293,7 @@ export function Files() {
 
   const goUp = () => {
     if (currentDir === "/") return;
-    const parent = path.dirname ? currentDir.split("/").slice(0, -1).join("/") || "/" : "/";
+    const parent = currentDir.split("/").slice(0, -1).join("/") || "/";
     loadDir(parent);
   };
 
@@ -291,8 +319,8 @@ export function Files() {
               e.target.value = "";
             }}
           />
-          <Button variant="outline" icon={Upload} onClick={() => uploadRef.current?.click()}>
-            Upload
+          <Button variant="outline" icon={Upload} loading={uploading} onClick={() => uploadRef.current?.click()}>
+            {uploading ? "Uploading…" : "Upload"}
           </Button>
           <Button variant="outline" icon={File} onClick={() => { setCreating("file"); setNewName(""); }}>
             New file

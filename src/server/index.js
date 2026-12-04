@@ -12,7 +12,7 @@ const DATA_DIR = process.env.HOREKI_DATA_DIR || '/opt/horeki/data';
 const STATE_FILE = `${DATA_DIR}/state.json`;
 
 app.use(cors());
-app.use(express.json({ limit: '5mb' }));
+app.use(express.json({ limit: '50mb' }));
 
 if (!fs.existsSync(DATA_DIR)) {
   fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -466,6 +466,21 @@ app.post('/api/files/save', requireAuth, (req, res) => {
   }
 });
 
+app.post('/api/files/upload', requireAuth, (req, res) => {
+  const filePath = resolveSafePath(req.body?.path, '');
+  const base64Data = String(req.body?.base64 ?? '');
+  if (!filePath) return res.status(400).json({ error: 'File path required' });
+  if (!base64Data) return res.status(400).json({ error: 'Empty file payload' });
+  try {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    const buffer = Buffer.from(base64Data, 'base64');
+    fs.writeFileSync(filePath, buffer);
+    res.json({ ok: true, path: filePath, size: buffer.length });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 app.post('/api/files/mkdir', requireAuth, (req, res) => {
   const dirPath = resolveSafePath(req.body?.path, '');
   if (!dirPath) return res.status(400).json({ error: 'Path required' });
@@ -576,4 +591,3 @@ app.delete('/api/ftp/users/:username', requireAuth, (req, res) => {
 app.listen(PORT, '127.0.0.1', () => {
   console.log(`Horeki Backend Agent listening on 127.0.0.1:${PORT}`);
 });
-```[cite: 10]
