@@ -2,6 +2,7 @@ import express from 'express';
 import cors from 'cors';
 import fs from 'node:fs';
 import os from 'node:os';
+import path from 'node:path';
 import crypto from 'node:crypto';
 import { execSync, spawn } from 'node:child_process';
 
@@ -30,7 +31,8 @@ function loadState() {
       domains: [],
       databases: [],
       emails: [],
-      backups: []
+      backups: [],
+      ftpUsers: []
     };
     fs.writeFileSync(STATE_FILE, JSON.stringify(initial, null, 2));
     return initial;
@@ -40,6 +42,7 @@ function loadState() {
   if (!parsed.domains) parsed.domains = [];
   if (!parsed.databases) parsed.databases = [];
   if (!parsed.backups) parsed.backups = [];
+  if (!parsed.ftpUsers) parsed.ftpUsers = [];
   return parsed;
 }
 
@@ -389,6 +392,195 @@ app.delete('/api/mail/:id', requireAuth, (req, res) => {
   res.json({ ok: true });
 });
 
+// --- Real File Manager API ---
+function resolveSafePath(inputPath, fallback = '/var/www') {
+  const raw = String(inputPath || '').trim();
+  const base = raw || fallback;
+  return path.resolve('/', base.replace(/^\/+/, ''));
+}
+
+app.get('/api/files/list', requireAuth, (req, res) => {
+  const targetDir = resolveSafePath(req.query.path, '/var/www');
+  try {
+    if (!fs.existsSync(targetDir)) {
+      fs.mkdirSync(targetDir, { recursive: true });
+    }
+    const stat = fs.statSync(targetDir);
+    if (!stat.isDirectory()) {
+      return res.status(400).json({ error: 'Not a directory' });
+    }
+
+    const entries = fs.readdirSync(targetDir, { withFileTypes: true }).map((dirent) => {
+      const fullPath = path.join(targetDir, dirent.name);
+      let s;
+      try {
+        s = fs.lstatSync(fullPath);
+      } catch {
+        return null;
+      }
+      const isDir = s.isDirectory();
+      const modeNum = s.mode & 0o777;
+      const perms = (isDir ? 'd' : '-') +
+        ((modeNum & 0o400) ? 'r' : '-') + ((modeNum & 0o200) ? 'w' : '-') + ((modeNum & 0o100) ? 'x' : '-') +
+        ((modeNum & 0o040) ? 'r' : '-') + ((modeNum & 0o020) ? 'w' : '-') + ((modeNum & 0o010) ? 'x' : '-') +
+        ((modeNum & 0o004) ? 'r' : '-') + ((modeNum & 0o002) ? 'w' : '-') + ((modeNum & 0o001) ? 'x' : '-');
+
+      return {
+        name: dirent.name,
+        type: isDir ? 'dir' : 'file',
+        size: isDir ? 0 : s.size,
+        modified: s.mtime.toISOString(),
+        perms
+      };
+    }).filter(Boolean);
+
+    res.json({ path: targetDir, items: entries });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/files/read', requireAuth, (req, res) => {
+  const filePath = resolveSafePath(req.query.path, '');
+  if (!filePath || !fs.existsSync(filePath)) {
+    return res.status(404).json({ error: 'File not found' });
+  }
+  const s = fs.statSync(filePath);
+  if (s.isDirectory()) return res.status(400).json({ error: 'Cannot read directory' });
+  if (s.size > 2 * 1024 * 1024) {
+    return res.status(400).json({ error: 'File larger than 2MB — download instead' });
+  }
+  const content = fs.readFileSync(filePath, 'utf8');
+  res.json({ path: filePath, content, size: s.size });
+});
+
+app.post('/api/files/save', requireAuth, (req, res) => {
+  const filePath = resolveSafePath(req.body?.path, '');
+  if (!filePath) return res.status(400).json({ error: 'Path required' });
+  try {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    fs.writeFileSync(filePath, String(req.body?.content ?? ''), 'utf8');
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/files/mkdir', requireAuth, (req, res) => {
+  const dirPath = resolveSafePath(req.body?.path, '');
+  if (!dirPath) return res.status(400).json({ error: 'Path required' });
+  try {
+    fs.mkdirSync(dirPath, { recursive: true });
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/files/rename', requireAuth, (req, res) => {
+  const oldPath = resolveSafePath(req.body?.oldPath, '');
+  const newPath = resolveSafePath(req.body?.newPath, '');
+  if (!oldPath || !newPath) return res.status(400).json({ error: 'Both oldPath and newPath required' });
+  try {
+    fs.renameSync(oldPath, newPath);
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/files/delete', requireAuth, (req, res) => {
+  const target = resolveSafePath(req.body?.path, '');
+  if (!target || target === '/' || target === '/var/www' || target === '/opt/horeki/app') {
+    return res.status(400).json({ error: 'Refusing to delete protected root directory' });
+  }
+  try {
+    fs.rmSync(target, { recursive: true, force: true });
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// --- Real SFTP / FTP User Management ---
+app.get('/api/ftp/users', requireAuth, (_req, res) => {
+  const state = loadState();
+  if (!state.ftpUsers) state.ftpUsers = [];
+  let vsftpdActive = false;
+  try {
+    execSync('systemctl is-active --quiet vsftpd');
+    vsftpdActive = true;
+  } catch {
+    vsftpdActive = false;
+  }
+  res.json({ users: state.ftpUsers, vsftpdActive, ips: getServerIps() });
+});
+
+app.post('/api/ftp/users', requireAuth, (req, res) => {
+  const { username, password, directory = '/var/www' } = req.body || {};
+  const cleanUser = String(username || '').trim().toLowerCase().replace(/[^a-z0-9_-]/g, '');
+  const cleanDir = resolveSafePath(directory, '/var/www');
+  if (!cleanUser || !password || String(password).length < 6) {
+    return res.status(400).json({ error: 'Username and password (min 6 chars) required' });
+  }
+
+  try {
+    fs.mkdirSync(cleanDir, { recursive: true });
+    try {
+      execSync(`id -u ${cleanUser}`, { stdio: 'ignore' });
+    } catch {
+      execSync(`useradd -m -d "${cleanDir}" -s /usr/sbin/nologin ${cleanUser}`);
+    }
+    execSync(`echo "${cleanUser}:${password}" | chpasswd`);
+
+    const state = loadState();
+    if (!state.ftpUsers) state.ftpUsers = [];
+    const existingIdx = state.ftpUsers.findIndex((u) => u.username === cleanUser);
+    const record = {
+      username: cleanUser,
+      directory: cleanDir,
+      protocol: 'SFTP / SSH',
+      port: 22,
+      createdAt: new Date().toISOString()
+    };
+    if (existingIdx >= 0) state.ftpUsers[existingIdx] = record;
+    else state.ftpUsers.push(record);
+    saveState(state);
+
+    res.json({ ok: true, user: record });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.delete('/api/ftp/users/:username', requireAuth, (req, res) => {
+  const cleanUser = String(req.params.username || '').trim().toLowerCase().replace(/[^a-z0-9_-]/g, '');
+  if (!cleanUser || cleanUser === 'root' || cleanUser === 'horeki') {
+    return res.status(400).json({ error: 'Cannot remove system user' });
+  }
+  try {
+    try {
+      execSync(`userdel ${cleanUser}`, { stdio: 'ignore' });
+    } catch {
+      // Ignore if already deleted on OS
+    }
+    const state = loadState();
+    state.ftpUsers = (state.ftpUsers || []).filter((u) => u.username !== cleanUser);
+    saveState(state);
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 app.listen(PORT, '127.0.0.1', () => {
   console.log(`Horeki Backend Agent listening on 127.0.0.1:${PORT}`);
 });
+```[cite: 10]
+
+### Next Step:
+1. `src/server/index.js` ko upar diye gaye full code se replace kar ke save karein[cite: 10].
+2. `src/pages/Files.tsx` ko pichle turn wale full code se replace kar ke save karein.
+3. GitHub Desktop se push karein aur server par **`horeki update`** chala kar `Ctrl + Shift + R` se refresh karein.
+
+Jab yeh push ho jaye, toh bataiye—isse aage kaunsa module real karna hai (jaise **SSL / Certbot**, **Databases**, ya **Deploy / Installer**)?
