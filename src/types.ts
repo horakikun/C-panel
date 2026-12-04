@@ -44,6 +44,78 @@ export interface Domain {
 
 export type CertStatus = "active" | "issuing" | "expired" | "error";
 
+/* ── live SSL module (GET /api/ssl) ── */
+export type SslStatus = "active" | "expiring" | "expired" | "missing";
+export type SslSource = "letsencrypt" | "self-signed" | "missing";
+export type SslMode = "production" | "staging" | "self-signed";
+
+export interface SslCertificate {
+  domain: string;
+  source: SslSource;
+  issuer: string | null;
+  notBefore: string | null;
+  notAfter: string | null;
+  serial: string | null;
+  sans: string[];
+  keyType: string | null;
+  daysRemaining: number | null;
+  percentRemaining: number | null;
+  autoRenew: boolean;
+  mode: SslMode;
+  status: SslStatus;
+  trusted: boolean;
+  renewal: { path: string; authenticator: string | null; server: string | null } | null;
+  paths: { dir: string; fullchain: string; privkey: string } | null;
+  lastRenewalLog: string | null;
+}
+
+export interface SslSummary {
+  total: number;
+  active: number;
+  expiring: number;
+  expired: number;
+  missing: number;
+  letsencrypt: number;
+  selfSigned: number;
+  trusted: number;
+  expiringThresholdDays: number;
+  coverage: number;
+}
+
+export interface SslEnvironment {
+  certificates: SslCertificate[];
+  summary: SslSummary;
+  domains: string[];
+  tools: { certbot: boolean; openssl: boolean; nginx: boolean; nginxActive: boolean; certbotVersion: string | null };
+  nat: { ip: string; private: boolean; publicOk: boolean; notes: string[] };
+  ips: { publicIpv4: string; localIpv4: string };
+  scheduled: { timer: string | null; cron: boolean; renewalHook: boolean };
+  lastRenewAt: string | null;
+  lastIssueAt: string | null;
+}
+
+/** Result of an issue/renew/delete call — the panel renders `log` verbatim. */
+export interface SslRunResult {
+  ok?: boolean;
+  error?: string;
+  domain?: string;
+  mode?: SslMode;
+  command?: string;
+  steps?: string[];
+  log?: string[];
+  hints?: string[];
+  warning?: string;
+  stagingNote?: string;
+  note?: string;
+  certificate?: SslCertificate | null;
+  certificates?: SslCertificate[];
+  notDue?: boolean;
+  nginxReloaded?: boolean;
+  certbotExit?: number;
+  lastRenewAt?: string | null;
+  lastIssueAt?: string | null;
+}
+
 export interface Cert {
   id: string;
   domainId: string;

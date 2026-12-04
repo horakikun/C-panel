@@ -52,6 +52,15 @@ Let's Encrypt certificate auto-issue hota hai, HTTP → HTTPS force, auto-renew 
 | `sudo horeki sftp` | SFTP accounts, folders aur permission mode list |
 | `sudo horeki uninstall` | sab hatana (nginx aur certificates rehte hain) |
 
+**SSL / TLS:** panel ke **SSL / TLS** page par sab kuch real hai — `GET /api/ssl`
+`/etc/letsencrypt/live` aur `/etc/ssl/horeki` scan karta hai, aur issue / renew /
+delete asli `certbot` / `openssl` chalate hain (koi mock data nahi). Teen modes:
+**Let's Encrypt Production**, **Staging** (rate-limit safe test), aur
+**Local Self-Signed (NAT / LXD Dev)** — jo bina public port 80 ke kaam karta hai.
+NAT/private IP (jaise horaki ka `10.100.78.150`) ho to panel warning banner aur
+port-forward command dikhata hai. Detail + verification commands:
+[`docs/SSL.md`](docs/SSL.md).
+
 **SFTP/FTP accounts:** panel ke **File Manager → FTP / SFTP Users** se banao.
 Har account ka ek folder hota hai aur ek permission level — **read-only** ya
 **read & write**. Path validate hota hai (`..` traversal, `/etc`, allow-list se
@@ -144,6 +153,9 @@ Code jaan-boojh kar chhote files me toda gaya hai taaki ek request = ek file.
 | **Backend jodna (real nginx/SSL/DB)** | `src/store.tsx` — saare panel actions (`addDomain`, `addCert`, `addDb`…) yahin hain, yahin se `fetch('/api/…')` aayega |
 | Installer / update script | `deploy/install.sh`, `deploy/horeki`, `deploy/sync.sh` |
 | SFTP path/permission rules | `src/server/sftp.js` (+ `src/server/tests/sftp.test.js`) |
+| SSL domain/expiry/command rules | `src/server/ssl.js` (+ `src/server/tests/ssl.test.js`) |
+| SSL API endpoints | `src/server/index.js` → `// SSL / Certbot management` |
+| SSL page (issue modal, live table) | `src/pages/SSL.tsx` · types in `src/types.ts` |
 | SFTP account UI | `src/pages/Files.tsx` → "FTP / SFTP Users" modal |
 | SFTP allow-list, host, port | `/etc/horeki/api.env` (server par) |
 
@@ -186,6 +198,9 @@ covered — no root, no container, no network needed.
 | API down (`502` on `/api/`) | `sudo journalctl -u horeki-api -n 50`, phir `sudo bash deploy/install-api.sh` |
 | SFTP login fail | `systemctl status ssh`, `grep Subsystem /etc/ssh/sshd_config`, `sudo horeki sftp` |
 | SFTP read-only user write kar raha | panel me account edit karke level re-save karo |
+| SSL issue fail ("Timeout during connect") | DNS A record + public port 80 forward chahiye; ya **Staging** se test karo, ya **Self-Signed** use karo |
+| `certbot missing` | `sudo apt-get install -y certbot python3-certbot-nginx` |
+| Renew hua par browser purana cert dikha raha | reload hook install karo: `docs/SSL.md` §5.5 |
 | Login kaam nahi karta | Prototype me *koi bhi* username/password chalta hai (min 4 letters password) |
 
 ---
@@ -196,6 +211,7 @@ covered — no root, no container, no network needed.
 src/            React app (pages, components, store, data)
   server/       backend agent (Express) — nginx/SSL/DB/SFTP/file APIs
     sftp.js     pure path + permission + connection-info logic (unit tested)
+    ssl.js      pure domain/expiry/command/nginx logic (unit tested)
     tests/      node --test tests, no server needed
 deploy/
   install.sh    Ubuntu installer (nginx + Node + build + site + API)
@@ -207,6 +223,7 @@ deploy/
   build-info.mjs writes dist/version.json (panel's "Deploy & updates" page reads it)
   docker.nginx.conf
 docs/SFTP-AND-DEPLOY.md   SFTP folders/permissions + deploy runbook + verification
+docs/SSL.md               SSL/Certbot modes, endpoints, vanced verification
 Dockerfile · docker-compose.yml
 .github/workflows/deploy.yml   build + optional pages/ssh deploy
 ```

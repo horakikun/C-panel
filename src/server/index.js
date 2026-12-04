@@ -6,6 +6,26 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { execSync, execFileSync, spawn } from 'node:child_process';
 import {
+  EXPIRING_THRESHOLD_DAYS,
+  certificateRecord,
+  describeNat,
+  isSelfSignedIssuer,
+  normalizeMode,
+  parseOpensslX509,
+  referencesCertificate,
+  serverBlockMatchesDomain,
+  renderSelfSignedVhost,
+  renderVhost,
+  stripSslFromConfig,
+  validateDomain,
+  validateEmail,
+  buildCertbotDeleteArgs,
+  buildCertbotIssueArgs,
+  buildCertbotRenewArgs,
+  buildCertbotRevokeArgs,
+  buildSelfSignedArgs
+} from './ssl.js';
+import {
   DEFAULT_ALLOWED_ROOTS,
   PERMISSION_MODES,
   buildConnectionInfo,
@@ -62,7 +82,8 @@ function loadState() {
       emails: [],
       backups: [],
       ftpUsers: [],
-      sftp: {}
+      sftp: {},
+      ssl: { trackedDomains: [], lastRenewAt: null, lastIssueAt: null }
     };
     fs.writeFileSync(STATE_FILE, JSON.stringify(initial, null, 2));
     return initial;
@@ -74,6 +95,8 @@ function loadState() {
   if (!parsed.backups) parsed.backups = [];
   if (!parsed.ftpUsers) parsed.ftpUsers = [];
   if (!parsed.sftp) parsed.sftp = {};
+  if (!parsed.ssl) parsed.ssl = { trackedDomains: [] };
+  if (!Array.isArray(parsed.ssl.trackedDomains)) parsed.ssl.trackedDomains = [];
   // Accounts created before permission levels existed were effectively read-write.
   parsed.ftpUsers = parsed.ftpUsers.map((u) => ({
     ...u,
@@ -339,25 +362,34 @@ app.post('/api/domains', requireAuth, (req, res) => {
   }
 
   const webRoot = root ? String(root).trim() : `/var/www/${cleanDomain}`;
-  const nginxAvail = `/etc/nginx/sites-available/${cleanDomain}.conf`;
-  const nginxEnabled = `/etc/nginx/sites-enabled/${cleanDomain}.conf`;
+  const nginxAvail = path.join(NGINX_SITES, `${cleanDomain}.conf`);
+  const nginxEnabled = path.join(NGINX_ENABLED, `${cleanDomain}.conf`);
 
   try {
     fs.mkdirSync(webRoot, { recursive: true });
+    fs.mkdirSync(NGINX_SITES, { recursive: true });
+    fs.mkdirSync(NGINX_ENABLED, { recursive: true });
     const indexFile = `${webRoot}/index.html`;
     if (!fs.existsSync(indexFile)) {
       fs.writeFileSync(indexFile, `<h1>${cleanDomain} is live on Horeki c-Panel!</h1><p>Root: ${webRoot}</p>`);
     }
 
-    const vhost = proxyPort
-      ? `server {\n    listen 80;\n    server_name ${cleanDomain} www.${cleanDomain};\n    location / {\n        proxy_pass http://127.0.0.1:${Number(proxyPort)};\n        proxy_set_header Host $host;\n        proxy_set_header X-Real-IP $remote_addr;\n    }\n}\n`
-      : `server {\n    listen 80;\n    server_name ${cleanDomain} www.${cleanDomain};\n    root ${webRoot};\n    index index.html index.php;\n    location / {\n        try_files $uri $uri/ /index.html;\n    }\n}\n`;
+    const vhost = renderVhost({ domain: cleanDomain, root: webRoot, proxyPort });
 
     fs.writeFileSync(nginxAvail, vhost);
     if (!fs.existsSync(nginxEnabled)) {
       fs.symlinkSync(nginxAvail, nginxEnabled);
     }
-    execSync('nginx -t && systemctl reload nginx');
+    // Write the vhost first, then validate: a broken config is reported instead
+    // of leaving the panel with a domain it thinks is live.
+    const reload = nginxTestAndReload();
+    if (!reload.ok) {
+      return res.status(500).json({
+        error: `nginx rejected the new vhost: ${reload.output.slice(0, 3).join(' ')}`,
+        domain: cleanDomain,
+        vhost: nginxAvail
+      });
+    }
 
     const state = loadState();
     const record = {
@@ -371,6 +403,7 @@ app.post('/api/domains', requireAuth, (req, res) => {
       createdAt: new Date().toISOString()
     };
     state.domains.push(record);
+    if (!state.ssl.trackedDomains.includes(cleanDomain)) state.ssl.trackedDomains.push(cleanDomain);
     saveState(state);
     res.json({ domain: record });
   } catch (err) {
@@ -385,16 +418,798 @@ app.delete('/api/domains/:id', requireAuth, (req, res) => {
 
   const [removed] = state.domains.splice(idx, 1);
   try {
-    const avail = `/etc/nginx/sites-available/${removed.domain}.conf`;
-    const enabled = `/etc/nginx/sites-enabled/${removed.domain}.conf`;
+    const avail = path.join(NGINX_SITES, `${removed.domain}.conf`);
+    const enabled = path.join(NGINX_ENABLED, `${removed.domain}.conf`);
     if (fs.existsSync(enabled)) fs.unlinkSync(enabled);
     if (fs.existsSync(avail)) fs.unlinkSync(avail);
-    execSync('nginx -t && systemctl reload nginx');
+    nginxTestAndReload();
   } catch {
     // Ignore if already removed manually
   }
   saveState(state);
   res.json({ ok: true });
+});
+
+// ════════════════════════════════════════════════════════════════════════════
+//  SSL / Certbot management
+//
+//  Certificates are real files on disk:
+//    Let's Encrypt / staging → /etc/letsencrypt/live/<domain>/{fullchain,privkey}.pem
+//    Local self-signed       → /etc/ssl/horeki/<domain>/{fullchain,privkey}.pem
+//
+//  Everything that reaches a shell goes through execFile with an argv array;
+//  the args are built by the tested helpers in ssl.js, and the domain always
+//  passes validateDomain() first, so no option or command can be injected.
+// ════════════════════════════════════════════════════════════════════════════
+
+// Overridable so the module can be exercised in a container/CI without root;
+// on a real install these are the standard absolute paths.
+const LE_LIVE_DIR = process.env.HOREKI_LE_LIVE_DIR || '/etc/letsencrypt/live';
+const SELF_SIGNED_DIR = process.env.HOREKI_SELF_SIGNED_DIR || '/etc/ssl/horeki';
+const NGINX_SITES = process.env.HOREKI_NGINX_SITES_DIR || '/etc/nginx/sites-available';
+const NGINX_ENABLED = process.env.HOREKI_NGINX_ENABLED_DIR || '/etc/nginx/sites-enabled';
+// Must match the first line of renderSelfSignedVhost() in ssl.js.
+const HOREKI_SSL_MARKER = '# Horeki c-Panel — self-signed HTTPS vhost';
+
+/** Run certbot/openssl and stream stdout+stderr into one log array. */
+function runLogged(cmd, args, { timeout = 120_000 } = {}) {
+  const result = { cmd: [cmd, ...args].join(' '), code: 0, ok: true, log: [] };
+  try {
+    const out = execFileSync(cmd, args, {
+      encoding: 'utf8',
+      timeout,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...process.env, LANG: 'C', LC_ALL: 'C' }
+    });
+    result.log = String(out || '').split('\n').filter(Boolean);
+  } catch (err) {
+    if (err.code === 'ENOENT') {
+      result.code = 127;
+      result.ok = false;
+      result.log = [`${cmd}: command not found`];
+      return result;
+    }
+    result.code = typeof err.status === 'number' ? err.status : 1;
+    result.ok = false;
+    const stdout = String(err.stdout || '').split('\n').filter(Boolean);
+    const stderr = String(err.stderr || '').split('\n').filter(Boolean);
+    result.log = [...stdout, ...stderr];
+    if (!result.log.length) result.log = [String(err.message || 'command failed')];
+  }
+  return result;
+}
+
+function sslTools() {
+  const certbot = tryRun('certbot', ['--version']).ok;
+  const openssl = tryRun('openssl', ['version']).ok;
+  const nginx = tryRun('nginx', ['-v']).ok;
+  const nginxActive = tryRun('systemctl', ['is-active', '--quiet', 'nginx']).ok;
+  const certbotVersion = certbot ? tryRun('certbot', ['--version']).out : null;
+  return { certbot, openssl, nginx, nginxActive, certbotVersion };
+}
+
+function lastRenewalLine(domain) {
+  // certbot writes one line per renewal attempt here.
+  const file = '/var/log/letsencrypt/letsencrypt.log';
+  try {
+    const lines = fs.readFileSync(file, 'utf8').split('\n').reverse();
+    const hit = lines.find((l) => l.includes(domain) && /renew/i.test(l));
+    return hit ? hit.trim().slice(0, 300) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Read issuer/dates/SANs straight from the certificate file. */
+function inspectCertificate(certPath) {
+  const base = tryRun('openssl', ['x509', '-in', certPath, '-noout', '-subject', '-issuer', '-startdate', '-enddate', '-serial']);
+  if (!base.ok) return null;
+  // Newer openssl prints "-noout -ext subjectAltName" as "subjectAltName=DNS:...";
+  // older builds / `-text` use the "X509v3 Subject Alternative Name:" block.
+  // Translate the flat form so one parser handles both.
+  const ext = tryRun('openssl', ['x509', '-in', certPath, '-noout', '-ext', 'subjectAltName']);
+  let sanText = '';
+  if (ext.ok && ext.out) {
+    sanText = ext.out
+      .split('\n')
+      .map((line) => {
+        const match = line.match(/^\s*subjectAltName\s*=\s*(.+)$/i);
+        return match ? `  X509v3 Subject Alternative Name:\n    ${match[1]}` : '';
+      })
+      .filter(Boolean)
+      .join('\n');
+  }
+  return parseOpensslX509(`${base.out}\n${sanText}`);
+}
+
+function keyTypeOf(privkeyPath) {
+  const res = tryRun('openssl', ['pkey', '-in', privkeyPath, '-text', '-noout']);
+  if (!res.ok) return null;
+  if (/prime256v1|id-ecPublicKey/i.test(res.out)) return 'ECDSA P-256';
+  const bits = res.out.match(/Private-Key:\s*\((\d+)\s*bit/);
+  return bits ? `RSA ${bits[1]}` : 'unknown';
+}
+
+/** Does /etc/letsencrypt/renewal/<domain>.conf ask certbot to keep renewing? */
+function autoRenewFor(domain) {
+  const renewal = `/etc/letsencrypt/renewal/${domain}.conf`;
+  try {
+    const text = fs.readFileSync(renewal, 'utf8');
+    return !/^\s*autorenew\s*=\s*false/im.test(text);
+  } catch {
+    return false;
+  }
+}
+
+function renewalConfigFor(domain) {
+  const renewal = `/etc/letsencrypt/renewal/${domain}.conf`;
+  try {
+    const text = fs.readFileSync(renewal, 'utf8');
+    return {
+      path: renewal,
+      authenticator: (text.match(/^\s*authenticator\s*=\s*(\S+)/m) || [])[1] || null,
+      server: (text.match(/^\s*server\s*=\s*(\S+)/m) || [])[1] || null
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** Every certificate directory certbot knows about. */
+function readLetsEncryptCerts() {
+  if (!fs.existsSync(LE_LIVE_DIR)) return [];
+  let names = [];
+  try {
+    names = fs.readdirSync(LE_LIVE_DIR, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory() || entry.isSymbolicLink())
+      .map((entry) => entry.name);
+  } catch {
+    return [];
+  }
+  return names
+    .filter((name) => validateDomain(name).ok) // never surface junk directories
+    .map((name) => {
+      const dir = path.join(LE_LIVE_DIR, name);
+      const certPath = path.join(dir, 'fullchain.pem');
+      const keyPath = path.join(dir, 'privkey.pem');
+      if (!fs.existsSync(certPath)) return null;
+      const info = inspectCertificate(certPath);
+      if (!info) return null;
+      const staging = /staging/i.test(String(info.issuer || ''));
+      return certificateRecord({
+        domain: name,
+        source: 'letsencrypt',
+        issuer: info.issuer,
+        notBefore: info.notBefore,
+        notAfter: info.notAfter,
+        serial: info.serial,
+        sans: info.sans,
+        keyType: fs.existsSync(keyPath) ? keyTypeOf(keyPath) : null,
+        autoRenew: autoRenewFor(name),
+        mode: staging ? 'staging' : 'production',
+        now: Date.now()
+      });
+    })
+    .filter(Boolean);
+}
+
+function readSelfSignedCerts() {
+  if (!fs.existsSync(SELF_SIGNED_DIR)) return [];
+  let names = [];
+  try {
+    names = fs.readdirSync(SELF_SIGNED_DIR, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => entry.name);
+  } catch {
+    return [];
+  }
+  return names
+    .filter((name) => validateDomain(name).ok)
+    .map((name) => {
+      const dir = path.join(SELF_SIGNED_DIR, name);
+      const certPath = path.join(dir, 'fullchain.pem');
+      if (!fs.existsSync(certPath)) return null;
+      const info = inspectCertificate(certPath);
+      if (!info) return null;
+      const selfSigned = isSelfSignedIssuer(info.issuer, info.subject);
+      return certificateRecord({
+        domain: name,
+        source: 'self-signed',
+        issuer: selfSigned ? 'Horeki self-signed' : info.issuer,
+        notBefore: info.notBefore,
+        notAfter: info.notAfter,
+        serial: info.serial,
+        sans: info.sans,
+        keyType: fs.existsSync(path.join(dir, 'privkey.pem')) ? keyTypeOf(path.join(dir, 'privkey.pem')) : null,
+        autoRenew: false, // self-signed certs are re-issued by hand / on demand
+        mode: 'self-signed',
+        now: Date.now()
+      });
+    })
+    .filter(Boolean);
+}
+
+/** Domains the panel knows about (from /api/domains) plus anything it issued. */
+function trackedDomains(state) {
+  const fromDomains = (state.domains || []).map((d) => d.domain).filter((d) => validateDomain(d).ok);
+  const tracked = (state.ssl?.trackedDomains || []).filter((d) => validateDomain(d).ok);
+  return [...new Set([...fromDomains, ...tracked])];
+}
+
+function findCertificate(domain) {
+  const name = String(domain || '').toLowerCase();
+  const le = path.join(LE_LIVE_DIR, name, 'fullchain.pem');
+  const self = path.join(SELF_SIGNED_DIR, name, 'fullchain.pem');
+  if (fs.existsSync(le)) return { source: 'letsencrypt', dir: path.join(LE_LIVE_DIR, name), cert: le };
+  if (fs.existsSync(self)) return { source: 'self-signed', dir: path.join(SELF_SIGNED_DIR, name), cert: self };
+  return null;
+}
+
+function nginxTestAndReload() {
+  const test = tryRun('nginx', ['-t']);
+  if (!test.ok && /ENOENT/.test(test.err || '')) {
+    // nginx is not installed at all — the config was written but cannot be loaded.
+    return { ok: true, skipped: true, step: 'nginx not installed — config written, nothing to reload', output: [] };
+  }
+  if (!test.ok) {
+    return { ok: false, step: 'nginx -t', output: (test.err || test.out || 'config test failed').split('\n') };
+  }
+  const reload = tryRun('systemctl', ['reload', 'nginx']);
+  if (!reload.ok) {
+    const sx = tryRun('nginx', ['-s', 'reload']);
+    if (!sx.ok) return { ok: false, step: 'reload nginx', output: (reload.err || sx.err || 'reload failed').split('\n') };
+  }
+  return { ok: true, skipped: false, step: 'nginx -t && reload', output: ['nginx: configuration file test is successful'] };
+}
+
+/** Write the self-signed HTTPS block for a domain, keeping the HTTP vhost. */
+function writeSelfSignedVhost(domain, root) {
+  const avail = path.join(NGINX_SITES, `${domain}.conf`);
+  const enabled = path.join(NGINX_ENABLED, `${domain}.conf`);
+  let existing = '';
+  try {
+    existing = fs.readFileSync(avail, 'utf8');
+  } catch {
+    existing = renderVhost({ domain, root: root || `/var/www/${domain}` });
+  }
+  if (existing.includes(HOREKI_SSL_MARKER)) return { path: avail, created: false };
+  const next = `${existing.trimEnd()}\n\n${renderSelfSignedVhost({
+    domain,
+    root: root || `/var/www/${domain}`,
+    certDir: path.join(SELF_SIGNED_DIR, domain)
+  })}`;
+  fs.writeFileSync(avail, next);
+  if (!fs.existsSync(enabled)) {
+    try {
+      fs.symlinkSync(avail, enabled);
+    } catch {
+      /* already enabled */
+    }
+  }
+  return { path: avail, created: true };
+}
+
+/** Remove Horeki's self-signed block from the vhost (and its credentials). */
+function removeSelfSignedVhost(domain) {
+  const avail = path.join(NGINX_SITES, `${domain}.conf`);
+  const enabled = path.join(NGINX_ENABLED, `${domain}.conf`);
+  let changed = [];
+  if (fs.existsSync(avail)) {
+    const text = fs.readFileSync(avail, 'utf8');
+    const idx = text.indexOf(HOREKI_SSL_MARKER);
+    if (idx >= 0) {
+      fs.writeFileSync(avail, text.slice(0, idx).trimEnd() + '\n');
+      changed.push(`removed self-signed HTTPS block from ${avail}`);
+    }
+  }
+  return { path: avail, enabled, changed };
+}
+
+/**
+ * After a certificate is deleted, keep the vhost serving plain HTTP.
+ *
+ * Two triggers, because a vhost may point at the certificate from anywhere:
+ *   1. the file references this domain's certificate path (the normal case), or
+ *   2. the config has a server block for this domain *and* TLS directives
+ *      (hand-edited / custom path) — then the TLS parts are commented out.
+ */
+function stripCertificateFromVhost(domain, { selfSigned = false, certDir } = {}) {
+  const avail = path.join(NGINX_SITES, `${domain}.conf`);
+  const enabled = path.join(NGINX_ENABLED, `${domain}.conf`);
+  if (!fs.existsSync(avail)) return { changed: false, path: avail };
+  const text = fs.readFileSync(avail, 'utf8');
+  const byPath = referencesCertificate(text, domain, { selfSigned, certDir });
+  const byServerName = serverBlockMatchesDomain(text, domain);
+  if (!byPath && !byServerName) return { changed: false, path: avail };
+  const stripped = stripSslFromConfig(text);
+  if (!stripped.changed) return { changed: false, path: avail };
+  // Safety net: only rewrite if nginx still understands the result.
+  const backup = `${avail}.horeki-${Date.now()}.bak`;
+  fs.copyFileSync(avail, backup);
+  fs.writeFileSync(avail, stripped.text);
+  return { changed: true, path: avail, enabled, backup, removed: stripped.removed, reason: byPath ? 'certificate path' : 'server_name' };
+}
+
+/* ─────────────────────────────── GET /api/ssl ─────────────────────────────── */
+
+app.get('/api/ssl', requireAuth, (_req, res) => {
+  const state = loadState();
+  const tools = sslTools();
+  const ips = getServerIps();
+  const nat = describeNat({ publicIp: ips.publicIpv4, localIp: ips.localIpv4 });
+
+  const letsencrypt = readLetsEncryptCerts();
+  const selfSigned = readSelfSignedCerts();
+  const known = trackedDomains(state);
+  const covered = new Set([...letsencrypt, ...selfSigned].map((c) => c.domain));
+
+  // A tracked domain with no certificate still deserves a row (status: missing).
+  const missing = known
+    .filter((domain) => !covered.has(domain))
+    .map((domain) => ({
+      ...certificateRecord({ domain, source: 'missing', now: Date.now() }),
+      autoRenew: false
+    }));
+
+  const certificates = [...letsencrypt, ...selfSigned, ...missing].map((cert) => ({
+    ...cert,
+    renewal: cert.source === 'letsencrypt' ? renewalConfigFor(cert.domain) : null,
+    paths:
+      cert.source === 'missing'
+        ? null
+        : {
+            dir: cert.source === 'letsencrypt' ? path.join(LE_LIVE_DIR, cert.domain) : path.join(SELF_SIGNED_DIR, cert.domain),
+            fullchain: cert.source === 'letsencrypt'
+              ? path.join(LE_LIVE_DIR, cert.domain, 'fullchain.pem')
+              : path.join(SELF_SIGNED_DIR, cert.domain, 'fullchain.pem'),
+            privkey: cert.source === 'letsencrypt'
+              ? path.join(LE_LIVE_DIR, cert.domain, 'privkey.pem')
+              : path.join(SELF_SIGNED_DIR, cert.domain, 'privkey.pem')
+          },
+    lastRenewalLog: cert.source === 'letsencrypt' ? lastRenewalLine(cert.domain) : null
+  }));
+
+  const summary = {
+    total: certificates.length,
+    active: certificates.filter((c) => c.status === 'active').length,
+    expiring: certificates.filter((c) => c.status === 'expiring').length,
+    expired: certificates.filter((c) => c.status === 'expired').length,
+    missing: certificates.filter((c) => c.status === 'missing').length,
+    letsencrypt: letsencrypt.length,
+    selfSigned: selfSigned.length,
+    trusted: letsencrypt.length,
+    expiringThresholdDays: EXPIRING_THRESHOLD_DAYS,
+    coverage: known.length
+      ? Math.round((known.filter((d) => letsencrypt.some((c) => c.domain === d)).length / known.length) * 100)
+      : 0
+  };
+
+  res.json({
+    certificates,
+    summary,
+    domains: known,
+    tools,
+    nat,
+    ips,
+    scheduled: {
+      timer: tryRun('systemctl', ['is-active', '--quiet', 'certbot.timer']).ok ? 'certbot.timer' : null,
+      cron: fs.existsSync('/etc/cron.d/certbot') || fs.existsSync('/etc/cron.daily/certbot'),
+      renewalHook: fs.existsSync('/etc/letsencrypt/renewal-hooks/deploy/horeki-reload.sh')
+    },
+    lastRenewAt: state.ssl?.lastRenewAt || null,
+    lastIssueAt: state.ssl?.lastIssueAt || null
+  });
+});
+
+/* ─────────────────────────── POST /api/ssl/issue ─────────────────────────── */
+
+app.post('/api/ssl/issue', requireAuth, (req, res) => {
+  const { domain: domainInput, email: emailInput, mode: modeInput, includeWww = true, staging, force, dryRun } = req.body || {};
+
+  const domainCheck = validateDomain(domainInput);
+  if (!domainCheck.ok) return res.status(400).json({ error: domainCheck.error, field: 'domain' });
+  const domain = domainCheck.domain;
+
+  const emailCheck = validateEmail(emailInput);
+  if (!emailCheck.ok) return res.status(400).json({ error: emailCheck.error, field: 'email' });
+
+  const mode = normalizeMode(modeInput ?? (staging ? 'staging' : 'production'));
+  if (!mode) {
+    return res.status(400).json({ error: 'mode must be "production", "staging" or "self-signed"', field: 'mode' });
+  }
+
+  const tools = sslTools();
+  const rootCheck = ensureRunningAsRoot('issue certificates (certbot/openssl write to /etc)');
+  if (!rootCheck.ok) return res.status(500).json({ error: rootCheck.error });
+  const stateBefore = loadState();
+
+  if (dryRun) {
+    const plan = mode === 'self-signed'
+      ? buildSelfSignedArgs({ domain, includeWww })
+      : buildCertbotIssueArgs({ domain, email: emailCheck.email, mode, includeWww, redirect: !!force });
+    return res.json({
+      ok: plan.ok,
+      error: plan.ok ? undefined : plan.error,
+      dryRun: true,
+      mode,
+      domain,
+      args: plan.args,
+      command: plan.ok ? [mode === 'self-signed' ? 'openssl' : 'certbot', ...plan.args].join(' ') : null,
+      tools
+    });
+  }
+
+  if (mode !== 'self-signed' && !tools.certbot) {
+    return res.status(503).json({
+      error: 'certbot is not installed on this server. Install it with: sudo apt-get install -y certbot python3-certbot-nginx — or use "Local Self-Signed (NAT / LXD Dev)".',
+      tools
+    });
+  }
+  if (mode === 'self-signed' && !tools.openssl) {
+    return res.status(503).json({ error: 'openssl is not installed — cannot create a self-signed certificate.', tools });
+  }
+
+  const steps = [];
+  let log = [];
+
+  try {
+    if (mode === 'self-signed') {
+      const plan = buildSelfSignedArgs({ domain, includeWww });
+      if (!plan.ok) return res.status(400).json({ error: plan.error });
+
+      const dir = path.join(SELF_SIGNED_DIR, domain);
+      fs.mkdirSync(dir, { recursive: true, mode: 0o755 });
+      fs.chmodSync(dir, 0o755);
+      const keyPath = path.join(dir, 'privkey.pem');
+      const certPath = path.join(dir, 'fullchain.pem');
+
+      const gen = runLogged('openssl', [...plan.args, '-keyout', keyPath, '-out', certPath]);
+      log = gen.log;
+      if (!gen.ok) {
+        return res.status(500).json({
+          error: `openssl failed (exit ${gen.code}). ${gen.log.slice(-3).join(' ')}`,
+          mode,
+          domain,
+          steps,
+          log,
+          command: gen.cmd
+        });
+      }
+      fs.chmodSync(keyPath, 0o600);
+      fs.chmodSync(certPath, 0o644);
+      steps.push(`openssl wrote ${certPath}`);
+
+      const vhost = writeSelfSignedVhost(domain, (stateBefore.domains || []).find((d) => d.domain === domain)?.root);
+      if (vhost.created) steps.push(`added HTTPS server block to ${vhost.path}`);
+
+      const reload = nginxTestAndReload();
+      steps.push(reload.step);
+      if (!reload.ok) {
+        log = [...log, ...reload.output];
+        return res.status(500).json({
+          error: 'Certificate created, but nginx rejected the configuration. Open the log below, fix it, then reload nginx manually.',
+          mode,
+          domain,
+          steps,
+          log
+        });
+      }
+
+      const state = loadState();
+      if (!state.ssl.trackedDomains.includes(domain)) state.ssl.trackedDomains.push(domain);
+      state.ssl.lastIssueAt = new Date().toISOString();
+      saveState(state);
+
+      const info = inspectCertificate(certPath);
+      return res.json({
+        ok: true,
+        mode,
+        domain,
+        certificate: certificateRecord({
+          domain,
+          source: 'self-signed',
+          issuer: 'Horeki self-signed',
+          notBefore: info?.notBefore,
+          notAfter: info?.notAfter,
+          serial: info?.serial,
+          sans: info?.sans,
+          keyType: plan.keyType,
+          mode
+        }),
+        steps,
+        log,
+        warning: 'Browsers and API clients will NOT trust this certificate. It exists so HTTPS works inside your LAN / LXD dev setup.',
+        command: gen.cmd
+      });
+    }
+
+    /* Let's Encrypt (production or staging) */
+    const plan = buildCertbotIssueArgs({ domain, email: emailCheck.email, mode, includeWww, redirect: !!force });
+    if (!plan.ok) return res.status(400).json({ error: plan.error });
+
+    if (!tools.nginx) {
+      return res.status(503).json({
+        error: 'nginx is not installed — certbot --nginx needs it. Use "Local Self-Signed" or install nginx first.',
+        tools
+      });
+    }
+
+    const run = runLogged('certbot', plan.args, { timeout: 180_000 });
+    log = run.log;
+
+    const ipsNow = getServerIps();
+    const nat = describeNat({ publicIp: ipsNow.publicIpv4, localIp: ipsNow.localIpv4 });
+    const failed = !run.ok;
+    const failureText = log.join('\n');
+    const hints = [];
+    if (failed) {
+      if (/Could not bind to IPv4|address already in use/i.test(failureText)) {
+        hints.push('Port 80 is already in use — stop the conflicting service or free nginx.');
+      }
+      if (/Timeout during connect|Connection refused|DNS problem|No valid IP/i.test(failureText)) {
+        hints.push(
+          `Let's Encrypt could not reach ${domain} on port 80. ${nat.private ? `This container is behind NAT (${nat.ip}) — a public port-80 forward plus a DNS A record pointing at the public IP is required.` : 'Check the DNS A record and your firewall.'}`
+        );
+      }
+      if (/too many certificates|rate/i.test(failureText)) {
+        hints.push('Rate limit reached. Use staging mode to keep testing, then retry production later.');
+      }
+      if (/unauthorized|Invalid response/i.test(failureText)) {
+        hints.push('HTTP-01 challenge failed: the /.well-known/acme-challenge/ file was not served. Check the vhost root and that the domain resolves to this server.');
+      }
+      hints.push(`Fallback that always works offline: mode "self-signed" → ${path.join(SELF_SIGNED_DIR, domain)}`);
+
+      return res
+        .status(mode === 'staging' ? 400 : 422)
+        .json({
+          error: `certbot failed (exit ${run.code}). ${hints[0] || 'See the log below.'}`,
+          mode,
+          domain,
+          steps,
+          log,
+          hints,
+          command: run.cmd,
+          tools,
+          nat: nat.notes
+        });
+    }
+
+    // certbot --nginx reloads nginx itself, but verify before telling the user it worked.
+    const reload = nginxTestAndReload();
+    steps.push(reload.step);
+    if (!reload.ok) log = [...log, ...reload.output];
+
+    const state = loadState();
+    if (!state.ssl.trackedDomains.includes(domain)) state.ssl.trackedDomains.push(domain);
+    state.ssl.lastIssueAt = new Date().toISOString();
+    saveState(state);
+    const records = readLetsEncryptCerts();
+    const created = records.find((c) => c.domain === domain) || null;
+
+    res.json({
+      ok: reload.ok,
+      mode,
+      domain,
+      certificate: created,
+      steps,
+      log,
+      command: run.cmd,
+      renewHook: fs.existsSync('/etc/letsencrypt/renewal-hooks/deploy/horeki-reload.sh'),
+      lastIssueAt: state.ssl.lastIssueAt,
+      warning: reload.ok ? undefined : 'Certificate issued, but nginx did not reload — run: sudo nginx -t && sudo systemctl reload nginx',
+      stagingNote: mode === 'staging' ? 'Staging certificates are not trusted by browsers. Re-issue in production mode when DNS is ready.' : undefined
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message, mode, domain, steps, log });
+  }
+});
+
+/* ─────────────────────────── POST /api/ssl/renew ─────────────────────────── */
+
+app.post('/api/ssl/renew', requireAuth, (req, res) => {
+  const { domain: domainInput, staging, dryRun } = req.body || {};
+  const all = !domainInput || String(domainInput).trim() === '' || domainInput === '*';
+
+  let domain = null;
+  if (!all) {
+    const check = validateDomain(domainInput);
+    if (!check.ok) return res.status(400).json({ error: check.error, field: 'domain' });
+    domain = check.domain;
+    const found = findCertificate(domain);
+    if (!found) {
+      return res.status(404).json({ error: `No certificate found for ${domain}. Issue one first.`, domain });
+    }
+    if (found.source === 'self-signed') {
+      return res.status(400).json({
+        error: `${domain} uses a local self-signed certificate. Re-issue it from the Issue dialog (self-signed mode) instead of certbot renew.`,
+        domain,
+        source: found.source
+      });
+    }
+  }
+
+  const tools = sslTools();
+  if (!tools.certbot) return res.status(503).json({ error: 'certbot is not installed on this server.', tools });
+  const rootCheck = ensureRunningAsRoot('renew certificates');
+  if (!rootCheck.ok) return res.status(500).json({ error: rootCheck.error });
+
+  const plan = buildCertbotRenewArgs({ domain, all, staging: !!staging });
+  if (!plan.ok) return res.status(400).json({ error: plan.error });
+
+  if (dryRun) {
+    return res.json({ ok: true, dryRun: true, all, domain, command: ['certbot', ...plan.args].join(' '), tools });
+  }
+
+  const run = runLogged('certbot', [...plan.args, ...(process.env.HOREKI_CERTBOT_RENEW_DRY_RUN === '1' ? ['--dry-run'] : [])], {
+    timeout: 300_000
+  });
+
+  const reload = nginxTestAndReload();
+
+  const state = loadState();
+  if (run.ok) state.ssl.lastRenewAt = new Date().toISOString();
+  saveState(state);
+
+  // certbot renew exits 0 when a certificate is not yet due, so say that explicitly.
+  const notDue = /not yet due for renewal|certificate not due/i.test(run.log.join('\n'));
+  const certificates = readLetsEncryptCerts();
+
+  res.status(run.ok ? 200 : 422).json({
+    ok: run.ok && reload.ok,
+    all,
+    domain,
+    command: run.cmd,
+    log: [...run.log, ...(reload.ok ? [] : reload.output)],
+    certbotExit: run.code,
+    notDue,
+    nginxReloaded: reload.ok,
+    certificates,
+    lastRenewAt: run.ok ? state.ssl.lastRenewAt : state.ssl.lastRenewAt || null,
+    error: run.ok ? undefined : `certbot renew failed (exit ${run.code}) — see the log below.`,
+    hint: run.ok && notDue ? 'Nothing was due for renewal; certbot renews automatically at 30 days before expiry.' : undefined
+  });
+});
+
+/* ────────────────────────── DELETE /api/ssl/:domain ───────────────────────── */
+
+app.delete('/api/ssl/:domain', requireAuth, (req, res) => {
+  const domainParam = decodeURIComponent(req.params.domain || '');
+  const check = validateDomain(domainParam);
+  if (!check.ok) return res.status(400).json({ error: check.error, field: 'domain' });
+  const domain = check.domain;
+
+  const rootCheck = ensureRunningAsRoot('delete certificates');
+  if (!rootCheck.ok) return res.status(500).json({ error: rootCheck.error });
+
+  const found = findCertificate(domain);
+  if (!found) {
+    return res.status(404).json({ error: `No certificate found for ${domain} — nothing to delete.`, domain });
+  }
+
+  const steps = [];
+  let log = [];
+  const tools = sslTools();
+
+  try {
+    if (found.source === 'self-signed') {
+      fs.rmSync(found.dir, { recursive: true, force: true });
+      steps.push(`removed ${found.dir}`);
+      log.push(`deleted self-signed certificate directory ${found.dir}`);
+      const vhost = removeSelfSignedVhost(domain);
+      steps.push(...vhost.changed);
+    } else {
+      // Revoke is best-effort: an expired or already-revoked cert cannot be revoked again.
+      const revokePlan = buildCertbotRevokeArgs({ domain });
+      if (revokePlan.ok && tools.certbot) {
+        const revoke = runLogged('certbot', revokePlan.args);
+        log = [...log, ...revoke.log];
+        steps.push(revoke.ok ? `certbot revoke ${domain}` : `revoke skipped (exit ${revoke.code}) — continuing with delete`);
+      } else {
+        steps.push('certbot unavailable — skipping revoke, deleting files only');
+      }
+
+      const deletePlan = buildCertbotDeleteArgs({ domain });
+      if (!deletePlan.ok) return res.status(400).json({ error: deletePlan.error });
+      if (tools.certbot) {
+        const del = runLogged('certbot', deletePlan.args);
+        log = [...log, ...del.log];
+        steps.push(del.ok ? `certbot delete --cert-name ${domain}` : `certbot delete failed (exit ${del.code})`);
+        if (!del.ok) {
+          return res.status(422).json({ error: `certbot could not delete ${domain}. ${del.log.slice(-2).join(' ')}`, domain, steps, log });
+        }
+      } else {
+        fs.rmSync(path.join(LE_LIVE_DIR, domain), { recursive: true, force: true });
+        fs.rmSync(path.join('/etc/letsencrypt/archive', domain), { recursive: true, force: true });
+        try {
+          fs.unlinkSync(path.join('/etc/letsencrypt/renewal', `${domain}.conf`));
+        } catch {
+          /* already gone */
+        }
+        steps.push(`removed ${path.join(LE_LIVE_DIR, domain)} and its archive/renewal files`);
+      }
+
+      const strip = stripCertificateFromVhost(domain, { selfSigned: false, certDir: LE_LIVE_DIR });
+      if (strip.changed) {
+        steps.push(`commented out TLS in ${strip.path} (${strip.removed.length} directives, matched by ${strip.reason})`);
+        if (strip.backup) steps.push(`backup saved to ${strip.backup}`);
+      }
+    }
+
+    let reload = nginxTestAndReload();
+    if (!reload.ok) {
+      // Restore the vhost exactly as it was, so a bad strip never takes the site down.
+      const avail = path.join(NGINX_SITES, `${domain}.conf`);
+      const backups = fs
+        .readdirSync(NGINX_SITES)
+        .filter((f) => f.startsWith(`${domain}.conf.horeki-`) && f.endsWith('.bak'))
+        .sort();
+      const newest = backups[backups.length - 1];
+      if (newest) {
+        fs.copyFileSync(path.join(NGINX_SITES, newest), avail);
+        steps.push(`restored ${avail} from ${newest} after nginx rejected the edited config`);
+        reload = nginxTestAndReload();
+      }
+    }
+    steps.push(reload.step);
+    if (!reload.ok) log = [...log, ...reload.output];
+
+    const state = loadState();
+    state.ssl.trackedDomains = (state.ssl.trackedDomains || []).filter((d) => d !== domain);
+    saveState(state);
+
+    res.json({
+      ok: reload.ok,
+      domain,
+      removed: found.dir,
+      source: found.source,
+      steps,
+      log,
+      nginxReloaded: reload.ok,
+      note:
+        found.source === 'self-signed'
+          ? 'Self-signed certificate deleted. HTTP still works; browsers will warn until you issue a new one.'
+          : 'Certificate deleted. The vhost keeps serving HTTP; re-issue any time.',
+      warning: reload.ok ? undefined : 'nginx did not reload cleanly — run: sudo nginx -t'
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message, domain, steps, log });
+  }
+});
+
+/* ─────────────────────── GET /api/ssl/:domain/details ─────────────────────── */
+
+app.get('/api/ssl/:domain/details', requireAuth, (req, res) => {
+  const check = validateDomain(decodeURIComponent(req.params.domain || ''));
+  if (!check.ok) return res.status(400).json({ error: check.error });
+  const domain = check.domain;
+  const found = findCertificate(domain);
+  if (!found) return res.status(404).json({ error: `No certificate for ${domain}` });
+
+  const info = inspectCertificate(found.cert);
+  const chain = tryRun('openssl', ['crl2pkcs7', '-nocrl', '-certfile', found.cert]);
+  let chainCount = null;
+  if (chain.ok && /BEGIN CERTIFICATE/g.test(chain.out)) {
+    chainCount = (chain.out.match(/BEGIN CERTIFICATE/g) || []).length;
+  }
+  res.json({
+    domain,
+    source: found.source,
+    info,
+    keyType: fs.existsSync(path.join(found.dir, 'privkey.pem')) ? keyTypeOf(path.join(found.dir, 'privkey.pem')) : null,
+    chainCount,
+    renewal: found.source === 'letsencrypt' ? renewalConfigFor(domain) : null,
+    record: certificateRecord({
+      domain,
+      source: found.source,
+      issuer: info?.issuer,
+      notBefore: info?.notBefore,
+      notAfter: info?.notAfter,
+      serial: info?.serial,
+      sans: info?.sans,
+      autoRenew: found.source === 'letsencrypt' ? autoRenewFor(domain) : false,
+      mode: found.source === 'self-signed' ? 'self-signed' : 'production'
+    })
+  });
 });
 
 // --- Real Mailbox Accounts ---
@@ -555,6 +1370,20 @@ app.post('/api/files/delete', requireAuth, (req, res) => {
   }
 });
 
+/**
+ * Both the SFTP and SSL modules need root (useradd/chown/certbot write to
+ * /etc). The message names the action so it is not misleading.
+ */
+function ensureRunningAsRoot(action = 'manage system accounts') {
+  if (typeof process.getuid === 'function' && process.getuid() === 0) return { ok: true };
+  return {
+    ok: false,
+    error:
+      `The Horeki API must run as root to ${action}. ` +
+      'Run it from systemd with User=root (see deploy/horeki-api.service).'
+  };
+}
+
 // ════════════════════════════════════════════════════════════════════════════
 //  SFTP / FTP account management
 //
@@ -632,16 +1461,6 @@ function sftpPort() {
 function sftpHost() {
   const ips = getServerIps();
   return sftpHostFor(ips.publicIpv4, ips.localIpv4);
-}
-
-function ensureRunningAsRoot() {
-  if (typeof process.getuid === 'function' && process.getuid() === 0) return { ok: true };
-  return {
-    ok: false,
-    error:
-      'The Horeki API must run as root to manage SFTP accounts. ' +
-      'Run it from systemd with User=root (see deploy/horeki-api.service).'
-  };
 }
 
 function sftpHostFor(publicIpv4, localIpv4) {
@@ -854,7 +1673,7 @@ app.post('/api/ftp/users', requireAuth, (req, res) => {
   const passResult = validatePassword(body.password, { required: !existed });
   if (!passResult.ok) return res.status(400).json({ error: passResult.error });
 
-  const rootCheck = ensureRunningAsRoot();
+  const rootCheck = ensureRunningAsRoot('manage SFTP accounts');
   if (!rootCheck.ok) return res.status(500).json({ error: rootCheck.error });
 
   const steps = [];

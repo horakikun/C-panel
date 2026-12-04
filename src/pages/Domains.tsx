@@ -376,7 +376,6 @@ function DomainDrawer({ domainId, onClose }: { domainId: string | null; onClose:
   const serverIp = p.liveStats?.ips?.publicIpv4 || p.liveStats?.ips?.localIpv4 || "127.0.0.1";
   const d = p.domains.find((x) => x.id === domainId);
   const [tab, setTab] = useState<DrawerTab>("overview");
-  const [busy, setBusy] = useState(false);
   const [revoke, setRevoke] = useState(false);
   const [del, setDel] = useState(false);
   const [rec, setRec] = useState({ type: "A", host: "", value: "", ttl: 3600 });
@@ -386,19 +385,11 @@ function DomainDrawer({ domainId, onClose }: { domainId: string | null; onClose:
   const cert = p.certs.find((c) => c.domainId === d.id);
   const daysLeft = cert ? cert.validDays - cert.issuedDaysAgo : 0;
 
+  // Real issuance lives on the SSL page; here we only hand over the domain so
+  // the operator picks the mode (production / staging / self-signed) knowingly.
   const issueOrRenew = () => {
-    setBusy(true);
-    setTimeout(() => {
-      if (cert) {
-        p.updateCert(cert.id, { status: "active", issuedDaysAgo: 0 });
-        p.toast(`SSL renewed for ${d.name}`, "New certificate valid for 90 days", "ok");
-      } else {
-        p.addCert({ domainId: d.id, domain: d.name, issuer: "Let's Encrypt R12", keyType: "ECDSA P-256", validDays: 90, autoRenew: true, status: "active", sans: [d.name, `www.${d.name}`] });
-        p.updateDomain(d.id, { ssl: true });
-        p.toast(`SSL enabled for ${d.name}`, "Certificate configured", "ok");
-      }
-      setBusy(false);
-    }, 900);
+    onClose();
+    p.navigate("ssl", { issue: true, domain: d.name });
   };
 
   const updateDns = (dns: DnsRecord[]) => p.updateDomain(d.id, { dns });
@@ -440,7 +431,7 @@ function DomainDrawer({ domainId, onClose }: { domainId: string | null; onClose:
                   Revoke certificate
                 </Button>
               )}
-              <Button icon={RotateCcw} loading={busy} onClick={issueOrRenew}>
+              <Button icon={RotateCcw} onClick={issueOrRenew}>
                 {cert ? "Renew now" : "Issue free certificate"}
               </Button>
             </>
@@ -521,7 +512,7 @@ function DomainDrawer({ domainId, onClose }: { domainId: string | null; onClose:
                 title="No certificate for this domain"
                 description={`Point your domain's A record to ${serverIp} first, then issue a free Let's Encrypt certificate.`}
                 action={
-                  <Button icon={ShieldCheck} loading={busy} onClick={issueOrRenew}>
+                  <Button icon={ShieldCheck} onClick={issueOrRenew}>
                     Issue free certificate
                   </Button>
                 }
@@ -602,16 +593,14 @@ function DomainDrawer({ domainId, onClose }: { domainId: string | null; onClose:
         open={revoke}
         onClose={() => setRevoke(false)}
         onConfirm={() => {
-          if (cert) {
-            p.deleteCert(cert.id);
-            p.updateDomain(d.id, { ssl: false });
-            p.toast(`Certificate for ${d.name} revoked`, "Visitors will now see a security warning", "warn");
-          }
           setRevoke(false);
+          onClose();
+          p.navigate("ssl", { domain: d.name });
+          p.toast("Open the SSL page to delete", `Certificates for ${d.name} are managed on SSL / TLS → Delete`, "info");
         }}
-        title="Revoke certificate?"
-        description="The certificate is removed from the web server and deleted from this panel."
-        confirmLabel="Revoke"
+        title="Delete this certificate?"
+        description={`Certificates must be deleted on the SSL / TLS page so certbot, nginx and the records stay in sync. Opening it for ${d.name}.`}
+        confirmLabel="Go to SSL"
       />
       <ConfirmModal
         open={del}
