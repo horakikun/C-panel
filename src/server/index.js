@@ -577,10 +577,3 @@ app.listen(PORT, '127.0.0.1', () => {
   console.log(`Horeki Backend Agent listening on 127.0.0.1:${PORT}`);
 });
 ```[cite: 10]
-
-### Next Step:
-1. `src/server/index.js` ko upar diye gaye full code se replace kar ke save karein[cite: 10].
-2. `src/pages/Files.tsx` ko pichle turn wale full code se replace kar ke save karein.
-3. GitHub Desktop se push karein aur server par **`horeki update`** chala kar `Ctrl + Shift + R` se refresh karein.
-
-Jab yeh push ho jaye, toh bataiye—isse aage kaunsa module real karna hai (jaise **SSL / Certbot**, **Databases**, ya **Deploy / Installer**)?
