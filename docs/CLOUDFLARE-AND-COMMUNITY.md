@@ -235,3 +235,68 @@ request is never reported as an error to the user.
   `signal` or a `timeoutMs`; tabs must abort on unmount; aborts must not toast.
 
 `npm run test:api` runs all of them.
+
+---
+
+## 7. The "Aw, Snap! / Out of memory" crash
+
+The freeze fixed in §6 was jank; this one was a genuine heap explosion. Four
+independent growth paths, all fixed:
+
+### a) The terminal transcript never stopped growing (biggest one)
+
+`WebTerminal` appended every command's full stdout to `logs` and re-rendered all
+of it. `journalctl`, `ls -R`, `apt upgrade` output is routinely hundreds of KB
+per command, held in JS state *and* as `<pre>` text nodes.
+
+| Commands (4 KB output each) | Before | After |
+| --- | --- | --- |
+| 100 | 398 KB | 398 KB |
+| 500 | 1.9 MB | 478 KB |
+| 2000 | **7.8 MB and climbing** | **478 KB, flat** |
+
+Now (`src/utils/terminalLog.ts`): the last **120** entries are kept, each entry's
+output is capped at **20 000** characters (with a "… N more characters trimmed"
+note), and only the newest **40** are in the DOM with a line saying how many were
+trimmed from view. A single 2 MB command now costs 20 KB instead of 2 MB.
+The refocus timer is also a single reused handle instead of one per command.
+
+### b) The stats poll republished identical data every 2 s
+
+The store called `setLiveStats(s)` unconditionally, so every poll re-rendered
+*every* subscriber — the whole dashboard — even when nothing had changed. On top
+of that, the charts rebuilt their `smoothPath` strings and gradient `<defs>` on
+every one of those renders, and each caller passes a fresh `series` array so a
+plain `memo` would never have helped.
+
+- `setLiveStats`/`setMetrics` now publish only on a real change (`sameStats`).
+- `LineChart`, `BarChart`, `Sparkline`, `CoresBars`, `Donut` are `memo`ised with
+  comparators that look at the *numbers*, and `LineChart` memoises its path
+  strings on the data key.
+- Measured: 30 identical poll ticks now cause **0** chart rebuilds (was 60).
+
+### c) `useSize` could start an observer → render → observer loop
+
+`ResizeObserver` calls `setSize` with a brand-new object even when the box moved
+by nothing, and fractional widths can oscillate by <1px forever. It now rounds to
+whole pixels and returns the previous state when nothing changed.
+
+### d) Unbounded-ish small lists
+
+- AI drawer messages: capped at 200 (it grew with every message in a drawer that
+  cannot show more than a few).
+- Toasts: at most 4 tracked, and their dismiss timers are collected and cleared
+  on unmount instead of leaking one closure per toast.
+- The domains/mail effect no longer depends on the `liveStats` object (the poll
+  handed it a new object every 2 s); it depends on the two IP *strings*.
+
+### Verified
+
+`npm run test:api` → **183/183**, including the new
+`src/tests/memory-bounds.test.mjs` (13 tests: transcript cap, per-entry cap,
+DOM tail, timer clearing, poll de-duplication, chart memoisation, observer
+rounding). `npx tsc --noEmit` clean · `npm run build` ok.
+
+Detached DOM was also audited: every `addEventListener` in the app (palette,
+`mousedown`, `keydown`, AI prompt bus) and both observers are removed/disconnected
+in their cleanup; the only retainers left were the unbounded arrays above.

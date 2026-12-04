@@ -1,9 +1,8 @@
-import { useState, useRef, useEffect, type FormEvent, type KeyboardEvent } from "react";
+import { useCallback, useState, useRef, useEffect, type FormEvent, type KeyboardEvent } from "react";
 import { Terminal, Play, Trash2, Maximize2, Minimize2 } from "lucide-react";
 import { apiFetch } from "../utils/api";
+import { appendEntry, trimEntry, MAX_LOG_ENTRIES, RENDER_TAIL, type LogEntry } from "../utils/terminalLog";
 import { Badge, Button, Card, CardHeader } from "./ui";
-
-type LogEntry = { id: number; prompt: string; cmd: string; out: string; ok: boolean };
 
 const QUICK_CMDS = ["pwd && ls -la", "df -h", "free -m", "nginx -t", "systemctl status horeki-api --no-pager"];
 
@@ -27,10 +26,27 @@ export function WebTerminal() {
 
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  // One refocused-input timer at a time; the old code started a new one per
+  // command and never cleared them, so a session leaked a timer per keystroke-run.
+  const focusTimer = useRef<number | null>(null);
+  const scheduleFocus = useCallback(() => {
+    if (focusTimer.current !== null) window.clearTimeout(focusTimer.current);
+    focusTimer.current = window.setTimeout(() => {
+      focusTimer.current = null;
+      inputRef.current?.focus();
+    }, 20);
+  }, []);
+  useEffect(
+    () => () => {
+      if (focusTimer.current !== null) window.clearTimeout(focusTimer.current);
+    },
+    []
+  );
 
+  // `logs` is now bounded, so this only runs when an entry is actually added.
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [logs]);
+  }, [logs.length]);
 
   const runCommand = async (rawCmd: string) => {
     const q = String(rawCmd || "").trim();
@@ -48,16 +64,14 @@ export function WebTerminal() {
       );
       if (res.cwd) setCwd(res.cwd);
       if (res.prompt) setPrompt(res.prompt);
-      setLogs((prev) => [
-        ...prev,
-        { id: Date.now(), prompt, cmd: q, out: res.output, ok: res.ok },
-      ]);
+      const trimmed = trimEntry(res.output);
+      setLogs((prev) => appendEntry(prev, { id: Date.now(), prompt, cmd: q, out: trimmed.out, ok: res.ok, truncated: trimmed.truncated }));
     } catch (err) {
       const message = err instanceof Error ? err.message : "Execution failed";
-      setLogs((prev) => [...prev, { id: Date.now(), prompt, cmd: q, out: message, ok: false }]);
+      setLogs((prev) => appendEntry(prev, { id: Date.now(), prompt, cmd: q, out: message, ok: false }));
     } finally {
       setBusy(false);
-      setTimeout(() => inputRef.current?.focus(), 20);
+      scheduleFocus();
     }
   };
 
@@ -134,7 +148,13 @@ export function WebTerminal() {
             expanded ? "h-[520px]" : "h-72"
           }`}
         >
-          {logs.map((entry) => (
+          {logs.length > RENDER_TAIL && (
+            <p className="text-[10.5px] text-zinc-500">
+              {logs.length - RENDER_TAIL} earlier command{logs.length - RENDER_TAIL === 1 ? "" : "s"} trimmed from view — the last {RENDER_TAIL} are shown
+              ({MAX_LOG_ENTRIES} kept in memory).
+            </p>
+          )}
+          {logs.slice(-RENDER_TAIL).map((entry) => (
             <div key={entry.id}>
               <div className="flex items-center gap-2">
                 <span className="text-emerald-400 font-semibold">{entry.prompt}</span>

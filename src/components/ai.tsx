@@ -339,6 +339,9 @@ export function ChatPanel({ className }: { className?: string }) {
   const p = usePanel();
   const [activeId, setActiveId] = useState(p.assistants[0]?.id ?? "");
   const assistant = p.assistants.find((a) => a.id === activeId) ?? p.assistants[0];
+  // The assistant is an in-memory demo: without a cap the transcript grew with
+  // every message, was re-rendered on every panel poll, and eventually dominated
+  // the tab's heap. 200 messages is far more than the drawer can show.
   const [msgs, setMsgs] = useState<Msg[]>([]);
   const [input, setInput] = useState("");
   const [typing, setTyping] = useState(false);
@@ -356,12 +359,12 @@ export function ChatPanel({ className }: { className?: string }) {
     const t = text.trim();
     if (!t || typing || !assistant) return;
     const a = assistant;
-    setMsgs((m) => [...m, { id: uid(), role: "user", text: t }]);
+    setMsgs((m) => [...m.slice(-199), { id: uid(), role: "user", text: t }]);
     setInput("");
     setTyping(true);
     timer.current = window.setTimeout(() => {
       const reply = buildReply(t, p, a);
-      setMsgs((m) => [...m, { id: uid(), role: "assistant", text: reply.text, actions: reply.actions }]);
+      setMsgs((m) => [...m.slice(-199), { id: uid(), role: "assistant", text: reply.text, actions: reply.actions }]);
       setTyping(false);
       p.updateAssistant(a.id, { requests: a.requests + 1, lastUsed: nowIso() });
     }, 700 + Math.min(900, t.length * 5));

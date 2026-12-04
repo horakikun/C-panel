@@ -99,6 +99,22 @@ export interface PanelValue {
 
 const Ctx = createContext<PanelValue | null>(null);
 
+/** Shallow compare of the two stats payloads the poll publishes. */
+function sameStats(a: LiveSystemStats | null, b: LiveSystemStats | null) {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.cpu.usagePercent === b.cpu.usagePercent &&
+    a.memory.percent === b.memory.percent &&
+    a.memory.usedBytes === b.memory.usedBytes &&
+    a.disk.usedBytes === b.disk.usedBytes &&
+    a.network.rxBytes === b.network.rxBytes &&
+    a.network.txBytes === b.network.txBytes &&
+    a.uptimeSeconds === b.uptimeSeconds &&
+    a.hostname === b.hostname
+  );
+}
+
 const defaultPrefs: Prefs = {
   refresh: true,
   interval: 2000,
@@ -145,10 +161,24 @@ export function PanelProvider({ children }: { children: ReactNode }) {
 
   const [toasts, setToasts] = useState<Toast[]>([]);
   const toastSeq = useRef(0);
+  const toastTimers = useRef(new Set<number>());
+  useEffect(
+    () => () => {
+      for (const id of toastTimers.current) window.clearTimeout(id);
+      toastTimers.current.clear();
+    },
+    []
+  );
   const toast = useCallback((title: string, desc?: string, tone: Toast["tone"] = "ok") => {
     const id = `t${++toastSeq.current}`;
+    // Keep at most 4 on screen: a burst of failures (one per failed request) used
+    // to stack a toast per call, each with its own 4.2 s timer.
     setToasts((t) => [...t.slice(-3), { id, title, desc, tone }]);
-    setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), 4200);
+    const timer = window.setTimeout(() => {
+      toastTimers.current.delete(timer);
+      setToasts((t) => t.filter((x) => x.id !== id));
+    }, 4200);
+    toastTimers.current.add(timer);
   }, []);
   const dismissToast = useCallback((id: string) => setToasts((t) => t.filter((x) => x.id !== id)), []);
 
@@ -235,15 +265,23 @@ export function PanelProvider({ children }: { children: ReactNode }) {
       try {
         const s = await apiFetch<LiveSystemStats>("/api/stats", { timeoutMs: 10_000 });
         if (!active) return;
-        setLiveStats(s);
-        setMetrics((m) => ({
-          ...m,
-          cpu: [...m.cpu.slice(1), s.cpu.usagePercent],
-          mem: [...m.mem.slice(1), s.memory.percent],
-          cores: Array.from({ length: Math.min(s.cpu.cores, 16) }, (_, idx) =>
-            Math.min(100, Math.max(1, Math.round(s.cpu.usagePercent + ((idx % 3) - 1) * 4)))
-          ),
-        }));
+        // Every subscriber (the whole dashboard) re-renders when these change.
+        // Only publish when something actually differs, so a poll that returns
+        // the same snapshot — or the same idle CPU — costs zero renders.
+        setLiveStats((prev) => (sameStats(prev, s) ? prev : s));
+        setMetrics((m) => {
+          const cpu = [...m.cpu.slice(1), s.cpu.usagePercent];
+          const mem = [...m.mem.slice(1), s.memory.percent];
+          if (m.cpu[m.cpu.length - 1] === s.cpu.usagePercent && m.mem[m.mem.length - 1] === s.memory.percent) return m;
+          return {
+            ...m,
+            cpu,
+            mem,
+            cores: Array.from({ length: Math.min(s.cpu.cores, 16) }, (_, idx) =>
+              Math.min(100, Math.max(1, Math.round(s.cpu.usagePercent + ((idx % 3) - 1) * 4)))
+            ),
+          };
+        });
       } catch {
         if (!getToken() && active) setLoggedIn(false);
       } finally {
@@ -262,11 +300,18 @@ export function PanelProvider({ children }: { children: ReactNode }) {
   const [domains, setDomains] = useState<Domain[]>([]);
   const [emails, setEmails] = useState<EmailAccount[]>([]);
 
+  // Depend on the two IP *strings*, not on liveStats. The stats poll hands back a
+  // fresh object every 2 s, and the old deps (`liveStats?.ips?.publicIpv4`) looked
+  // stable but the effect still re-ran whenever that object identity was part of
+  // the render — worst case two full dataset reads per poll, forever.
+  const publicIp = liveStats?.ips?.publicIpv4 ?? "";
+  const localIp = liveStats?.ips?.localIpv4 ?? "";
+
   useEffect(() => {
     if (!loggedIn) return;
-    const realIp = liveStats?.ips?.publicIpv4 || liveStats?.ips?.localIpv4 || "127.0.0.1";
+    const realIp = publicIp || localIp || "127.0.0.1";
 
-    apiFetch<{ domains: Array<{ id: string; domain: string; root: string; phpVersion: string; ssl: boolean; status: string; createdAt: string }> }>("/api/domains")
+    apiFetch<{ domains: Array<{ id: string; domain: string; root: string; phpVersion: string; ssl: boolean; status: string; createdAt: string }> }>("/api/domains", { timeoutMs: 15_000 })
       .then((res) => {
         setDomains(
           res.domains.map((d) => ({
@@ -290,10 +335,10 @@ export function PanelProvider({ children }: { children: ReactNode }) {
       })
       .catch(() => {});
 
-    apiFetch<{ emails: EmailAccount[] }>("/api/mail")
+    apiFetch<{ emails: EmailAccount[] }>("/api/mail", { timeoutMs: 15_000 })
       .then((res) => setEmails(res.emails || []))
       .catch(() => {});
-  }, [loggedIn, liveStats?.ips?.publicIpv4, liveStats?.ips?.localIpv4]);
+  }, [loggedIn, publicIp, localIp]);
 
   const addDomain = useCallback(
     (input: NewDomain) => {

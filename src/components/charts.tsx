@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type MouseEvent } from "react";
+import { memo, useEffect, useId, useMemo, useRef, useState, type MouseEvent } from "react";
 import { cn } from "../utils/cn";
 
 export function useSize<T extends HTMLElement>() {
@@ -9,10 +9,17 @@ export function useSize<T extends HTMLElement>() {
     if (!el) return;
     const ro = new ResizeObserver((entries) => {
       const r = entries[0].contentRect;
-      setSize({ w: r.width, h: r.height });
+      // Only re-render on a real change: ResizeObserver fires on every layout
+      // pass, and an unconditional setState here re-rendered the whole chart
+      // (SVG rebuild) on each poll tick even when the box never moved.
+      // Round before comparing: sub-pixel churn from a scrollbar or font
+      // metrics must not start an observer → render → observer loop.
+      const next = { w: Math.round(r.width), h: Math.round(r.height) };
+      setSize((prev) => (prev.w === next.w && prev.h === next.h ? prev : next));
     });
     ro.observe(el);
-    setSize({ w: el.clientWidth, h: el.clientHeight });
+    const initial = { w: Math.round(el.clientWidth), h: Math.round(el.clientHeight) };
+    setSize((prev) => (prev.w === initial.w && prev.h === initial.h ? prev : initial));
     return () => ro.disconnect();
   }, []);
   return [ref, size] as const;
@@ -37,7 +44,7 @@ export interface Series {
   dashed?: boolean;
 }
 
-export function LineChart({ series, labels, height = 260, yMax, unit = "%", className }: { series: Series[]; labels: string[]; height?: number; yMax?: number; unit?: string; className?: string }) {
+function LineChartImpl({ series, labels, height = 260, yMax, unit = "%", className }: { series: Series[]; labels: string[]; height?: number; yMax?: number; unit?: string; className?: string }) {
   const [ref, { w }] = useSize<HTMLDivElement>();
   const [hover, setHover] = useState<number | null>(null);
   const gid = useId().replace(/:/g, "");
@@ -55,6 +62,27 @@ export function LineChart({ series, labels, height = 260, yMax, unit = "%", clas
   const tickVals = Array.from({ length: ticks + 1 }, (_, i) => (max / ticks) * i);
   const labelEvery = Math.max(1, Math.ceil(n / 6));
   const fmtTick = (v: number) => (unit === "%" ? `${Math.round(v)}%` : `${Math.round(v)}`);
+
+  // Paths are rebuilt only when the geometry or data actually changes. The
+  // parent (Overview / Logs) re-renders on every 2 s poll even when the chart's
+  // own inputs are identical, and `smoothPath` over 40 points × 2 series on
+  // every one of those renders is pure waste — it also kept allocating a fresh
+  // `d` string (and a fresh <defs> tree) each time.
+  // Keyed on the data itself, not the array identity: callers build a fresh
+  // `series` array on every render, so depending on it would defeat the memo.
+  const seriesKey = series.map((s) => `${s.name}:${s.data.slice(0, n).join(",")}`).join("|");
+  const paths = useMemo(
+    () =>
+      series.map((s) => {
+        const pts = s.data.slice(0, n).map((v, i) => ({ x: X(i), y: Y(v) }));
+        if (!pts.length) return null;
+        const d = smoothPath(pts);
+        return { name: s.name, d, area: `${d} L${pts[pts.length - 1].x},${Y(0)} L${pts[0].x},${Y(0)} Z` };
+      }),
+    // X/Y are pure functions of these values, so the key is exhaustive.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [seriesKey, n, iw, ih, max]
+  );
 
   const onMove = (e: MouseEvent<SVGSVGElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
@@ -91,14 +119,12 @@ export function LineChart({ series, labels, height = 260, yMax, unit = "%", clas
             ) : null
           )}
           {series.map((s, si) => {
-            const pts = s.data.slice(0, n).map((v, i) => ({ x: X(i), y: Y(v) }));
-            if (!pts.length) return null;
-            const d = smoothPath(pts);
-            const area = `${d} L${pts[pts.length - 1].x},${Y(0)} L${pts[0].x},${Y(0)} Z`;
+            const p = paths[si];
+            if (!p) return null;
             return (
               <g key={s.name}>
-                {!s.dashed && <path d={area} fill={`url(#${gid}-${si})`} />}
-                <path d={d} fill="none" stroke={s.color} strokeWidth={2} strokeDasharray={s.dashed ? "5 5" : undefined} strokeLinejoin="round" strokeLinecap="round" />
+                {!s.dashed && <path d={p.area} fill={`url(#${gid}-${si})`} />}
+                <path d={p.d} fill="none" stroke={s.color} strokeWidth={2} strokeDasharray={s.dashed ? "5 5" : undefined} strokeLinejoin="round" strokeLinecap="round" />
               </g>
             );
           })}
@@ -144,7 +170,7 @@ export function LineChart({ series, labels, height = 260, yMax, unit = "%", clas
   );
 }
 
-export function BarChart({ groups, series, height = 220, unit = "", className }: { groups: { label: string; values: number[] }[]; series: { name: string; color: string }[]; height?: number; unit?: string; className?: string }) {
+function BarChartImpl({ groups, series, height = 220, unit = "", className }: { groups: { label: string; values: number[] }[]; series: { name: string; color: string }[]; height?: number; unit?: string; className?: string }) {
   const [ref, { w }] = useSize<HTMLDivElement>();
   const [hover, setHover] = useState<number | null>(null);
   const pad = { l: 40, r: 8, t: 10, b: 26 };
@@ -220,7 +246,7 @@ export function BarChart({ groups, series, height = 220, unit = "", className }:
   );
 }
 
-export function Sparkline({ data, color = "var(--accent)", height = 36, className }: { data: number[]; color?: string; height?: number; className?: string }) {
+function SparklineImpl({ data, color = "var(--accent)", height = 36, className }: { data: number[]; color?: string; height?: number; className?: string }) {
   const [ref, { w }] = useSize<HTMLDivElement>();
   const gid = useId().replace(/:/g, "");
   const n = data.length;
@@ -250,7 +276,7 @@ export function Sparkline({ data, color = "var(--accent)", height = 36, classNam
   );
 }
 
-export function CoresBars({ values, className }: { values: number[]; className?: string }) {
+function CoresBarsImpl({ values, className }: { values: number[]; className?: string }) {
   return (
     <div className={cn("flex items-end gap-1 h-8", className)}>
       {values.map((v, i) => (
@@ -260,7 +286,7 @@ export function CoresBars({ values, className }: { values: number[]; className?:
   );
 }
 
-export function Donut({ segments, size = 120, thickness = 14, center }: { segments: { label: string; value: number; color: string }[]; size?: number; thickness?: number; center?: { value: string; label: string } }) {
+function DonutImpl({ segments, size = 120, thickness = 14, center }: { segments: { label: string; value: number; color: string }[]; size?: number; thickness?: number; center?: { value: string; label: string } }) {
   const total = Math.max(1, segments.reduce((a, s) => a + s.value, 0));
   const r = (size - thickness) / 2;
   const c = 2 * Math.PI * r;
@@ -285,3 +311,45 @@ export function Donut({ segments, size = 120, thickness = 14, center }: { segmen
     </div>
   );
 }
+
+/* Memoised exports.
+ *
+ * Every caller passes freshly-built `series` / `groups` arrays, so `memo` with
+ * default (shallow) comparison would never bail out. These comparators look at
+ * what actually affects the drawing: the numeric data, the labels and the
+ * geometry. A parent that re-renders on a 2 s poll with identical telemetry now
+ * costs nothing instead of rebuilding the SVG.
+ */
+const sameNumbers = (a: number[] = [], b: number[] = []) =>
+  a.length === b.length && a.every((value, index) => value === b[index]);
+
+const sameSeries = (a: Series[] = [], b: Series[] = []) =>
+  a.length === b.length &&
+  a.every((s, i) => s.name === b[i].name && s.color === b[i].color && s.dashed === b[i].dashed && sameNumbers(s.data, b[i].data));
+
+export const LineChart = memo(LineChartImpl, (prev, next) => {
+  if (prev.height !== next.height || prev.yMax !== next.yMax || prev.unit !== next.unit || prev.className !== next.className) return false;
+  if (prev.labels.length !== next.labels.length) return false;
+  if (!prev.labels.every((label, i) => label === next.labels[i])) return false;
+  return sameSeries(prev.series, next.series);
+});
+
+export const BarChart = memo(BarChartImpl, (prev, next) => {
+  if (prev.height !== next.height || prev.unit !== next.unit || prev.className !== next.className) return false;
+  if (prev.groups.length !== next.groups.length) return false;
+  if (prev.series.length !== next.series.length) return false;
+  if (!prev.series.every((s, i) => s.name === next.series[i].name && s.color === next.series[i].color)) return false;
+  return prev.groups.every((g, i) => g.label === next.groups[i].label && sameNumbers(g.values, next.groups[i].values));
+});
+
+export const Sparkline = memo(SparklineImpl, (prev, next) =>
+  prev.color === next.color && prev.height === next.height && prev.className === next.className && sameNumbers(prev.data, next.data));
+
+export const CoresBars = memo(CoresBarsImpl, (prev, next) => prev.className === next.className && sameNumbers(prev.values, next.values));
+
+export const Donut = memo(DonutImpl, (prev, next) => {
+  if (prev.size !== next.size || prev.thickness !== next.thickness) return false;
+  if (prev.center?.value !== next.center?.value || prev.center?.label !== next.center?.label) return false;
+  if (prev.segments.length !== next.segments.length) return false;
+  return prev.segments.every((s, i) => s.label === next.segments[i].label && s.value === next.segments[i].value && s.color === next.segments[i].color);
+});
