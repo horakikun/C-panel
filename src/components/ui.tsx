@@ -621,6 +621,15 @@ export function Dropdown({ trigger, items, align = "right", width = "min-w-[190p
 /* ───────── Misc ───────── */
 export function CopyButton({ text, label = "Copy", size = "md", className }: { text: string; label?: string; size?: "sm" | "md"; className?: string }) {
   const [copied, setCopied] = useState(false);
+  // One timer at a time, cleared on unmount: a copy-heavy page used to leak a
+  // pending 1.5 s setState for every click.
+  const resetTimer = useRef<number | null>(null);
+  useEffect(
+    () => () => {
+      if (resetTimer.current !== null) window.clearTimeout(resetTimer.current);
+    },
+    []
+  );
   const copy = () => {
     try {
       navigator.clipboard?.writeText(text).catch(() => {});
@@ -628,7 +637,11 @@ export function CopyButton({ text, label = "Copy", size = "md", className }: { t
       /* ignore */
     }
     setCopied(true);
-    setTimeout(() => setCopied(false), 1500);
+    if (resetTimer.current !== null) window.clearTimeout(resetTimer.current);
+    resetTimer.current = window.setTimeout(() => {
+      resetTimer.current = null;
+      setCopied(false);
+    }, 1500);
   };
   return (
     <Button variant="outline" size={size === "sm" ? "sm" : "md"} icon={copied ? Check : Copy} onClick={copy} className={cn(copied && "text-ok border-ok/40", className)}>

@@ -7,7 +7,7 @@ import { usePanel } from "../store";
 import type {
   CloudflareDnsRecord, CloudflareStatus, CloudflareTunnel, CloudflareTunnelRunResult, CloudflareZone, ProxyState,
 } from "../types";
-import { ApiError, apiFetch, copyText, errorHints, errorMessage } from "../utils/api";
+import { ApiError, apiFetch, errorHints, errorMessage } from "../utils/api";
 import {
   Badge, Button, Card, CardHeader, ConfirmModal, CopyButton, EmptyState, Field, IconBtn, Input, KV, Modal,
   PageHeader, PasswordInput, Select, Td, Th, Toggle, type Tone,
@@ -36,19 +36,20 @@ const TTL_OPTIONS = [
 
 const RECORD_TYPES = ["A", "AAAA", "CNAME", "TXT", "MX"].map((value) => ({ value, label: value }));
 
+/**
+ * A copy button for a command/string.
+ *
+ * This used to be a local component called `Copy` that rendered
+ * `<IconBtn icon={Copy} … />`. The function declaration shadows the lucide icon
+ * of the same name, so `icon={Copy}` was the component *itself* — rendering it
+ * recursed forever: React kept rendering the component inside itself until the
+ * tab died with "Aw, Snap! / Out of memory" (measured: ~1.9 GB in 28 s).
+ * TypeScript cannot catch it — a component and an icon are the same type.
+ * The shared CopyButton does the work now, so no icon is passed by a name this
+ * file also declares; `render-recursion.test.mjs` guards the pattern.
+ */
 function Copy({ text, label = "Copy" }: { text: string; label?: string }) {
-  const p = usePanel();
-  return (
-    <IconBtn
-      icon={Copy}
-      label={label}
-      className="h-8 w-8"
-      onClick={async () => {
-        const ok = await copyText(text);
-        p.toast(ok ? "Copied" : "Copy failed", ok ? undefined : "Select the text and copy it manually", ok ? "ok" : "warn");
-      }}
-    />
-  );
+  return <CopyButton text={text} size="sm" label={label} className="shrink-0" />;
 }
 
 /* ════════════════════════════ Cloudflare page ════════════════════════════ */

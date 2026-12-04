@@ -300,3 +300,71 @@ rounding). `npx tsc --noEmit` clean · `npm run build` ok.
 Detached DOM was also audited: every `addEventListener` in the app (palette,
 `mousedown`, `keydown`, AI prompt bus) and both observers are removed/disconnected
 in their cleanup; the only retainers left were the unbounded arrays above.
+
+## 8. The real cause of the crash: a component that rendered itself
+
+§7 fixed real memory leaks, but the tab kept dying on the Cloudflare page. The
+leak hunting was misdirected: this was not a leak at all. The page *never
+finished rendering*.
+
+`src/pages/Cloudflare.tsx` declared a small copy button:
+
+```tsx
+function Copy({ text, label = "Copy" }) {
+  return <IconBtn icon={Copy} label={label} … />;   // ← Copy is this function
+}
+```
+
+`Copy` is also the name of the icon imported from `lucide-react`, and a function
+declaration shadows an import of the same name. So `icon={Copy}` passed the
+component to itself. `IconBtn` renders `<Icon />`, which is `Copy`, which renders
+`IconBtn` with `icon={Copy}`… React recursed until the tab hit its heap limit:
+**"Aw, Snap! Error code: Out of memory"**.
+
+Why nothing caught it:
+
+- **TypeScript cannot.** A React component and a lucide icon are both
+  `(props) => JSX.Element`, so `icon={Copy}` type-checks perfectly. `tsc` was green.
+- **The existing tests could not.** They read the file as text or import pure
+  helper functions; none of them rendered the page.
+- **The API was innocent.** `/api/cloudflare` answers **1166 bytes in ~10 ms**
+  and, with no stored token, returns early without any outbound call. Blaming
+  the payload would have been wrong.
+
+### Reproduction
+
+Mounting the real page in jsdom with an unconnected panel
+(`tools.cloudflared: false`, which is what gates the install block containing
+`<Copy>`):
+
+| code | result |
+| --- | --- |
+| `icon={Copy}` (the bug) | `FATAL ERROR: Ineffective mark-compacts near heap limit — JavaScript heap out of memory`, **~1.9 GB in 28 s** |
+| `CopyButton` (the fix) | page HTML in ~1.5 s, 7,630 chars, 0 console errors |
+
+That is the browser tab's crash reproduced deterministically on the server, so
+it can never be "fixed" by guessing again.
+
+### The fix
+
+- The local component is now a thin wrapper around the shared `CopyButton`; no
+  icon is ever passed by a name this file declares.
+- `src/components/ui.tsx`: `CopyButton` now keeps one `resetTimeout` ref instead
+  of stacking a `setTimeout` per click, and clears it on unmount.
+- **New guard, `src/tests/render-recursion.test.mjs`** (3 tests):
+  1. no `icon={Name}` may name a component the same file declares;
+  2. no component may be declared under the name of a lucide icon the file
+     imports — alias it (`Copy as CopyIcon`) instead;
+  3. **the page is actually mounted** in jsdom and must render its connect
+     affordance, real `<svg>` icons, and the install block, with zero React
+     errors and bounded HTML.
+
+Tests 1 and 2 fail on the old code; test 3 does not merely fail, it *runs out of
+memory*, which is the honest signal. All three pass now.
+
+### Verified
+
+`npm run test:api` → **186/186** · `npx tsc --noEmit` clean · `npm run build` ok
+(914.54 kB / 398.60 kB gzip). Live check on the dev server: the unconnected
+account returns `cloudflared: false` with 3 install commands, i.e. the exact
+state that used to crash, and the page renders.
