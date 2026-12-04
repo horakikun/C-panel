@@ -1,0 +1,33 @@
+[Unit]
+Description=Horeki c-Panel API (privileged agent)
+Documentation=https://github.com/horakikun/C-panel
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# The agent creates Linux users, sets ownership and writes nginx configs,
+# so it must run as root — but it only listens on loopback.
+User=root
+Group=root
+WorkingDirectory=/opt/horeki/app/src/server
+Environment=HOREKI_API_PORT=8091
+Environment=HOREKI_DATA_DIR=/opt/horeki/data
+Environment=HOREKI_DIST_DIR=/opt/horeki/app/dist
+# Optional per-server overrides (roots, sftp host, web group…). Read last so it wins.
+EnvironmentFile=-/etc/horeki/api.env
+ExecStart=/usr/bin/node /opt/horeki/app/src/server/index.js
+Restart=always
+RestartSec=2
+TimeoutStopSec=10
+
+# Keep the blast radius small where it does not break provisioning.
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=false
+NoNewPrivileges=false
+
+[Install]
+WantedBy=multi-user.target

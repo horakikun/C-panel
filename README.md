@@ -43,11 +43,22 @@ Let's Encrypt certificate auto-issue hota hai, HTTP → HTTPS force, auto-renew 
 
 | Command | Kaam |
 |---|---|
-| `sudo horeki status` | version, URL, paths |
-| `sudo horeki update` | `git pull` → build → nginx reload (purana build `dist.prev` me rakhta hai) |
+| `sudo horeki status` | version, commit, URL, paths, API health |
+| `sudo horeki update` / `sync` | safe pull → tests → build → **API restart** → nginx reload (details: [`docs/SFTP-AND-DEPLOY.md`](docs/SFTP-AND-DEPLOY.md)) |
+| `sudo horeki build` | maujooda code se rebuild, pull nahi |
+| `sudo horeki restart` | `horeki-api` restart + nginx reload |
 | `sudo horeki rollback` | pichle build par wapas (1 second) |
-| `sudo horeki logs` | panel ke nginx access/error logs |
+| `sudo horeki logs [N]` | panel ke nginx + API logs |
+| `sudo horeki sftp` | SFTP accounts, folders aur permission mode list |
 | `sudo horeki uninstall` | sab hatana (nginx aur certificates rehte hain) |
+
+**SFTP/FTP accounts:** panel ke **File Manager → FTP / SFTP Users** se banao.
+Har account ka ek folder hota hai aur ek permission level — **read-only** ya
+**read & write**. Path validate hota hai (`..` traversal, `/etc`, allow-list se
+bahar — sab reject), shell `/usr/sbin/nologin`, aur SFTP OpenSSH `internal-sftp`
+se chalta hai. Panel sirf wahi host/port dikhata hai jo measued hai; private
+bridge address ho to "tunnel karo" warning bhi dikhti hai. Poora detail:
+[`docs/SFTP-AND-DEPLOY.md`](docs/SFTP-AND-DEPLOY.md).
 
 ---
 
@@ -59,7 +70,25 @@ Let's Encrypt certificate auto-issue hota hai, HTTP → HTTPS force, auto-renew 
 2. Laptop par: `git add . && git commit -m "update" && git push`
 3. Server par: `sudo horeki update` → browser me `Ctrl+Shift+R`
 
-Kuch toot jaye to `sudo horeki rollback`.
+`horeki update` = `deploy/sync.sh`, jo ye sab khud handle karta hai:
+
+```
+ownership (dubious ownership) → .env backup → tracked edits stash
+→ untracked uploads safe → tests → atomic build (dist.new → dist, purana dist.prev)
+→ horeki-api restart + health check → nginx -t && reload
+```
+
+Kuch toot jaye to `sudo horeki rollback` (panel) ya
+`sudo journalctl -u horeki-api -n 50` (API).
+
+**Backend API ek baar install karna zaroori hai** (fresh server par):
+
+```bash
+sudo bash deploy/install-api.sh    # horeki-api.service + /etc/horeki/api.env + /opt/horeki/data
+```
+
+Iske baad nginx `/api/` ko `127.0.0.1:8091` par proxy karta hai — panel aur API
+ek hi origin par, koi CORS/proxy config browser me nahi.
 
 **Tarika B — auto-deploy (push = live):** `.github/workflows/deploy.yml` har push par build karta hai. Deploy target chuno — repo me **Settings → Secrets and variables → Actions**:
 
@@ -113,7 +142,10 @@ Code jaan-boojh kar chhote files me toda gaya hai taaki ek request = ek file.
 | Naya page add karna | `src/types.ts` (Page) + `src/pages/Shell.tsx` (PAGE_META/NAV) + `src/App.tsx` |
 | Buttons, modals, tables, toggles (design system) | `src/components/ui.tsx` |
 | **Backend jodna (real nginx/SSL/DB)** | `src/store.tsx` — saare panel actions (`addDomain`, `addCert`, `addDb`…) yahin hain, yahin se `fetch('/api/…')` aayega |
-| Installer / update script | `deploy/install.sh`, `deploy/horeki` |
+| Installer / update script | `deploy/install.sh`, `deploy/horeki`, `deploy/sync.sh` |
+| SFTP path/permission rules | `src/server/sftp.js` (+ `src/server/tests/sftp.test.js`) |
+| SFTP account UI | `src/pages/Files.tsx` → "FTP / SFTP Users" modal |
+| SFTP allow-list, host, port | `/etc/horeki/api.env` (server par) |
 
 Naye chat me mujhe sirf ye do cheezein do: repo ka latest code (ya project folder) + "kya badalna hai". Main pichli baat yaad nahi rakhta, isliye code hi source of truth hai.
 
@@ -132,7 +164,17 @@ Front-end pehle se isi structure me hai, isliye backend ka kaam ek jagah se shur
 
 ---
 
-## 6. Troubleshooting
+## 6. Tests
+
+```bash
+node --test "src/server/tests/*.test.js"    # or: npm run test:api
+```
+
+Path traversal, system-path refusal, allow-list containment, symlink escapes,
+permission profiles, username/password rules and connection-info honesty are all
+covered — no root, no container, no network needed.
+
+## 7. Troubleshooting
 
 | Problem | Fix |
 |---|---|
@@ -140,6 +182,10 @@ Front-end pehle se isi structure me hai, isliye backend ka kaam ek jagah se shur
 | `nginx that didn't come from apt` | aaPanel/1Panel wala nginx hai → Docker tarika |
 | Certificate failed | DNS A record check karo, cloud firewall me 80/443 kholo, installer ko `--domain` ke saath dobara chalao |
 | 502 / blank page | `sudo horeki logs`, aur `sudo horeki rollback` |
+| `dubious ownership` git error | `sudo bash deploy/sync.sh` (safe.directory khud set karta hai) |
+| API down (`502` on `/api/`) | `sudo journalctl -u horeki-api -n 50`, phir `sudo bash deploy/install-api.sh` |
+| SFTP login fail | `systemctl status ssh`, `grep Subsystem /etc/ssh/sshd_config`, `sudo horeki sftp` |
+| SFTP read-only user write kar raha | panel me account edit karke level re-save karo |
 | Login kaam nahi karta | Prototype me *koi bhi* username/password chalta hai (min 4 letters password) |
 
 ---
@@ -148,11 +194,19 @@ Front-end pehle se isi structure me hai, isliye backend ka kaam ek jagah se shur
 
 ```
 src/            React app (pages, components, store, data)
+  server/       backend agent (Express) — nginx/SSL/DB/SFTP/file APIs
+    sftp.js     pure path + permission + connection-info logic (unit tested)
+    tests/      node --test tests, no server needed
 deploy/
-  install.sh    Ubuntu installer (nginx + Node + build + site)
+  install.sh    Ubuntu installer (nginx + Node + build + site + API)
+  install-api.sh installs/refreshes horeki-api.service (idempotent)
+  horeki-api.service
+  api.env.example  -> /etc/horeki/api.env (SFTP roots, host, port)
+  sync.sh       safe pull→test→build→restart→reload (used by `horeki update`)
   horeki        server CLI → /usr/local/bin/horeki
   build-info.mjs writes dist/version.json (panel's "Deploy & updates" page reads it)
   docker.nginx.conf
+docs/SFTP-AND-DEPLOY.md   SFTP folders/permissions + deploy runbook + verification
 Dockerfile · docker-compose.yml
 .github/workflows/deploy.yml   build + optional pages/ssh deploy
 ```

@@ -11,18 +11,21 @@ import {
   FolderPlus,
   Home,
   KeyRound,
+  Lock,
   Pencil,
   RefreshCw,
   Save,
   Search,
   Server,
+  ShieldAlert,
+  ShieldCheck,
   Trash2,
   Upload,
 } from "lucide-react";
 import { usePanel } from "../store";
 import { apiFetch } from "../utils/api";
 import { fmtDateTime } from "../data/mock";
-import { Badge, Button, Card, ConfirmModal, CopyButton, Field, IconBtn, Input, Modal, Td, Th } from "../components/ui";
+import { Badge, Button, Card, ConfirmModal, CopyButton, Field, IconBtn, Input, KV, Modal, RadioCard, Td, Th } from "../components/ui";
 
 type FsItem = {
   name: string;
@@ -32,12 +35,54 @@ type FsItem = {
   perms: string;
 };
 
+type PermissionMode = "read-only" | "read-write";
+
+type SftpConnection = {
+  protocol: string;
+  host: string;
+  port: number;
+  username: string;
+  directory: string;
+  permission: PermissionMode;
+  permissionLabel: string;
+  reachable: boolean;
+  privateHost: boolean;
+  sshdActive: boolean | null;
+  sftpSubsystem: boolean | null;
+  ftpAvailable: boolean;
+  shell: string;
+  command: string;
+  url: string;
+  notes: string[];
+  clientFields: { key: string; value: string }[];
+};
+
 type FtpUser = {
   username: string;
   directory: string;
+  permission: PermissionMode;
+  permissionLabel: string;
   protocol: string;
+  host: string;
   port: number;
+  shell: string;
   createdAt: string;
+  updatedAt?: string;
+  disk?: { owner: string | null; group: string | null; mode: string | null; userCanWrite: boolean; exists: boolean };
+  connection?: SftpConnection;
+};
+
+type SftpEnvironment = {
+  host: string;
+  port: number;
+  sshdActive: boolean;
+  sftpSubsystem: boolean;
+  ftpAvailable: boolean;
+  allowedRoots: string[];
+  webGroup: string;
+  shell: string;
+  modes: { value: PermissionMode; label: string; short: string; hint: string }[];
+  preview: SftpConnection;
 };
 
 const fmtSize = (b?: number) => {
@@ -85,10 +130,27 @@ export function Files() {
   const [ftpUserInput, setFtpUserInput] = useState("");
   const [ftpPassInput, setFtpPassInput] = useState("");
   const [ftpDirInput, setFtpDirInput] = useState("/var/www");
+  const [ftpMode, setFtpMode] = useState<PermissionMode>("read-write");
+  const [ftpEditing, setFtpEditing] = useState<string | null>(null);
   const [ftpBusy, setFtpBusy] = useState(false);
+  const [sftpEnv, setSftpEnv] = useState<SftpEnvironment | null>(null);
+  const [dirCheck, setDirCheck] = useState<{
+    state: "idle" | "checking" | "ok" | "error";
+    message?: string;
+    path?: string;
+    willCreate?: boolean;
+    root?: string;
+  }>({ state: "idle" });
+  const [created, setCreated] = useState<FtpUser | null>(null);
+  const [removing, setRemoving] = useState<FtpUser | null>(null);
 
   const uploadRef = useRef<HTMLInputElement>(null);
-  const serverIp = p.liveStats?.ips?.publicIpv4 || p.liveStats?.ips?.localIpv4 || "localhost";
+  const serverIp = p.liveStats?.ips?.publicIpv4 || p.liveStats?.ips?.localIpv4 || "unknown";
+  const allowedRoots = sftpEnv?.allowedRoots ?? ["/var/www", "/srv", "/home"];
+  const defaultModeHint = sftpEnv?.modes ?? [
+    { value: "read-only" as PermissionMode, label: "Read-only", short: "RO", hint: "Browse and download only — no uploads, edits or deletes." },
+    { value: "read-write" as PermissionMode, label: "Read & write", short: "RW", hint: "Upload, edit, rename and delete inside the folder." },
+  ];
 
   const loadDir = async (dir = currentDir) => {
     setLoading(true);
@@ -109,16 +171,77 @@ export function Files() {
 
   const loadFtp = async () => {
     try {
-      const res = await apiFetch<{ users: FtpUser[] }>("/api/ftp/users");
+      const res = await apiFetch<{ users: FtpUser[] } & Partial<SftpEnvironment>>("/api/ftp/users");
       setFtpUsers(res.users || []);
+      setSftpEnv((prev) => ({
+        host: res.host ?? prev?.host ?? "unknown",
+        port: res.port ?? prev?.port ?? 22,
+        sshdActive: res.sshdActive ?? prev?.sshdActive ?? false,
+        sftpSubsystem: res.sftpSubsystem ?? prev?.sftpSubsystem ?? false,
+        ftpAvailable: res.ftpAvailable ?? prev?.ftpAvailable ?? false,
+        allowedRoots: res.allowedRoots ?? prev?.allowedRoots ?? ["/var/www", "/srv", "/home"],
+        webGroup: prev?.webGroup ?? "www-data",
+        shell: prev?.shell ?? "/usr/sbin/nologin",
+        modes: res.modes ?? prev?.modes ?? defaultModeHint,
+        preview: prev?.preview ?? ({} as SftpConnection),
+      }));
     } catch {
       /* ignore */
     }
   };
 
   useEffect(() => {
-    if (ftpOpen) loadFtp();
+    if (!ftpOpen) return;
+    loadFtp();
+    apiFetch<SftpEnvironment>("/api/sftp/environment")
+      .then(setSftpEnv)
+      .catch(() => {
+        /* the users endpoint already carries most of the same facts */
+      });
   }, [ftpOpen]);
+
+  /* Validate the target directory (debounced) so people see errors before saving. */
+  useEffect(() => {
+    if (!ftpOpen) return;
+    const dir = ftpDirInput.trim();
+    if (!dir) {
+      setDirCheck({ state: "idle" });
+      return;
+    }
+    setDirCheck({ state: "checking" });
+    const t = setTimeout(() => {
+      apiFetch<{ path: string; root: string; exists: boolean; willCreate: boolean }>("/api/sftp/validate", {
+        method: "POST",
+        body: JSON.stringify({ directory: dir, permission: ftpMode }),
+      })
+        .then((res) =>
+          setDirCheck({
+            state: "ok",
+            path: res.path,
+            root: res.root,
+            willCreate: res.willCreate,
+            message: res.willCreate ? `${res.path} will be created` : `${res.path} exists`,
+          })
+        )
+        .catch((err: any) => setDirCheck({ state: "error", message: err.message }));
+    }, 400);
+    return () => clearTimeout(t);
+  }, [ftpDirInput, ftpMode, ftpOpen]);
+
+  const resetFtpForm = () => {
+    setFtpEditing(null);
+    setFtpUserInput("");
+    setFtpPassInput("");
+    setFtpMode("read-write");
+  };
+
+  const startEditFtp = (u: FtpUser) => {
+    setFtpEditing(u.username);
+    setFtpUserInput(u.username);
+    setFtpPassInput("");
+    setFtpDirInput(u.directory);
+    setFtpMode(u.permission);
+  };
 
   const segments = currentDir === "/" ? [] : currentDir.split("/").filter(Boolean);
   const s = q.trim().toLowerCase();
@@ -262,29 +385,51 @@ export function Files() {
       .catch((err) => p.toast("Download error", err.message, "bad"));
   };
 
-  const addFtpUser = async () => {
-    if (!ftpUserInput.trim() || !ftpPassInput.trim() || ftpBusy) return;
+  const saveFtpUser = async () => {
+    const username = ftpUserInput.trim().toLowerCase();
+    const directory = ftpDirInput.trim();
+    if (!username || !directory || ftpBusy) return;
+    if (!ftpEditing && !ftpPassInput.trim()) {
+      p.toast("Password required", "New SFTP accounts need a password (min 8 characters)", "warn");
+      return;
+    }
     setFtpBusy(true);
     try {
-      await apiFetch("/api/ftp/users", {
-        method: "POST",
-        body: JSON.stringify({ username: ftpUserInput.trim(), password: ftpPassInput, directory: ftpDirInput.trim() || "/var/www" }),
-      });
-      setFtpUserInput("");
-      setFtpPassInput("");
-      p.toast("SFTP account ready", "Connect via port 22 with FileZilla / WinSCP", "ok");
+      const res = await apiFetch<{ user: FtpUser; existed?: boolean }>(
+        ftpEditing ? `/api/ftp/users/${encodeURIComponent(ftpEditing)}` : "/api/ftp/users",
+        {
+          method: ftpEditing ? "PATCH" : "POST",
+          body: JSON.stringify({
+            username,
+            password: ftpPassInput || undefined,
+            directory,
+            permission: ftpMode,
+          }),
+        }
+      );
+      setCreated(res.user);
+      p.toast(
+        ftpEditing ? `${username} updated` : `${username} created`,
+        `${res.user.directory} · ${res.user.permissionLabel}`,
+        "ok"
+      );
+      resetFtpForm();
+      setDirCheck({ state: "idle" });
       loadFtp();
     } catch (err: any) {
-      p.toast("FTP/SFTP error", err.message, "bad");
+      p.toast("SFTP account error", err.message, "bad");
     } finally {
       setFtpBusy(false);
     }
   };
 
-  const removeFtpUser = async (username: string) => {
+  const removeFtpUser = async (user: FtpUser) => {
     try {
-      await apiFetch(`/api/ftp/users/${encodeURIComponent(username)}`, { method: "DELETE" });
-      p.toast("SFTP user removed", username, "info");
+      const res = await apiFetch<{ keptFiles?: string | null }>(`/api/ftp/users/${encodeURIComponent(user.username)}`, {
+        method: "DELETE",
+      });
+      p.toast(`${user.username} removed`, res.keptFiles ? `Files in ${res.keptFiles} were kept` : undefined, "info");
+      if (created?.username === user.username) setCreated(null);
       loadFtp();
     } catch (err: any) {
       p.toast("Remove failed", err.message, "bad");
@@ -459,7 +604,10 @@ export function Files() {
             {currentDir} · {visibleItems.length} item{visibleItems.length === 1 ? "" : "s"}
           </span>
           <span className="font-mono flex items-center gap-2">
-            <Server className="h-3 w-3" /> SFTP: sftp://{serverIp}:22
+            <Server className="h-3 w-3" />
+            {sftpEnv
+              ? `SFTP ${sftpEnv.host}:${sftpEnv.port}${sftpEnv.preview?.reachable === false ? " (private — tunnel needed)" : ""}`
+              : `SFTP ${serverIp}`}
           </span>
         </div>
       </Card>
@@ -495,60 +643,227 @@ export function Files() {
       {/* FTP / SFTP Accounts Modal */}
       <Modal
         open={ftpOpen}
-        onClose={() => setFtpOpen(false)}
+        onClose={() => { setFtpOpen(false); setCreated(null); resetFtpForm(); }}
         title="SFTP / FTP Access Accounts"
-        description={`Create Linux SFTP users (Port 22) for ${serverIp}`}
+        description="Real Linux accounts limited to one folder. SFTP over SSH (internal-sftp) — no shell login."
         icon={KeyRound}
         size="lg"
         footer={<Button onClick={() => setFtpOpen(false)}>Done</Button>}
       >
         <div className="space-y-4">
+          {/* Server facts — protocol, host, port are measured, never assumed */}
+          <div className="rounded-xl border border-line bg-field p-4">
+            <div className="flex flex-wrap items-center gap-2">
+              <Badge tone="accent">SFTP</Badge>
+              <Badge tone={sftpEnv?.sshdActive ? "ok" : "bad"} dot>{sftpEnv?.sshdActive ? "sshd running" : "sshd stopped"}</Badge>
+              <Badge tone={sftpEnv?.sftpSubsystem ? "ok" : "warn"}>{sftpEnv?.sftpSubsystem ? "internal-sftp enabled" : "sftp subsystem missing"}</Badge>
+              <Badge tone={sftpEnv?.ftpAvailable ? "info" : "neutral"}>{sftpEnv?.ftpAvailable ? "FTP (vsftpd) available" : "plain FTP not installed"}</Badge>
+            </div>
+            <div className="mt-3 grid gap-x-6 gap-y-1 sm:grid-cols-2">
+              <KV k="Host" v={sftpEnv?.host ?? serverIp} mono />
+              <KV k="Port" v={String(sftpEnv?.port ?? 22)} mono />
+              <KV k="Allowed roots" v={allowedRoots.join(", ")} mono />
+              <KV k="Login shell" v={sftpEnv?.shell ?? "/usr/sbin/nologin"} mono />
+            </div>
+            {sftpEnv && !sftpEnv.preview?.reachable && (
+              <p className="mt-3 flex items-start gap-2 text-[11px] text-fg-3 leading-snug">
+                <ShieldAlert className="h-3.5 w-3.5 mt-0.5 shrink-0 text-warn" />
+                <span>
+                  <span className="font-mono text-fg-2">{sftpEnv.host}</span> is a private/bridge address — reachable from your LAN and
+                  from the LXD host, not from the public internet. From outside, tunnel first:{" "}
+                  <span className="font-mono text-fg-2">ssh -L 2222:{sftpEnv.host}:{sftpEnv.port} you@vanced</span>{" "}
+                  then connect the client to <span className="font-mono text-fg-2">localhost:2222</span>.
+                </span>
+              </p>
+            )}
+          </div>
+
+          {/* Create / update */}
           <div className="rounded-xl border border-line bg-field p-4 space-y-3">
-            <p className="text-xs font-semibold text-fg">Create / Update SFTP User</p>
-            <div className="grid gap-3 sm:grid-cols-3">
-              <Field label="Username">
-                <Input value={ftpUserInput} onChange={(e) => setFtpUserInput(e.target.value)} placeholder="siteuser" className="font-mono text-xs" />
+            <div className="flex items-center justify-between gap-2">
+              <p className="text-xs font-semibold text-fg">
+                {ftpEditing ? `Update ${ftpEditing}` : "Create SFTP user"}
+              </p>
+              {ftpEditing && (
+                <Button size="sm" variant="ghost" onClick={resetFtpForm}>
+                  Cancel edit
+                </Button>
+              )}
+            </div>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <Field label="Username" hint="lowercase letters, digits, _ and -">
+                <Input
+                  value={ftpUserInput}
+                  onChange={(e) => setFtpUserInput(e.target.value.toLowerCase())}
+                  placeholder="siteuser"
+                  className="font-mono text-xs"
+                  disabled={!!ftpEditing}
+                />
               </Field>
-              <Field label="Password">
-                <Input type="password" value={ftpPassInput} onChange={(e) => setFtpPassInput(e.target.value)} placeholder="min 6 chars" className="font-mono text-xs" />
-              </Field>
-              <Field label="Home / Web Root">
-                <Input value={ftpDirInput} onChange={(e) => setFtpDirInput(e.target.value)} placeholder="/var/www" className="font-mono text-xs" />
+              <Field
+                label={ftpEditing ? "New password (optional)" : "Password"}
+                hint={ftpEditing ? "Leave empty to keep the current password" : "min 8 characters"}
+              >
+                <Input
+                  type="password"
+                  value={ftpPassInput}
+                  onChange={(e) => setFtpPassInput(e.target.value)}
+                  placeholder={ftpEditing ? "unchanged" : "at least 8 characters"}
+                  className="font-mono text-xs"
+                  autoComplete="new-password"
+                />
               </Field>
             </div>
-            <Button size="sm" icon={KeyRound} loading={ftpBusy} onClick={addFtpUser}>
-              Save SFTP Account
+
+            <Field
+              label="Folder the user is locked to"
+              hint="Must be an absolute path inside an allowed root. Missing folders are created."
+              error={dirCheck.state === "error" ? dirCheck.message : undefined}
+            >
+              <Input
+                value={ftpDirInput}
+                onChange={(e) => setFtpDirInput(e.target.value)}
+                placeholder="/var/www/site"
+                className="font-mono text-xs"
+              />
+            </Field>
+            <div className="flex flex-wrap items-center gap-2">
+              {allowedRoots.map((root) => (
+                <button
+                  key={root}
+                  type="button"
+                  onClick={() => setFtpDirInput(root)}
+                  className="rounded-lg border border-line bg-hover/40 px-2 py-1 text-[10px] font-mono text-fg-3 hover:text-fg hover:border-line-2"
+                >
+                  {root}
+                </button>
+              ))}
+              <button
+                type="button"
+                onClick={() => setFtpDirInput(currentDir)}
+                className="rounded-lg border border-line bg-hover/40 px-2 py-1 text-[10px] font-mono text-accent hover:border-accent/40"
+              >
+                use current: {currentDir}
+              </button>
+              {dirCheck.state === "checking" && <span className="text-[10px] text-fg-3">checking…</span>}
+              {dirCheck.state === "ok" && (
+                <span className="flex items-center gap-1 text-[10px] text-ok">
+                  <ShieldCheck className="h-3 w-3" /> {dirCheck.message}
+                </span>
+              )}
+            </div>
+
+            <div>
+              <p className="mb-1.5 text-xs font-medium text-fg-2">Permission level</p>
+              <div className="grid gap-2 sm:grid-cols-2">
+                {defaultModeHint.map((m) => (
+                  <RadioCard
+                    key={m.value}
+                    selected={ftpMode === m.value}
+                    onClick={() => setFtpMode(m.value)}
+                    title={m.label}
+                    description={m.hint}
+                    icon={m.value === "read-only" ? Lock : Pencil}
+                    badge={<Badge tone={m.value === "read-only" ? "info" : "accent"}>{m.short}</Badge>}
+                  />
+                ))}
+              </div>
+              <p className="mt-2 text-[11px] text-fg-3 leading-snug">
+                {ftpMode === "read-write"
+                  ? `The account owns the folder (dirs 2775, files 0664, group ${sftpEnv?.webGroup ?? "www-data"}) and can change its contents.`
+                  : "root keeps ownership (dirs 0755, files 0644). The account can download but cannot write or chmod its way out."}
+              </p>
+            </div>
+
+            <Button
+              size="sm"
+              icon={ftpEditing ? Save : KeyRound}
+              loading={ftpBusy}
+              disabled={!ftpUserInput.trim() || !ftpDirInput.trim() || dirCheck.state === "error"}
+              onClick={saveFtpUser}
+            >
+              {ftpEditing ? "Save changes" : "Create SFTP account"}
             </Button>
           </div>
 
+          {/* Just-created connection details */}
+          {created && (
+            <div className="rounded-xl border border-ok/40 bg-ok/5 p-4 space-y-3 anim-fade-in">
+              <div className="flex items-center gap-2">
+                <ShieldCheck className="h-4 w-4 text-ok" />
+                <p className="text-sm font-semibold text-fg">{created.username} is ready</p>
+                <Badge tone="ok">{created.permissionLabel}</Badge>
+              </div>
+              <div className="grid gap-x-6 gap-y-1 sm:grid-cols-2">
+                <KV k="Protocol" v="SFTP (SSH File Transfer Protocol)" />
+                <KV k="Host" v={created.connection?.host ?? created.host} mono />
+                <KV k="Port" v={String(created.connection?.port ?? created.port)} mono />
+                <KV k="Username" v={created.username} mono />
+                <KV k="Remote path" v={created.directory} mono />
+                <KV k="Permissions" v={created.connection?.permissionLabel ?? created.permissionLabel} />
+              </div>
+              {created.connection?.notes.map((n) => (
+                <p key={n} className="text-[11px] text-fg-3 leading-snug">• {n}</p>
+              ))}
+              <div className="flex flex-wrap gap-2">
+                <CopyButton text={created.connection?.command ?? `sftp ${created.username}@${created.host}`} label="Copy sftp command" size="sm" />
+                <CopyButton text={created.connection?.url ?? `sftp://${created.username}@${created.host}`} label="Copy URL" size="sm" />
+              </div>
+              <p className="text-[11px] text-fg-3">
+                FileZilla / WinSCP: use the Protocol/Host/Port/Username fields above, logon type “Normal”, and the password you just set.
+              </p>
+            </div>
+          )}
+
+          {/* Existing accounts */}
           <div className="rounded-xl border border-line overflow-hidden">
             <table className="w-full">
               <thead>
                 <tr>
                   <Th>User</Th>
-                  <Th>Directory</Th>
-                  <Th>Host / Port</Th>
-                  <Th className="text-right">Remove</Th>
+                  <Th>Folder &amp; permissions</Th>
+                  <Th>Connect to</Th>
+                  <Th className="text-right">Manage</Th>
                 </tr>
               </thead>
               <tbody>
                 {ftpUsers.map((u) => (
                   <tr key={u.username}>
-                    <Td className="font-mono text-xs">{u.username}</Td>
-                    <Td className="font-mono text-xs">{u.directory}</Td>
-                    <Td className="font-mono text-xs">
-                      sftp://{serverIp}:22 <CopyButton text={`sftp://${u.username}@${serverIp}`} size="sm" />
+                    <Td className="font-mono text-xs align-top">
+                      {u.username}
+                      <span className="block text-[10px] text-fg-3">shell {u.shell || "/usr/sbin/nologin"}</span>
                     </Td>
-                    <Td className="text-right">
-                      <IconBtn icon={Trash2} label="Delete user" className="h-8 w-8 hover:text-bad" onClick={() => removeFtpUser(u.username)} />
+                    <Td className="align-top">
+                      <span className="font-mono text-xs block text-fg-2 break-all">{u.directory}</span>
+                      <span className="mt-1 flex flex-wrap items-center gap-1">
+                        <Badge tone={u.permission === "read-only" ? "info" : "accent"}>{u.permissionLabel}</Badge>
+                        {u.disk && (
+                          <span className="text-[10px] font-mono text-fg-3">
+                            {u.disk.owner}:{u.disk.group} {u.disk.mode}
+                          </span>
+                        )}
+                      </span>
+                    </Td>
+                    <Td className="align-top font-mono text-[11px]">
+                      <span className="block">sftp://{u.connection?.host ?? u.host ?? serverIp}</span>
+                      <span className="block text-fg-3">port {u.connection?.port ?? u.port ?? 22}</span>
+                      <CopyButton text={`sftp -P ${u.connection?.port ?? u.port ?? 22} ${u.username}@${u.connection?.host ?? u.host ?? serverIp}`} label="Copy" size="sm" className="mt-1" />
+                    </Td>
+                    <Td className="text-right align-top">
+                      <div className="flex items-center justify-end gap-1">
+                        <Button size="sm" variant="ghost" icon={Pencil} onClick={() => startEditFtp(u)}>
+                          Edit
+                        </Button>
+                        <IconBtn icon={Trash2} label="Delete user" className="h-8 w-8 hover:text-bad" onClick={() => setRemoving(u)} />
+                      </div>
                     </Td>
                   </tr>
                 ))}
                 {ftpUsers.length === 0 && (
                   <tr>
-                    <Td colSpan={4} className="text-center text-xs text-fg-3 py-6">
-                      No custom SFTP accounts yet. Create one above to connect via FileZilla, Cyberduck, or CLI.
-                    </Td>
+                    <td colSpan={4} className="px-4 py-6 text-center text-xs text-fg-3">
+                      No SFTP accounts yet. Create one above, then connect with FileZilla, WinSCP or <span className="font-mono">sftp</span>.
+                    </td>
                   </tr>
                 )}
               </tbody>
@@ -556,6 +871,24 @@ export function Files() {
           </div>
         </div>
       </Modal>
+
+      {/* Remove SFTP user — files are always kept */}
+      <ConfirmModal
+        open={!!removing}
+        onClose={() => setRemoving(null)}
+        onConfirm={() => {
+          if (removing) removeFtpUser(removing);
+          setRemoving(null);
+        }}
+        title={`Remove ${removing?.username ?? ""}?`}
+        description={
+          <>
+            The login is deleted. Files in <span className="font-mono">{removing?.directory}</span> are <b>kept</b> — nothing is deleted
+            from disk.
+          </>
+        }
+        confirmLabel="Remove login"
+      />
 
       <ConfirmModal
         open={!!del}

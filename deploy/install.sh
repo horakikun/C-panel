@@ -18,6 +18,8 @@ umask 022
 
 DOMAIN="${DOMAIN:-}"; PORT="${PORT:-80}"; REPO_URL="${REPO_URL:-}"; BRANCH="${BRANCH:-}"
 EMAIL="${EMAIL:-}"; APP_DIR="${APP_DIR:-/opt/horeki/app}"; YES="${YES:-0}"
+API_PORT="${HOREKI_API_PORT:-8091}"
+WEB_GROUP="${HOREKI_WEB_GROUP:-www-data}"
 APP_HOME="/opt/horeki"; APP_USER="horeki"; NODE_MAJOR=22; CREATED_USER=0
 SITE="/etc/nginx/sites-available/horeki.conf"; SITE_LINK="/etc/nginx/sites-enabled/horeki.conf"
 SNIPPET="/etc/nginx/snippets/horeki-static.conf"; CONF="/etc/horeki.conf"
@@ -218,6 +220,18 @@ location = /index.html {
     expires -1;
     try_files \$uri =404;
 }
+# Backend agent (systemd: horeki-api). Same origin → no CORS, no proxy config
+# in the browser, and SFTP provisioning works from the panel.
+location /api/ {
+    proxy_pass http://127.0.0.1:$API_PORT;
+    proxy_http_version 1.1;
+    proxy_set_header Host \$host;
+    proxy_set_header X-Real-IP \$remote_addr;
+    proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto \$scheme;
+    proxy_read_timeout 120s;
+    client_max_body_size 64m;
+}
 location / {
     try_files \$uri \$uri/ /index.html;
 }
@@ -323,6 +337,44 @@ firewall() {
     else ufw allow "$PORT/tcp" >/dev/null; step "ufw: allowed $PORT/tcp"; fi
   fi
 }
+install_api() {
+  info "Installing the backend API (systemd: horeki-api)"
+  mkdir -p /opt/horeki/data /etc/horeki
+  chown -R "$APP_USER:$APP_USER" /opt/horeki/data 2>/dev/null || true
+  chmod 750 /opt/horeki/data
+  if [[ ! -f /etc/horeki/api.env ]]; then
+    if [[ -f "$APP_DIR/deploy/api.env.example" ]]; then
+      install -m 640 "$APP_DIR/deploy/api.env.example" /etc/horeki/api.env
+    else
+      printf 'HOREKI_SFTP_ALLOWED_ROOTS=/var/www,/srv,/home/storage\nHOREKI_WEB_GROUP=%s\n' "${WEB_GROUP:-www-data}" > /etc/horeki/api.env
+      chmod 640 /etc/horeki/api.env
+    fi
+    step "created /etc/horeki/api.env (edit it to change SFTP roots)"
+  fi
+  if [[ -d "$APP_DIR/src/server" ]]; then
+    ( cd "$APP_DIR/src/server" && npm install --omit=dev --no-audit --no-fund --loglevel=error ) || warn "backend npm install failed — the API may not start"
+  fi
+  if [[ -f "$APP_DIR/deploy/horeki-api.service" ]] && command -v systemctl >/dev/null 2>&1; then
+    install -m 644 "$APP_DIR/deploy/horeki-api.service" /etc/systemd/system/horeki-api.service
+    systemctl daemon-reload
+    systemctl enable --now horeki-api >/dev/null 2>&1 || systemctl restart horeki-api >/dev/null 2>&1 || true
+    sleep 1
+    if systemctl is-active --quiet horeki-api; then
+      ok "horeki-api running on 127.0.0.1:$API_PORT (nginx proxies /api/)"
+    else
+      warn "horeki-api did not start — check: journalctl -u horeki-api -n 40"
+    fi
+  else
+    warn "systemd not available — start the API manually: HOREKI_DIST_DIR=$APP_DIR/dist node $APP_DIR/src/server/index.js"
+  fi
+  # SFTP prerequisites
+  getent group sftpusers >/dev/null || groupadd --system sftpusers
+  if ! grep -qE '^[[:space:]]*Subsystem[[:space:]]+sftp(-server)?[[:space:]]+' /etc/ssh/sshd_config 2>/dev/null; then
+    warn "sshd has no 'Subsystem sftp' line — SFTP logins will fail."
+    warn "Fix: echo 'Subsystem sftp internal-sftp' >> /etc/ssh/sshd_config && systemctl reload ssh"
+  fi
+}
+
 install_cli() {
   if [[ -f "$APP_DIR/deploy/horeki" ]]; then
     cp "$APP_DIR/deploy/horeki" /usr/local/bin/horeki.new && chmod 755 /usr/local/bin/horeki.new && mv -f /usr/local/bin/horeki.new /usr/local/bin/horeki
@@ -336,6 +388,7 @@ DOMAIN="$DOMAIN"
 PORT="$PORT"
 BRANCH="$BRANCH"
 CREATED_USER=$CREATED_USER
+API_PORT="$API_PORT"
 EOF
 }
 verify() {
@@ -355,6 +408,7 @@ summary() {
     Panel      $url
     Code       $APP_DIR   (branch $BRANCH)
     Web root   $APP_DIR/dist
+    API        systemd horeki-api → 127.0.0.1:$API_PORT   (sudo journalctl -u horeki-api -f)
     Nginx      $SITE
 
   Keep it current — after every \`git push\` on the server:
@@ -381,6 +435,7 @@ install_node
 setup_user
 fetch_code
 build_app
+install_api
 info "Configuring nginx"
 if [[ -n "$DOMAIN" ]]; then enable_tls; else write_site plain; enable_site; fi
 firewall

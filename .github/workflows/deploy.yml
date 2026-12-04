@@ -34,6 +34,9 @@ jobs:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
       - run: npm ci
+      # Backend rules (path traversal, permission modes, connection info) must
+      # pass before anything is published.
+      - run: npm run test:api
       - run: npm run build
       - run: node deploy/build-info.mjs dist
       - uses: actions/upload-artifact@v4

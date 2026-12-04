@@ -18,3 +18,18 @@ npm-debug.log*
 .DS_Store
 Thumbs.db
 .vite/
+
+# ── Horeki runtime / deploy artifacts (keep these out of git) ──
+# backend dependencies are installed on the server (sync.sh / install-api.sh)
+src/server/node_modules/
+src/server/package-lock.json
+
+# per-server SFTP settings + data
+api.env
+horeki.conf
+data/
+*.bak
+.backup/
+
+# server-side deploy leftovers
+/tmp/horeki-test.log
