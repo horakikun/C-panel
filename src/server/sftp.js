@@ -74,7 +74,7 @@ export const RESERVED_USERNAMES = new Set([
   'backup', 'list', 'irc', 'gnats', 'sshd', 'ssh', 'ftp', 'ftpd', 'vsftpd', 'postfix',
   'dovecot', 'mysql', 'mariadb', 'postgres', 'redis', 'vmail', 'systemd-network',
   'systemd-resolve', 'messagebus', 'polkitd', 'docker', 'lxd', 'system', 'ubuntu',
-  'debian', 'vanced', 'horaki', 'nobody'
+  'debian', 'nobody'
 ]);
 
 /**
@@ -283,9 +283,9 @@ export function isPrivateAddress(ip) {
  * Builds the *honest* connection card shown in the panel.
  *
  * The panel must never imply `sftp://1.2.3.4:22` when the server only has a
- * bridge address (the LXD container "horaki" on host "vanced" is exactly that
- * case). `reachable` is false for private/loopback hosts, and `notes` explains
- * what to do instead — an SSH tunnel, a port-forward, or a LAN route.
+ * bridge address (a container behind NAT is exactly that case). `reachable` is
+ * false for private/loopback hosts, and `notes` explains what to do instead —
+ * an SSH tunnel, a port-forward, or a LAN route.
  */
 export function buildConnectionInfo({
   host,
@@ -307,7 +307,7 @@ export function buildConnectionInfo({
     notes.push('No address detected yet — open Overview once so the panel can read the server IPs.');
   } else if (privateHost) {
     notes.push(
-      `${address} is a private/bridge address. It is reachable from your LAN and from the "${'vanced'}" host, ` +
+      `${address} is a private/bridge address. It is reachable from your LAN and from the underlying host, ` +
         'but not from the public internet. Use an SSH tunnel or a forwarded port if you are off-site.'
     );
   }
@@ -379,4 +379,31 @@ export function decorateFtpUsers(users, { host, port, sshdActive, sftpSubsystem,
       })
     };
   });
+}
+
+/* ───────────────────────────── runtime paths ─────────────────────────────── */
+
+/**
+ * Where the panel keeps its data, in one place so the API, `deploy/horeki` and
+ * the installers cannot drift apart.
+ *
+ * `npm run state:path` prints it as JSON (see deploy/horeki), which is how the
+ * CLI learns the directory without duplicating this logic in bash.
+ *
+ *   HOREKI_DATA_DIR   full override (also what systemd sets)
+ *   HOREKI_APP_HOME   defaults to /opt/horeki
+ */
+export function resolveRuntimePaths(env = process.env) {
+  const appHome = String(env.HOREKI_APP_HOME || '/opt/horeki').replace(/\/+$/, '') || '/opt/horeki';
+  const appDir = String(env.HOREKI_APP_DIR || `${appHome}/app`).replace(/\/+$/, '');
+  const dataDir = String(env.HOREKI_DATA_DIR || `${appHome}/data`).replace(/\/+$/, '');
+  return {
+    appHome,
+    appDir,
+    dataDir,
+    stateFile: `${dataDir}/state.json`,
+    backupDir: `${dataDir}/backups`,
+    configFile: env.HOREKI_CONFIG || '/etc/horeki.conf',
+    apiEnvFile: env.HOREKI_API_ENV || '/etc/horeki/api.env'
+  };
 }

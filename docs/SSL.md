@@ -43,7 +43,7 @@ self-signed cert and a 90-day LE cert all display correctly.
 * shell metacharacters — `example.com; rm -rf /`, `$(id)`, backticks, `|`, `&`, newlines
 * traversal — `../../etc/passwd`, `example.com/../../etc`
 * schemes, ports, paths, spaces, `*.wildcard`, trailing/leading hyphens
-* IPv4 literals (`10.100.78.150`), single-label names (`localhost`), bad TLDs
+* IPv4 literals (`203.0.113.10`), single-label names (`localhost`), bad TLDs
 
 Commands are then built as **argv arrays** and executed with `execFile` — never
 through a shell string — so even a hypothetical bad domain could not run a
@@ -82,10 +82,11 @@ still encrypts traffic, browsers just warn.
 
 ### NAT detection
 
-`GET /api/ssl` classifies the server address (RFC1918 / CGNAT / loopback). On
-**horaki (10.100.78.150)** it returns `nat.private = true` and the panel shows a
-banner explaining that HTTP-01 needs a public port-80 forward plus a DNS A
-record, with the exact `iptables … DNAT` command to copy.
+`GET /api/ssl` classifies the server address (RFC1918 / CGNAT / loopback) from
+what the box itself reports — nothing is hardcoded. On a private address it
+returns `nat.private = true` and the panel shows a banner explaining that
+HTTP-01 needs a public port-80 forward plus a DNS A record, with the exact
+`iptables … DNAT` command (including that address) to copy.
 
 ---
 
@@ -126,35 +127,42 @@ derivation.
 
 ---
 
-## 5. On vanced / horaki — verify
+## 5. On the server — verify
 
 ```bash
 # 0. deploy the branch (see docs/SFTP-AND-DEPLOY.md)
-lxc exec horaki -- bash -lc 'cd /opt/horeki/app && sudo bash deploy/sync.sh'
+cd /opt/horeki/app && sudo bash deploy/sync.sh
 ```
 
 ### 5.1 Tools and current state
 
+The installer reports these in its summary and never installs certbot unless
+`--domain` was given. On a fresh minimal box, check them yourself:
+
 ```bash
-lxc exec horaki -- bash -lc 'which certbot openssl nginx; certbot --version; systemctl is-active certbot.timer nginx'
-lxc exec horaki -- bash -lc 'sudo certbot certificates'
-lxc exec horaki -- bash -lc 'ls -l /etc/letsencrypt/live /etc/ssl/horeki 2>&1'
+which certbot openssl nginx; certbot --version; systemctl is-active certbot.timer nginx
+sudo certbot certificates
+ls -l /etc/letsencrypt/live /etc/ssl/horeki 2>&1
 ```
 
 The panel's `/api/ssl` reads exactly these; if `certbot certificates` lists a
-domain, the panel lists it too.
+domain, the panel lists it too. If `certbot` is missing, `GET /api/ssl` still
+answers — `tools.certbot` is `false`, the page says so, and only *production* /
+*staging* issuance is disabled. Self-signed mode only needs `openssl`, which the
+installer installs from apt.
 
 ### 5.2 Through the API (same checks the UI performs)
 
 ```bash
-lxc exec horaki -- bash -lc '
+  # admin / first-boot password (change it in the panel right after signing in)
+  PW=${HOREKI_ADMIN_PASSWORD:-$(sudo cat /opt/horeki/data/initial-admin-password)}
   TOKEN=$(curl -s -X POST http://127.0.0.1:8091/api/auth/login \
     -H "content-type: application/json" \
-    -d "{\"username\":\"admin\",\"password\":\"horeki1234\"}" | jq -r .token)
+    -d "{\"username\":\"admin\",\"password\":\"$PW\"}" | jq -r .token)
   echo "--- state ---"
   curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8091/api/ssl | jq "{summary, tools, nat: .nat|{ip,private}}"
   echo "--- validation (all must fail with a clear message) ---"
-  for d in "example.com; rm -rf /" "../../etc/passwd" "10.100.78.150" "*.example.com"; do
+  for d in "example.com; rm -rf /" "../../etc/passwd" "203.0.113.10" "*.example.com"; do
     curl -s -X POST -H "Authorization: Bearer $TOKEN" -H "content-type: application/json" \
       -d "{\"domain\":\"$d\",\"mode\":\"production\"}" http://127.0.0.1:8091/api/ssl/issue | jq -r .error
   done
@@ -162,7 +170,6 @@ lxc exec horaki -- bash -lc '
   curl -s -X POST -H "Authorization: Bearer $TOKEN" -H "content-type: application/json" \
     -d "{\"domain\":\"panel.example.com\",\"email\":\"admin@example.com\",\"dryRun\":true}" \
     http://127.0.0.1:8091/api/ssl/issue | jq -r .command
-'
 ```
 
 Expected: a rejected-domain line for each bad input, and the dry run prints the
@@ -171,22 +178,21 @@ exact `certbot …` command **without executing it**.
 ### 5.3 Self-signed end-to-end (works with no public IP)
 
 ```bash
-lxc exec horaki -- bash -lc '
+  PW=${HOREKI_ADMIN_PASSWORD:-$(sudo cat /opt/horeki/data/initial-admin-password)}
   TOKEN=$(curl -s -X POST http://127.0.0.1:8091/api/auth/login -H "content-type: application/json" \
-    -d "{\"username\":\"admin\",\"password\":\"horeki1234\"}" | jq -r .token)
+    -d "{\"username\":\"admin\",\"password\":\"$PW\"}" | jq -r .token)
   curl -s -X POST -H "Authorization: Bearer $TOKEN" -H "content-type: application/json" \
-    -d "{\"domain\":\"dev.horaki.lan\",\"mode\":\"self-signed\"}" \
+    -d "{\"domain\":\"dev.example.test\",\"mode\":\"self-signed\"}" \
     http://127.0.0.1:8091/api/ssl/issue | jq "{ok, steps, certificate: .certificate|{domain,status,daysRemaining}}"
-'
 ```
 
 Then verify on disk and over the wire:
 
 ```bash
-lxc exec horaki -- bash -lc 'sudo ls -l /etc/ssl/horeki/dev.horaki.lan'
-lxc exec horaki -- bash -lc 'sudo openssl x509 -in /etc/ssl/horeki/dev.horaki.lan/fullchain.pem -noout -subject -dates -ext subjectAltName'
-lxc exec horaki -- bash -lc "sudo openssl s_client -connect 127.0.0.1:443 -servername dev.horaki.lan </dev/null 2>/dev/null | openssl x509 -noout -issuer -dates"
-curl -k https://10.100.78.150/ -H 'Host: dev.horaki.lan'
+sudo ls -l /etc/ssl/horeki/dev.example.test
+sudo openssl x509 -in /etc/ssl/horeki/dev.example.test/fullchain.pem -noout -subject -dates -ext subjectAltName
+sudo openssl s_client -connect 127.0.0.1:443 -servername dev.example.test </dev/null 2>/dev/null | openssl x509 -noout -issuer -dates
+curl -k https://127.0.0.1/ -H 'Host: dev.example.test'   # add --resolve if you test from another host
 ```
 
 ### 5.4 Let's Encrypt (only once port 80 is public)
@@ -194,7 +200,7 @@ curl -k https://10.100.78.150/ -H 'Host: dev.horaki.lan'
 Preconditions — check them before wasting a rate-limited attempt:
 
 ```bash
-# DNS must resolve to the *public* address, not 10.100.78.150
+# DNS must resolve to the *public* address, not a private one
 dig +short panel.example.com
 # port 80 must reach the container from outside
 curl -I http://panel.example.com/.well-known/acme-challenge/test
@@ -203,37 +209,37 @@ curl -I http://panel.example.com/.well-known/acme-challenge/test
 Then either from the panel (Mode = *Let's Encrypt Production*) or:
 
 ```bash
-lxc exec horaki -- bash -lc 'sudo certbot --nginx -d panel.example.com --non-interactive --agree-tos -m you@example.com'
+sudo certbot --nginx -d panel.example.com --non-interactive --agree-tos -m you@example.com
 ```
 
 If DNS/port 80 are not ready, use Staging to test the flow:
 
 ```bash
-lxc exec horaki -- bash -lc 'sudo certbot --nginx -d panel.example.com --staging --non-interactive --agree-tos -m you@example.com'
+sudo certbot --nginx -d panel.example.com --staging --non-interactive --agree-tos -m you@example.com
 ```
 
 ### 5.5 Renewal
 
 ```bash
-lxc exec horaki -- bash -lc 'sudo certbot renew --dry-run'          # safe rehearsal
-lxc exec horaki -- bash -lc 'sudo certbot renew --non-interactive; sudo nginx -t && sudo systemctl reload nginx'
-lxc exec horaki -- bash -lc 'systemctl list-timers certbot.timer'   # or /etc/cron.d/certbot
+sudo certbot renew --dry-run            # safe rehearsal
+sudo certbot renew --non-interactive; sudo nginx -t && sudo systemctl reload nginx
+systemctl list-timers certbot.timer      # or /etc/cron.d/certbot
 ```
 
 Install the reload hook once so renewed certificates are actually served:
 
 ```bash
-lxc exec horaki -- bash -lc "sudo mkdir -p /etc/letsencrypt/renewal-hooks/deploy && \
-  printf '#!/bin/sh\nnginx -t && systemctl reload nginx\n' | sudo tee /etc/letsencrypt/renewal-hooks/deploy/horeki-reload.sh && \
-  sudo chmod 755 /etc/letsencrypt/renewal-hooks/deploy/horeki-reload.sh"
+sudo mkdir -p /etc/letsencrypt/renewal-hooks/deploy
+printf '#!/bin/sh\nnginx -t && systemctl reload nginx\n' | sudo tee /etc/letsencrypt/renewal-hooks/deploy/horeki-reload.sh
+sudo chmod 755 /etc/letsencrypt/renewal-hooks/deploy/horeki-reload.sh
 ```
 
 ### 5.6 Delete
 
 ```bash
-lxc exec horaki -- bash -lc 'sudo certbot delete --cert-name panel.example.com --non-interactive'
-lxc exec horaki -- bash -lc 'sudo nginx -t && sudo systemctl reload nginx'
-lxc exec horaki -- bash -lc 'grep -n "ssl_certificate" /etc/nginx/sites-available/panel.example.com.conf || echo "no TLS directives left"'
+sudo certbot delete --cert-name panel.example.com --non-interactive
+sudo nginx -t && sudo systemctl reload nginx
+grep -n "ssl_certificate" /etc/nginx/sites-available/panel.example.com.conf || echo "no TLS directives left"
 ```
 
 The panel's Delete button runs the same sequence (revoke → delete → strip TLS
@@ -246,7 +252,7 @@ from the vhost → reload) and returns every command's output.
 | Symptom | Cause / fix |
 |---|---|
 | `certbot is not installed` (503) | `sudo apt-get install -y certbot python3-certbot-nginx` |
-| Issue fails with “Timeout during connect” | DNS A record missing or port 80 not forwarded. On horaki: DNAT 80/443 from the host, then retry. Use Staging while iterating. |
+| Issue fails with “Timeout during connect” | DNS A record missing or port 80 not forwarded. On a NATed box (LXD/Proxmox): DNAT 80/443 from the host, then retry. Use Staging while iterating. |
 | `too many certificates` | Rate limit. Switch to Staging mode, or wait for the weekly window. |
 | Certificate issued but browser still shows the old one | No reload hook. Install `horeki-reload.sh` (5.5) or `sudo systemctl reload nginx`. |
 | Panel shows a cert that `certbot certificates` does not | A stale directory under `/etc/letsencrypt/live`; Delete it from the panel (it removes the files). |

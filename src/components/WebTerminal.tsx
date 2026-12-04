@@ -1,36 +1,38 @@
-import { useState, useRef, useEffect } from "react";
+import { useState, useRef, useEffect, type FormEvent, type KeyboardEvent } from "react";
 import { Terminal, Play, Trash2, Maximize2, Minimize2 } from "lucide-react";
 import { apiFetch } from "../utils/api";
 import { Badge, Button, Card, CardHeader } from "./ui";
+
+type LogEntry = { id: number; prompt: string; cmd: string; out: string; ok: boolean };
 
 const QUICK_CMDS = ["pwd && ls -la", "df -h", "free -m", "nginx -t", "systemctl status horeki-api --no-pager"];
 
 export function WebTerminal() {
   const [cmd, setCmd] = useState("");
-  const [prompt, setPrompt] = useState("root@horaki:~#");
+  const [prompt, setPrompt] = useState("root@server:~#");
   const [cwd, setCwd] = useState("/root");
   const [busy, setBusy] = useState(false);
   const [expanded, setExpanded] = useState(false);
-  const [cmdHistory, setCmdHistory] = useState([]);
+  const [cmdHistory, setCmdHistory] = useState<string[]>([]);
   const [histIdx, setHistIdx] = useState(-1);
-  const [logs, setLogs] = useState([
+  const [logs, setLogs] = useState<LogEntry[]>([
     {
       id: 1,
-      prompt: "root@horaki:~#",
+      prompt: "root@server:~#",
       cmd: "uname -srm && uptime -p",
       out: "Linux session ready. Commands keep state (cd, env) across runs.",
       ok: true,
     },
   ]);
 
-  const bottomRef = useRef(null);
-  const inputRef = useRef(null);
+  const bottomRef = useRef<HTMLDivElement | null>(null);
+  const inputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [logs]);
 
-  const runCommand = async (rawCmd) => {
+  const runCommand = async (rawCmd: string) => {
     const q = String(rawCmd || "").trim();
     if (!q || busy) return;
 
@@ -40,10 +42,10 @@ export function WebTerminal() {
     setBusy(true);
 
     try {
-      const res = await apiFetch("/api/shell/exec", {
-        method: "POST",
-        body: JSON.stringify({ command: q }),
-      });
+      const res = await apiFetch<{ cwd?: string; prompt?: string; output: string; ok: boolean }>(
+        "/api/shell/exec",
+        { method: "POST", body: JSON.stringify({ command: q }) },
+      );
       if (res.cwd) setCwd(res.cwd);
       if (res.prompt) setPrompt(res.prompt);
       setLogs((prev) => [
@@ -51,22 +53,20 @@ export function WebTerminal() {
         { id: Date.now(), prompt, cmd: q, out: res.output, ok: res.ok },
       ]);
     } catch (err) {
-      setLogs((prev) => [
-        ...prev,
-        { id: Date.now(), prompt, cmd: q, out: err.message || "Execution failed", ok: false },
-      ]);
+      const message = err instanceof Error ? err.message : "Execution failed";
+      setLogs((prev) => [...prev, { id: Date.now(), prompt, cmd: q, out: message, ok: false }]);
     } finally {
       setBusy(false);
       setTimeout(() => inputRef.current?.focus(), 20);
     }
   };
 
-  const onSubmit = (e) => {
+  const onSubmit = (e: FormEvent) => {
     e.preventDefault();
     runCommand(cmd);
   };
 
-  const onKeyDown = (e) => {
+  const onKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
     if (e.key === "ArrowUp") {
       e.preventDefault();
       const next = Math.min(cmdHistory.length - 1, histIdx + 1);

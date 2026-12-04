@@ -81,7 +81,7 @@ test('rejects shell injection and traversal attempts', () => {
 });
 
 test('rejects IPs, wildcards, schemes and ports', () => {
-  for (const bad of ['10.100.78.150', '127.0.0.1', '*.example.com', 'https://example.com', 'example.com:8443', 'http://example.com/path']) {
+  for (const bad of ['203.0.113.10', '127.0.0.1', '*.example.com', 'https://example.com', 'example.com:8443', 'http://example.com/path']) {
     assert.equal(validateDomain(bad).ok, false, bad);
   }
 });
@@ -432,11 +432,11 @@ test('rendered vhosts contain the domain and no TLS by default', () => {
 
 /* ───────────────────────────── NAT detection ───────────────────────────── */
 
-test('describeNat flags a private LXD address and explains port forwarding', () => {
-  const nat = describeNat({ publicIp: '10.100.78.150', localIp: '10.100.78.150' });
+test('describeNat flags a private/bridge address and explains port forwarding', () => {
+  const nat = describeNat({ publicIp: '10.0.0.5', localIp: '10.0.0.5' });
   assert.equal(nat.private, true);
   assert.equal(nat.publicOk, false);
-  assert.ok(nat.notes.some((n) => /10\.100\.78\.150/.test(n)));
+  assert.ok(nat.notes.some((n) => /10\.0\.0\.5/.test(n)));
   assert.ok(nat.notes.some((n) => /DNAT/.test(n)));
   assert.ok(nat.notes.some((n) => /Self-Signed/.test(n)));
 });

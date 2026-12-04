@@ -87,8 +87,8 @@ export const SPECS = {
   disk: 1000,
   diskModel: "2 × 1 TB NVMe · RAID 1",
   uplink: "10 Gbps",
-  ipv4: "45.13.209.18",
-  ipv6: "2a0e:b107:1c0::18",
+  ipv4: "203.0.113.10",
+  ipv6: "2001:db8::10",
   nameservers: "ns1 / ns2.horeki.host",
   uptimeDays: 42,
   panel: "v3.2.0",
@@ -261,10 +261,10 @@ export const PHP_VERSIONS = [
 ];
 
 export const INSTALLABLE = [
-  { name: "Memcached", desc: "Object caching daemon", version: "1.6.38" },
-  { name: "Elasticsearch", desc: "Search & analytics engine", version: "8.15" },
-  { name: "MongoDB", desc: "Document database", version: "8.0" },
-  { name: "Python 3.13", desc: "Alternative runtime", version: "3.13.0" },
+  { name: "Memcached", desc: "Object caching daemon", version: "distro package", command: "sudo apt-get install -y memcached" },
+  { name: "Redis", desc: "In-memory cache & queue", version: "distro package", command: "sudo apt-get install -y redis-server" },
+  { name: "PostgreSQL", desc: "Relational database", version: "distro package", command: "sudo apt-get install -y postgresql" },
+  { name: "Certbot", desc: "Let's Encrypt client (SSL page already uses it)", version: "distro package", command: "sudo apt-get install -y certbot" },
 ];
 
 /* ───────────── live metrics engine ───────────── */
@@ -317,7 +317,7 @@ export function randomLogLine() {
 
 export const ERROR_LOG_SEED = [
   { level: "error", time: minutesAgo(2), text: "PHP Fatal error:  Allowed memory size of 134217728 bytes exhausted (tried to allocate 20480 bytes) in /home/admin/domains/umrani.pk/public_html/wp-includes/class-wp-post.php:248" },
-  { level: "warn", time: minutesAgo(14), text: "nginx: an upstream response is buffered to a temporary file /var/cache/nginx/fastcgi_temp/9 while reading response header from upstream, client: 45.13.209.18" },
+  { level: "warn", time: minutesAgo(14), text: "nginx: an upstream response is buffered to a temporary file /var/cache/nginx/fastcgi_temp/9 while reading response header from upstream, client: 203.0.113.10" },
   { level: "error", time: minutesAgo(31), text: "upstream timed out (110: Connection timed out) while reading response header from upstream · api.noorbazaar.com:3000" },
   { level: "warn", time: minutesAgo(52), text: "certbot[8812]: Certificate for old.umrani.pk has expired · renewal disabled" },
   { level: "info", time: hoursAgo(1), text: "Fail2ban: banned 185.220.101.4 after 42 failed SSH logins (jail sshd)" },

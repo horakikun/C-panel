@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { ArrowRight, AtSign, Check, Cpu, Fingerprint, Globe, HardDrive, Lock, MemoryStick, Moon, Network, Server, ShieldCheck, Sparkles, Sun, Zap } from "lucide-react";
+import { ArrowRight, AtSign, Check, Cpu, Fingerprint, Globe, HardDrive, KeyRound, Lock, MemoryStick, Moon, Network, Server, ShieldCheck, Sparkles, Sun, Zap } from "lucide-react";
 import { usePanel } from "../store";
 import { Badge, Button, Checkbox, Field, IconBtn, Input, Logo, Modal, PasswordInput } from "../components/ui";
 import { Sparkline } from "../components/charts";
@@ -22,9 +22,7 @@ export function Login() {
   const [loading, setLoading] = useState(false);
   const [done, setDone] = useState(false);
   const [resetOpen, setResetOpen] = useState(false);
-  const [resetUser, setResetUser] = useState("");
-  const [resetSent, setResetSent] = useState(false);
-  const [serverHost, setServerHost] = useState("horaki");
+  const [serverHost, setServerHost] = useState("server");
   const [apiOnline, setApiOnline] = useState(false);
 
   useEffect(() => {
@@ -43,7 +41,7 @@ export function Login() {
     e.preventDefault();
     const errs: typeof errors = {};
     if (!username.trim()) errs.u = "Enter your admin username";
-    if (password.length < 4) errs.p = "Password must be at least 4 characters";
+    if (!password) errs.p = "Enter your password";
     setErrors(errs);
     if (Object.keys(errs).length || loading) return;
 
@@ -183,18 +181,17 @@ export function Login() {
               </Button>
             </form>
 
-            <div className="divider-text my-6">default credentials</div>
-            <button
-              type="button"
-              onClick={() => {
-                setUsername("admin");
-                setPassword("horeki1234");
-                setErrors({});
-              }}
-              className="w-full rounded-xl border border-dashed border-line-2 p-3 text-xs text-fg-2 hover:border-accent/60 hover:text-fg transition"
-            >
-              Tap to fill default <span className="font-mono text-fg">admin</span> · <span className="font-mono text-fg">horeki1234</span>
-            </button>
+            <div className="divider-text my-6">first sign-in</div>
+            <div className="rounded-xl border border-dashed border-line-2 p-3 text-xs text-fg-2 leading-relaxed">
+              <p className="flex items-center gap-1.5 font-medium text-fg"><KeyRound className="h-3.5 w-3.5 text-accent" /> Generated password</p>
+              <p className="mt-1">
+                A fresh install has no default password. Read it on the server:
+              </p>
+              <code className="mt-1.5 block rounded-lg bg-field px-2 py-1 font-mono text-[11px] text-fg-2 break-all">
+                sudo cat /opt/horeki/data/initial-admin-password
+              </code>
+              <p className="mt-1.5 text-fg-3">Username <span className="font-mono text-fg-2">admin</span>. You will be asked to set your own password immediately after signing in.</p>
+            </div>
 
             <div className="mt-6 grid grid-cols-3 gap-2 text-[11px] text-fg-3">
               <span className="flex items-center gap-1.5 justify-center">
@@ -222,10 +219,7 @@ export function Login() {
 
       <Modal
         open={resetOpen}
-        onClose={() => {
-          setResetOpen(false);
-          setResetSent(false);
-        }}
+        onClose={() => setResetOpen(false)}
         title="Reset admin password"
         description="Reset directly on your server via SSH/LXC."
         size="sm"
@@ -237,6 +231,106 @@ export function Login() {
           <code className="block rounded bg-black/40 p-2 font-mono text-fg">rm -f /opt/horeki/data/state.json && systemctl restart horeki-api</code>
         </div>
       </Modal>
+    </div>
+  );
+}
+/* ───────── Forced password change (fresh install) ─────────
+ *
+ * The API refuses every other endpoint while the admin is still on the
+ * generated first-boot password (403 PASSWORD_CHANGE_REQUIRED), so this screen
+ * cannot be skipped — it is the only way into the panel.
+ */
+export function ChangePasswordGate() {
+  const p = usePanel();
+  const [current, setCurrent] = useState("");
+  const [next, setNext] = useState("");
+  const [again, setAgain] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const longEnough = next.length >= 12;
+  const matches = next === again;
+  const different = next.length > 0 && next !== current;
+  const canSubmit = longEnough && matches && different && current.length > 0 && !busy;
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!canSubmit) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await p.changePassword(current, next);
+      p.toast("Password updated", "The generated password no longer works", "ok");
+    } catch (err: any) {
+      setError(err?.message || "Could not update the password");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="min-h-screen app-bg relative overflow-hidden">
+      <div className="noise" />
+      <div className="orb h-[360px] w-[360px] -left-28 -top-24" style={{ background: "var(--ambient-1)" }} />
+      <div className="relative z-[1] mx-auto flex min-h-screen w-full max-w-md flex-col justify-center px-6 py-10">
+        <div className="flex items-center gap-3 anim-fade-up">
+          <Logo size={38} />
+          <div>
+            <p className="font-semibold tracking-tight text-fg leading-none">Horeki c-Panel</p>
+            <p className="text-xs text-fg-3 mt-1">Secure the installation</p>
+          </div>
+        </div>
+
+        <form onSubmit={submit} className="mt-6 glass-card p-6 anim-fade-up" style={{ animationDelay: "60ms" }}>
+          <div className="flex items-start gap-3">
+            <span className="grid h-9 w-9 shrink-0 place-items-center rounded-lg bg-warn/12 text-warn">
+              <KeyRound className="h-4 w-4" />
+            </span>
+            <div>
+              <h1 className="text-base font-semibold text-fg">Set a new admin password</h1>
+              <p className="text-xs text-fg-3 mt-1 leading-relaxed">
+                You signed in with the password this server generated at install time. Choose your own — the panel stays locked until you do.
+              </p>
+            </div>
+          </div>
+
+          <div className="mt-5 space-y-4">
+            <Field label="Generated password (current)">
+              <PasswordInput value={current} onChange={setCurrent} placeholder="password from initial-admin-password" autoComplete="current-password" />
+            </Field>
+            <Field label="New password" hint="At least 12 characters. Stored as a salted scrypt hash in /opt/horeki/data/state.json.">
+              <PasswordInput value={next} onChange={setNext} placeholder="new password" autoComplete="new-password" />
+            </Field>
+            <Field
+              label="Repeat new password"
+              error={again.length > 0 && !matches ? "The two passwords do not match" : undefined}
+            >
+              <PasswordInput value={again} onChange={setAgain} placeholder="repeat" autoComplete="new-password" />
+            </Field>
+
+            <div className="flex flex-wrap gap-1.5 text-[11px]">
+              <Badge tone={longEnough ? "ok" : "neutral"}>12+ characters</Badge>
+              <Badge tone={matches ? "ok" : "neutral"}>matches</Badge>
+              <Badge tone={different ? "ok" : "neutral"}>different from current</Badge>
+            </div>
+
+            {error && (
+              <p className="rounded-xl border border-bad/35 bg-bad/8 px-3 py-2 text-[11.5px] text-bad leading-relaxed">{error}</p>
+            )}
+
+            <Button type="submit" size="lg" className="w-full" loading={busy} disabled={!canSubmit}>
+              Save password & continue <ArrowRight className="h-4 w-4" />
+            </Button>
+            <button
+              type="button"
+              onClick={() => p.logout()}
+              className="w-full text-center text-xs text-fg-3 hover:text-fg"
+            >
+              Sign out instead
+            </button>
+          </div>
+        </form>
+      </div>
     </div>
   );
 }

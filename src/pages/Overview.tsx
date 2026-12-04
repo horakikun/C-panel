@@ -1,9 +1,9 @@
 import { useMemo, type ReactNode } from "react";
-import { Activity, ArrowUpRight, Cpu, Database, Globe, HardDrive, MemoryStick, Network, Server, ShieldCheck, Sparkles, Wifi, Zap } from "lucide-react";
+import { Activity, ArrowUpRight, Cpu, Globe, HardDrive, MemoryStick, Network, Server, ShieldCheck, Sparkles, Zap } from "lucide-react";
 import { usePanel } from "../store";
-import { fmtMB, fmtShortClock, relTime } from "../data/mock";
-import { Badge, Button, Card, CardHeader, KV, Progress, ToneIcon, type Tone } from "../components/ui";
-import { BarChart, CoresBars, LineChart } from "../components/charts";
+import { fmtShortClock, relTime } from "../data/mock";
+import { Badge, Button, Card, CardHeader, KV, Progress, type Tone } from "../components/ui";
+import { CoresBars, LineChart } from "../components/charts";
 import { ProviderMark } from "../components/provider";
 
 function greeting() {
@@ -45,22 +45,13 @@ export function Overview() {
   const rxMB = live ? (live.network.rxBytes / (1024 * 1024)).toFixed(1) : "0.0";
   const txMB = live ? (live.network.txBytes / (1024 * 1024)).toFixed(1) : "0.0";
 
-  const hostname = live?.hostname || "horaki";
+  const hostname = live?.hostname || "unknown host";
   const cpuModel = live?.cpu.model || "Detecting CPU...";
   const cpuCores = live?.cpu.cores || 1;
   const loadAvgStr = live?.cpu.loadAvg ? live.cpu.loadAvg.join(" · ") : "0.00 · 0.00 · 0.00";
   const uptimeStr = live ? fmtUptime(live.uptimeSeconds) : "starting...";
 
   const labels = useMemo(() => m.cpu.map((_, i) => fmtShortClock(Date.now() - (m.cpu.length - 1 - i) * 2000)), [m.cpu]);
-
-  const hourly = useMemo(
-    () =>
-      Array.from({ length: 12 }, (_, idx) => ({
-        label: `${idx * 2}h`,
-        values: [Math.max(5, Math.round(cpu * 0.8 + (idx % 4) * 3)), Math.max(3, Math.round(mem * 0.4 + (idx % 3) * 2))],
-      })),
-    [cpu, mem]
-  );
 
   const ai = p.assistants[0];
 

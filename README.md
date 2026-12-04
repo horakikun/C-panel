@@ -2,7 +2,8 @@
 
 Dark glass UI wala hosting control panel — domains, SSL/TLS, databases, files, AI assistant attach karne wala panel.
 
-> **Abhi ye front-end prototype hai.** Login, domain add, SSL issue, database create — sab clickable aur simulated hai, lekin server par actually nginx/certbot/MySQL control nahi karta. Real panel banane ke liye agla step backend hai (neeche dekho). Deploy karne par ye UI prototype server par browser me chalega.
+> **Kya real hai:** login (token auth + forced first password change), SSL/TLS (certbot/openssl — issue, renew, delete), SFTP users (folder + read-only/read-write), file manager, terminal aur system metrics — ye sab asli server par kaam karte hain.
+> **Kya abhi UI-only hai:** domains/DNS wizard, databases, mail, PHP install, Cron/backup ke kuch buttons — ye demo data dikhate hain, panel unhe server par apply nahi karta. Jahan aisa hai wahan saaf likha hai.
 
 ---
 
@@ -17,10 +18,26 @@ git push -u origin main
 # server par (fresh Ubuntu, root ya sudo wala user):
 git clone https://github.com/YOUR-USER/horeki-cpanel.git
 cd horeki-cpanel
-sudo bash deploy/install.sh
+sudo bash deploy.sh          # = deploy/install.sh (same script ka shim)
 ```
 
-Installer karta hai: nginx + Node.js 22 install → code `/opt/horeki/app` me → build → nginx site → firewall (sirf agar ufw already on hai). End me URL print hota hai: `http://SERVER_IP`.
+Installer karta hai: nginx + Node.js 22 install → code `/opt/horeki/app` me → build → nginx site → API service → firewall (sirf agar ufw already on hai). End me URL print hota hai: `http://SERVER_IP`.
+
+**Pehla login:** koi default password nahi hai. Install ke waqt
+`/opt/horeki/data/initial-admin-password` generate hota hai (0600):
+
+```bash
+sudo cat /opt/horeki/data/initial-admin-password   # user: admin
+```
+
+Us password se sign in karo — panel khud 12+ characters ka naya password set
+karwayega, uske baad hi baaki pages khulte hain.
+
+Installer **non-destructive** hai: dobara chalane par `/opt/horeki/data`
+(state, SFTP accounts, password file) aur maujooda `/etc/horeki/api.env` nahi
+chhedta. Optional tools (`certbot`, `openssl`, `ss`, `runuser`, `systemctl`)
+detect hote hain — minimal container me bhi install rukta nahi, summary batati
+hai kya missing hai.
 
 Bina clone kiye (URL me apna repo daalo):
 
@@ -57,8 +74,8 @@ Let's Encrypt certificate auto-issue hota hai, HTTP → HTTPS force, auto-renew 
 delete asli `certbot` / `openssl` chalate hain (koi mock data nahi). Teen modes:
 **Let's Encrypt Production**, **Staging** (rate-limit safe test), aur
 **Local Self-Signed (NAT / LXD Dev)** — jo bina public port 80 ke kaam karta hai.
-NAT/private IP (jaise horaki ka `10.100.78.150`) ho to panel warning banner aur
-port-forward command dikhata hai. Detail + verification commands:
+NAT/private IP ho to panel warning banner aur port-forward command dikhata hai
+(IP wahi dikhta hai jo server khud report karta hai — koi hardcoded address nahi). Detail + verification commands:
 [`docs/SSL.md`](docs/SSL.md).
 
 **SFTP/FTP accounts:** panel ke **File Manager → FTP / SFTP Users** se banao.
@@ -128,6 +145,12 @@ git pull && docker compose up -d --build
 ```
 
 Port badalna ho: `HOREKI_PORT=9090 docker compose up -d --build`.
+
+> **Dhyan rahe:** Docker image sirf **static UI** hai (nginx, koi Node runtime nahi) —
+> `/api` routes nahi chalte, na login, na SSL/SFTP/terminal. Full panel ke liye
+> `deploy.sh` (upar §1) hi use karo. Isliye aaPanel/1Panel wale server par bhi
+> better option hai: unka nginx chhod do, panel ko `/opt/horeki` me `deploy.sh`
+> se install karo aur port 8080 par point karo.
 
 ---
 
@@ -201,7 +224,9 @@ covered — no root, no container, no network needed.
 | SSL issue fail ("Timeout during connect") | DNS A record + public port 80 forward chahiye; ya **Staging** se test karo, ya **Self-Signed** use karo |
 | `certbot missing` | `sudo apt-get install -y certbot python3-certbot-nginx` |
 | Renew hua par browser purana cert dikha raha | reload hook install karo: `docs/SSL.md` §5.5 |
-| Login kaam nahi karta | Prototype me *koi bhi* username/password chalta hai (min 4 letters password) |
+| Login kaam nahi karta | User `admin`; password `sudo cat /opt/horeki/data/initial-admin-password` (state reset: `rm -f /opt/horeki/data/state.json && systemctl restart horeki-api`) |
+| Password bhool gaye | `sudo rm -f /opt/horeki/data/state.json && sudo systemctl restart horeki-api` — naya password file phir se banta hai (admin password scrypt hash ke roop me state.json me rehta hai) |
+| Panel kaha data rakhta hai | `/opt/horeki/data` (state.json, SFTP accounts, first-boot password) — update/re-install ise nahi chhedta |
 
 ---
 
@@ -214,6 +239,7 @@ src/            React app (pages, components, store, data)
     ssl.js      pure domain/expiry/command/nginx logic (unit tested)
     tests/      node --test tests, no server needed
 deploy/
+  deploy.sh     root shim → deploy/install.sh (same script)
   install.sh    Ubuntu installer (nginx + Node + build + site + API)
   install-api.sh installs/refreshes horeki-api.service (idempotent)
   horeki-api.service
@@ -223,7 +249,7 @@ deploy/
   build-info.mjs writes dist/version.json (panel's "Deploy & updates" page reads it)
   docker.nginx.conf
 docs/SFTP-AND-DEPLOY.md   SFTP folders/permissions + deploy runbook + verification
-docs/SSL.md               SSL/Certbot modes, endpoints, vanced verification
+docs/SSL.md               SSL/Certbot modes, endpoints, server verification
 Dockerfile · docker-compose.yml
 .github/workflows/deploy.yml   build + optional pages/ssh deploy
 ```

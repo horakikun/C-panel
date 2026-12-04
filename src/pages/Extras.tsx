@@ -104,8 +104,6 @@ export function SoftwarePage() {
   const [def, setDef] = useState("8.3");
   const [services, setServices] = useState(SERVICES);
   const [busy, setBusy] = useState<string | null>(null);
-  const [installed, setInstalled] = useState<string[]>([]);
-  const [installing, setInstalling] = useState<string | null>(null);
   const ctl = (name: string, action: "start" | "stop" | "restart") => {
     setBusy(name);
     setTimeout(() => {
@@ -113,10 +111,6 @@ export function SoftwarePage() {
       p.toast(`${name} ${action === "stop" ? "stopped" : action === "start" ? "started" : "restarted"}`, undefined, "ok");
       setBusy(null);
     }, 1200);
-  };
-  const install = (name: string) => {
-    setInstalling(name);
-    setTimeout(() => { setInstalled((l) => [...l, name]); setInstalling(null); p.toast(`${name} installed`, "Service registered and started", "ok"); }, 2200);
   };
   return (
     <div className="space-y-5">
@@ -142,16 +136,17 @@ export function SoftwarePage() {
           </div>
         </Card>
         <Card className="anim-fade-up" style={{ animationDelay: "80ms" }}>
-          <CardHeader title="Available to install" subtitle="One-click from the Horeki repo" icon={Download} />
+          <CardHeader title="Install more software" subtitle="Run these on the server — the panel does not run apt for you" icon={Download} />
           <ul className="px-4 pb-4 space-y-2">
             {INSTALLABLE.map((it) => (
-              <li key={it.name} className="flex items-center gap-3 rounded-xl border border-line bg-field p-3">
-                <div className="min-w-0 flex-1"><p className="text-sm font-medium text-fg">{it.name} <span className="text-fg-3 font-mono text-xs">{it.version}</span></p><p className="text-[11px] text-fg-3">{it.desc}</p></div>
-                {installed.includes(it.name) ? <Badge tone="ok"><Check className="h-3 w-3" /> installed</Badge> : <Button size="sm" variant="outline" loading={installing === it.name} onClick={() => install(it.name)}>Install</Button>}
+              <li key={it.name} className="rounded-xl border border-line bg-field p-3">
+                <p className="text-sm font-medium text-fg">{it.name} <span className="text-fg-3 font-mono text-xs">{it.version}</span></p>
+                <p className="text-[11px] text-fg-3">{it.desc}</p>
+                <code className="mt-1.5 block rounded bg-black/25 px-2 py-1 font-mono text-[11px] text-fg-2 break-all">{it.command}</code>
               </li>
             ))}
           </ul>
-          <div className="mx-4 mb-4 rounded-xl border border-line bg-field px-4 py-1"><KV k="Panel" v={`Horeki c-Panel ${SPECS.panel}`} /><KV k="OS" v={SPECS.os} /><KV k="Kernel" v={SPECS.kernel} mono /><KV k="Updates" v="3 pending" /></div>
+          <div className="mx-4 mb-4 rounded-xl border border-line bg-field px-4 py-1"><KV k="Panel" v={`Horeki c-Panel ${SPECS.panel}`} /><KV k="OS" v={SPECS.os} /><KV k="Kernel" v={SPECS.kernel} mono /></div>
         </Card>
       </div>
       <div className="anim-fade-up">
@@ -370,7 +365,22 @@ export function SettingsPage() {
   const [tokens, setTokens] = useState<{ id: string; name: string; last: string }[]>([{ id: "1", name: "Horeki CLI · macbook", last: "1h ago" }]);
   const [fresh, setFresh] = useState("");
   const qr = useMemo(() => Array.from({ length: 21 * 21 }, (_, i) => { const x = i % 21, y = Math.floor(i / 21); const fx = x < 7 ? 0 : x > 13 ? 14 : -1; const fy = y < 7 ? 0 : y > 13 ? 14 : -1; if (fx >= 0 && fy >= 0 && !(fx === 14 && fy === 14)) { const lx = x - fx, ly = y - fy; return lx === 0 || lx === 6 || ly === 0 || ly === 6 || (lx >= 2 && lx <= 4 && ly >= 2 && ly <= 4); } return (x * 7 + y * 13 + x * y) % 5 < 2; }), []);
-  const pwOk = pw.next.length >= 8 && pw.next === pw.again;
+  const pwOk = pw.next.length >= 12 && pw.next === pw.again && pw.next !== pw.cur;
+  const [pwBusy, setPwBusy] = useState(false);
+
+  const submitPassword = async () => {
+    if (!pwOk || !pw.cur || pwBusy) return;
+    setPwBusy(true);
+    try {
+      await p.changePassword(pw.cur, pw.next);
+      setPw({ cur: "", next: "", again: "" });
+      p.toast("Password changed", "Every other session was signed out", "ok");
+    } catch (err: any) {
+      p.toast("Password not changed", err?.message || "The current password is wrong", "bad");
+    } finally {
+      setPwBusy(false);
+    }
+  };
   return (
     <div className="space-y-5">
       <PageHeader eyebrow="Server" title="Settings" subtitle="Your account, the panel's security posture and how Horeki looks and behaves for you." />
@@ -410,10 +420,10 @@ export function SettingsPage() {
                 <p className="text-sm font-medium text-fg mb-2">Change password</p>
                 <div className="grid gap-3 sm:grid-cols-3">
                   <PasswordInput value={pw.cur} onChange={(v) => setPw({ ...pw, cur: v })} placeholder="Current" autoComplete="current-password" />
-                  <PasswordInput value={pw.next} onChange={(v) => setPw({ ...pw, next: v })} placeholder="New password" autoComplete="new-password" />
+                  <div className="space-y-1"><PasswordInput value={pw.next} onChange={(v) => setPw({ ...pw, next: v })} placeholder="New password" autoComplete="new-password" /><p className="text-[11px] text-fg-3 px-1">At least 12 characters.</p></div>
                   <PasswordInput value={pw.again} onChange={(v) => setPw({ ...pw, again: v })} placeholder="Repeat new" autoComplete="new-password" />
                 </div>
-                <div className="flex items-center gap-3 mt-3"><div className="flex-1"><StrengthMeter value={Math.min(4, Math.floor(pw.next.length / 5))} /></div><Button size="sm" disabled={!pwOk || !pw.cur} onClick={() => { setPw({ cur: "", next: "", again: "" }); p.toast("Password changed", "Other sessions were signed out", "ok"); }}>Update password</Button></div>
+                <div className="flex items-center gap-3 mt-3"><div className="flex-1"><StrengthMeter value={Math.min(4, Math.floor(pw.next.length / 5))} /></div><Button size="sm" disabled={!pwOk || !pw.cur || pwBusy} onClick={submitPassword}>{pwBusy ? "Updating…" : "Update password"}</Button></div>
               </section>
               <div className="rounded-xl border border-line bg-field divide-y divide-line">
                 <Toggle checked={p.prefs.twoFactor} onChange={(v) => { if (v) setTwoFa(true); else p.setPrefs({ twoFactor: false }); }} label="Two-factor authentication" description="TOTP via any authenticator app · required for API writes" className="px-4" />
@@ -422,7 +432,7 @@ export function SettingsPage() {
                   <p className="text-xs text-fg-3 mb-2">Only these ranges can sign in to the panel.</p>
                   <div className="flex flex-wrap items-center gap-2">{p.prefs.ipWhitelist.map((ip) => <Badge key={ip} tone="accent">{ip}<button type="button" aria-label="Remove" onClick={() => p.setPrefs({ ipWhitelist: p.prefs.ipWhitelist.filter((x) => x !== ip) })}><Trash2 className="h-3 w-3" /></button></Badge>)}<Input value={host} onChange={(e) => setHost(e.target.value)} placeholder="203.0.113.0/24" className="h-8 w-44 font-mono text-xs" /><Button size="sm" variant="outline" disabled={!host.trim()} onClick={() => { p.setPrefs({ ipWhitelist: [...p.prefs.ipWhitelist, host.trim()] }); setHost(""); }}>Add</Button></div>
                 </div>
-                <div className="px-4 py-3 flex items-center justify-between"><div><p className="text-sm text-fg">Active sessions</p><p className="text-xs text-fg-3">This browser (45.13.209.18) · iPhone Safari · 2 days ago</p></div><Button size="sm" variant="outline" icon={Lock} onClick={() => p.toast("Other sessions revoked", undefined, "ok")}>Revoke others</Button></div>
+                <div className="px-4 py-3 flex items-center justify-between"><div><p className="text-sm text-fg">Active sessions</p><p className="text-xs text-fg-3">This browser · other sessions are ended whenever the password changes</p></div><Button size="sm" variant="outline" icon={Lock} onClick={() => p.toast("Sign out other sessions", "Change your password — every other session is revoked automatically", "info")}>Revoke others</Button></div>
               </div>
             </div>
           )}

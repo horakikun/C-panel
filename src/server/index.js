@@ -26,7 +26,14 @@ import {
   buildSelfSignedArgs
 } from './ssl.js';
 import {
+  hashPassword,
+  needsRehash,
+  validateNewPassword,
+  verifyPassword
+} from './auth.js';
+import {
   DEFAULT_ALLOWED_ROOTS,
+  resolveRuntimePaths,
   PERMISSION_MODES,
   buildConnectionInfo,
   checkRealPathContained,
@@ -40,9 +47,17 @@ import {
 } from './sftp.js';
 
 const app = express();
-const PORT = process.env.HOREKI_API_PORT || 8091;
-const DATA_DIR = process.env.HOREKI_DATA_DIR || '/opt/horeki/data';
-const STATE_FILE = `${DATA_DIR}/state.json`;
+const PORT = Number(process.env.HOREKI_API_PORT) || 8091;
+// Resolved in sftp.js so the API, the `horeki` CLI and the installers agree.
+const PATHS = resolveRuntimePaths();
+const DATA_DIR = PATHS.dataDir;
+const STATE_FILE = PATHS.stateFile;
+/**
+ * Temporary password for a brand-new installation, when the operator did not
+ * supply one. It is generated per install, never committed, and only used while
+ * `admin.mustChangePassword` is true. See ensureSeedAdmin().
+ */
+const SEED_PASSWORD = String(process.env.HOREKI_ADMIN_PASSWORD || '').trim();
 
 /**
  * Where SFTP accounts may be rooted. Comma separated, overridable per server:
@@ -63,19 +78,67 @@ const SFTP_NOLOGIN_SHELL = '/usr/sbin/nologin';
 app.use(cors());
 app.use(express.json({ limit: '50mb' }));
 
+/**
+ * While the admin is still on the generated first-boot password, every API call
+ * except login/health/logout/change-password is refused. This is what makes
+ * shipping "no default password" usable: you cannot skip the change step.
+ */
+const PASSWORD_GATE_ALLOWLIST = new Set([
+  '/api/health',
+  '/api/auth/login',
+  '/api/auth/logout',
+  '/api/auth/change-password'
+]);
+app.use((req, res, next) => {
+  if (PASSWORD_GATE_ALLOWLIST.has(req.path)) return next();
+  return requirePasswordChanged(req, res, next);
+});
+
 if (!fs.existsSync(DATA_DIR)) {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
+  fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o750 });
+}
+
+/**
+ * First-boot admin account.
+ *
+ * There is deliberately no default password in the repository. On a fresh
+ * install the password is either HOREKI_ADMIN_PASSWORD (set by the installer)
+ * or a random one written to <data>/initial-admin-password (0600) and printed
+ * once to the journal. Either way the account starts in
+ * `mustChangePassword` state and the panel blocks everything else until it is
+ * changed.
+ */
+function ensureSeedAdmin() {
+  const seededPassword = SEED_PASSWORD || crypto.randomBytes(18).toString('base64url');
+  const admin = {
+    username: 'admin',
+    email: 'admin@horeki.local',
+    passwordHash: hashPassword(seededPassword),
+    googleClientId: '',
+    mustChangePassword: true
+  };
+  if (!SEED_PASSWORD) {
+    const file = `${DATA_DIR}/initial-admin-password`;
+    try {
+      fs.writeFileSync(file, `${seededPassword}\n`, { encoding: 'utf8', mode: 0o600 });
+      fs.chmodSync(file, 0o600);
+      console.log(
+        `Horeki: generated an initial admin password (user "admin").\n` +
+          `        It is stored in ${file} (0600) and must be changed after the first sign-in.\n` +
+          `        Read it with:  sudo cat ${file}`
+      );
+    } catch (err) {
+      console.error(`Horeki: could not write ${file}: ${err.message}`);
+      console.log(`Horeki: initial admin password: ${seededPassword}`);
+    }
+  }
+  return admin;
 }
 
 function loadState() {
   if (!fs.existsSync(STATE_FILE)) {
     const initial = {
-      admin: {
-        username: 'admin',
-        email: 'admin@horeki.local',
-        passwordHash: crypto.createHash('sha256').update('horeki1234').digest('hex'),
-        googleClientId: ''
-      },
+      admin: ensureSeedAdmin(),
       sessions: {},
       domains: [],
       databases: [],
@@ -96,6 +159,8 @@ function loadState() {
   if (!parsed.ftpUsers) parsed.ftpUsers = [];
   if (!parsed.sftp) parsed.sftp = {};
   if (!parsed.ssl) parsed.ssl = { trackedDomains: [] };
+  if (!parsed.admin) parsed.admin = ensureSeedAdmin();
+  if (typeof parsed.admin.mustChangePassword !== 'boolean') parsed.admin.mustChangePassword = false;
   if (!Array.isArray(parsed.ssl.trackedDomains)) parsed.ssl.trackedDomains = [];
   // Accounts created before permission levels existed were effectively read-write.
   parsed.ftpUsers = parsed.ftpUsers.map((u) => ({
@@ -212,18 +277,71 @@ app.get('/api/health', (_req, res) => {
   res.json({ ok: true, hostname: os.hostname(), uptime: os.uptime(), ips: getServerIps() });
 });
 
+
 app.post('/api/auth/login', (req, res) => {
   const { username, password } = req.body || {};
   const state = loadState();
-  const hash = crypto.createHash('sha256').update(String(password || '')).digest('hex');
+  const admin = state.admin || {};
 
-  if ((username === state.admin.username || username === state.admin.email) && hash === state.admin.passwordHash) {
+  if ((username === admin.username || username === admin.email) && verifyPassword(password, admin.passwordHash)) {
+    // Upgrading from the old unsalted-SHA-256 install: re-hash on next login.
+    if (needsRehash(admin.passwordHash)) admin.passwordHash = hashPassword(password);
     const token = crypto.randomBytes(24).toString('hex');
-    state.sessions[token] = { username: state.admin.username, email: state.admin.email, createdAt: Date.now() };
+    state.sessions[token] = { username: admin.username, email: admin.email, createdAt: Date.now() };
     saveState(state);
-    return res.json({ token, user: state.sessions[token] });
+    return res.json({
+      token,
+      user: state.sessions[token],
+      mustChangePassword: admin.mustChangePassword === true
+    });
   }
   return res.status(401).json({ error: 'Invalid credentials' });
+});
+
+/** Everything except this route is refused while the seed password is in use. */
+function requirePasswordChanged(req, res, next) {
+  const state = loadState();
+  if (state.admin?.mustChangePassword === true) {
+    return res.status(403).json({
+      error: 'Set a new admin password before using the panel',
+      code: 'PASSWORD_CHANGE_REQUIRED'
+    });
+  }
+  next();
+}
+
+app.post('/api/auth/change-password', requireAuth, (req, res) => {
+  const { currentPassword, newPassword } = req.body || {};
+  const state = loadState();
+  if (!verifyPassword(currentPassword, state.admin.passwordHash)) {
+    return res.status(401).json({ error: 'Current password is incorrect', field: 'currentPassword' });
+  }
+  const check = validateNewPassword(newPassword, currentPassword);
+  if (!check.ok) {
+    return res.status(400).json({ error: check.error, field: check.field });
+  }
+
+  state.admin.passwordHash = hashPassword(newPassword);
+  state.admin.mustChangePassword = false;
+  state.admin.passwordChangedAt = new Date().toISOString();
+  // Sign every other session out; keep the caller's token so the UI stays logged in.
+  const keep = (req.headers.authorization || '').replace('Bearer ', '').trim();
+  for (const token of Object.keys(state.sessions || {})) {
+    if (token !== keep) delete state.sessions[token];
+  }
+  saveState(state);
+
+  // The generated password file has served its purpose.
+  const seedFile = `${DATA_DIR}/initial-admin-password`;
+  if (fs.existsSync(seedFile)) {
+    try {
+      fs.unlinkSync(seedFile);
+    } catch {
+      /* best effort */
+    }
+  }
+
+  res.json({ ok: true, mustChangePassword: false, passwordChangedAt: state.admin.passwordChangedAt });
 });
 
 app.post('/api/auth/logout', requireAuth, (req, res) => {

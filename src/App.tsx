@@ -1,6 +1,6 @@
 import { Component, type ReactNode } from "react";
 import { PanelProvider, usePanel } from "./store";
-import { Login } from "./pages/Login";
+import { ChangePasswordGate, Login } from "./pages/Login";
 import { Shell } from "./pages/Shell";
 import { Overview } from "./pages/Overview";
 import { Domains } from "./pages/Domains";
@@ -71,6 +71,8 @@ function Toasts() {
 function Root() {
   const p = usePanel();
   if (!p.loggedIn) return <Login />;
+  // Fresh install: the seed password must be replaced before anything else.
+  if (p.mustChangePassword) return <ChangePasswordGate />;
   let page: ReactNode;
   switch (p.page) {
     case "domains":

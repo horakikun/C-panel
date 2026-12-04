@@ -49,6 +49,12 @@ Options (or the env var in brackets, when running through curl):
   --dir <path>     [APP_DIR]   install directory (default /opt/horeki/app)
   --yes            [YES=1]     skip the confirmation prompt
   -h, --help                   show this help
+
+Optional tools are detected, never forced. certbot is installed only when
+--domain is given; nginx/openssl/ss/runuser/systemctl are reported in the
+summary so a minimal container shows what is missing instead of failing late.
+Re-running the installer never touches /opt/horeki/data (state, SFTP accounts,
+the first-boot admin password) or an existing /etc/horeki/api.env.
 EOF
 }
 trap 'rc=$?; if [[ $rc -ne 0 ]]; then printf "\n%s\n" "Install stopped (exit $rc). Fix the message above and run the same command again — re-running is safe." >&2; fi' EXIT
@@ -121,7 +127,27 @@ check_os() {
     case "${VERSION_ID:-}" in 22.04|24.04) ;; *) warn "Tested on Ubuntu 22.04 and 24.04 — this is ${VERSION_ID:-unknown}. Continuing." ;; esac
   fi
 }
+have() { command -v "$1" >/dev/null 2>&1; }
+report_tools() {
+  local missing=() line="" t
+  for t in nginx git curl openssl ss runuser systemctl certbot; do
+    if have "$t"; then line+=" $(printf '%s' "$t")"; else missing+=("$t"); fi
+  done
+  step "detected:${line:- (none)}"
+  if [[ ${#missing[@]} -gt 0 ]]; then
+    step "not installed: ${missing[*]}"
+    for t in "${missing[@]}"; do
+      case "$t" in
+        nginx|git|curl) step "  $t is required — this installer installs it from apt" ;;
+        openssl|ss|runuser) warn "$t is missing — SSL details / port checks degrade gracefully, the panel still runs" ;;
+        systemctl) warn "systemd is not running here — the API must be started by hand (the summary prints the command)" ;;
+        certbot) [[ -n "$DOMAIN" ]] && step "  certbot will be installed for --domain $DOMAIN" || step "  certbot is optional: install it when you want Let's Encrypt (SSL page stays self-signed capable)" ;;
+      esac
+    done
+  fi
+}
 preflight() {
+  report_tools
   if command -v nginx >/dev/null 2>&1; then
     if ! dpkg -s nginx 2>/dev/null | grep -q 'Status: install ok installed' || [[ ! -d /etc/nginx/sites-available ]]; then
       die "An nginx that didn't come from apt is already installed ($(command -v nginx)) — aaPanel / 1Panel / OpenResty? Two nginx servers can't share ports 80/443. Use the Docker route on its own port instead (README → Docker)."
@@ -139,10 +165,10 @@ confirm() {
 }
 install_packages() {
   info "Installing system packages"
-  step "apt: nginx git curl ca-certificates"
+  step "apt: nginx git curl ca-certificates openssl iproute2 util-linux"
   export DEBIAN_FRONTEND=noninteractive
   apt-get update -qq >/dev/null
-  apt-get install -y -qq nginx git curl ca-certificates >/dev/null
+  apt-get install -y -qq nginx git curl ca-certificates openssl iproute2 util-linux >/dev/null
 }
 install_node() {
   if node_ok; then step "Node.js $(node -v) already installed"; return; fi
@@ -340,8 +366,11 @@ firewall() {
 install_api() {
   info "Installing the backend API (systemd: horeki-api)"
   mkdir -p /opt/horeki/data /etc/horeki
+  # Never recreate, never clean: state.json, the first-boot admin password file
+  # and the SFTP account records live here and must survive a re-install.
   chown -R "$APP_USER:$APP_USER" /opt/horeki/data 2>/dev/null || true
   chmod 750 /opt/horeki/data
+  if [[ -f /opt/horeki/data/state.json ]]; then step "keeping existing /opt/horeki/data/state.json"; fi
   if [[ ! -f /etc/horeki/api.env ]]; then
     if [[ -f "$APP_DIR/deploy/api.env.example" ]]; then
       install -m 640 "$APP_DIR/deploy/api.env.example" /etc/horeki/api.env
@@ -367,7 +396,13 @@ install_api() {
   else
     warn "systemd not available — start the API manually: HOREKI_DIST_DIR=$APP_DIR/dist node $APP_DIR/src/server/index.js"
   fi
-  # SFTP prerequisites
+  # SFTP prerequisites — checked, never assumed
+  if ! getent passwd nobody >/dev/null 2>&1; then
+    warn "user 'nobody' is missing — SFTP accounts are created with a nologin shell; apt-get install -y passwd"
+  fi
+  if ! have sshd && ! have ssh; then
+    warn "No OpenSSH server found — SFTP logins need it: apt-get install -y openssh-server"
+  fi
   getent group sftpusers >/dev/null || groupadd --system sftpusers
   if ! grep -qE '^[[:space:]]*Subsystem[[:space:]]+sftp(-server)?[[:space:]]+' /etc/ssh/sshd_config 2>/dev/null; then
     warn "sshd has no 'Subsystem sftp' line — SFTP logins will fail."
@@ -383,6 +418,7 @@ install_cli() {
 # Written by deploy/install.sh — read by the "horeki" command
 APP_HOME="$APP_HOME"
 APP_DIR="$APP_DIR"
+DATA_DIR="/opt/horeki/data"
 APP_USER="$APP_USER"
 DOMAIN="$DOMAIN"
 PORT="$PORT"
@@ -397,6 +433,11 @@ verify() {
   else
     warn "Could not fetch http://127.0.0.1:$PORT/ locally — have a look at: sudo horeki logs"
   fi
+  if curl -fsS -m 5 "http://127.0.0.1:$API_PORT/api/health" >/dev/null 2>&1; then
+    ok "backend API answers on 127.0.0.1:$API_PORT"
+  else
+    warn "backend API did not answer on 127.0.0.1:$API_PORT — journalctl -u horeki-api -n 40"
+  fi
 }
 summary() {
   local url="http://$(server_ip)"
@@ -410,6 +451,11 @@ summary() {
     Web root   $APP_DIR/dist
     API        systemd horeki-api → 127.0.0.1:$API_PORT   (sudo journalctl -u horeki-api -f)
     Nginx      $SITE
+    Data       /opt/horeki/data   (state, SFTP accounts — never overwritten)
+    First login
+               user: admin
+               password: sudo cat /opt/horeki/data/initial-admin-password
+               (generated at first boot; the panel forces you to change it)
 
   Keep it current — after every \`git push\` on the server:
 

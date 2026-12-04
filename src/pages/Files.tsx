@@ -670,8 +670,8 @@ export function Files() {
                 <ShieldAlert className="h-3.5 w-3.5 mt-0.5 shrink-0 text-warn" />
                 <span>
                   <span className="font-mono text-fg-2">{sftpEnv.host}</span> is a private/bridge address — reachable from your LAN and
-                  from the LXD host, not from the public internet. From outside, tunnel first:{" "}
-                  <span className="font-mono text-fg-2">ssh -L 2222:{sftpEnv.host}:{sftpEnv.port} you@vanced</span>{" "}
+                  from the virtualisation host, not from the public internet. From outside, tunnel first:{" "}
+                  <span className="font-mono text-fg-2">ssh -L 2222:{sftpEnv.host}:{sftpEnv.port} you@your-host</span>{" "}
                   then connect the client to <span className="font-mono text-fg-2">localhost:2222</span>.
                 </span>
               </p>

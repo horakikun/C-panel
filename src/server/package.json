@@ -5,7 +5,8 @@
   "type": "module",
   "scripts": {
     "start": "node index.js",
-    "test": "node --test \"tests/*.test.js\""
+    "test": "node --test \"tests/*.test.js\"",
+    "state:path": "node -e \"import('./sftp.js').then(m=>console.log(JSON.stringify(m.resolveRuntimePaths())))\""
   },
   "dependencies": {
     "cors": "^2.8.5",

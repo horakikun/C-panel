@@ -1,7 +1,7 @@
 # SFTP / FTP accounts & safe deploys
 
 Two things this document covers, because they are the two things that break on
-the **horaki** container (LXD, on host **vanced**, no public IP):
+a minimal container or a NATed box (for example an LXD container with no public IP):
 
 1. [SFTP users — folders, permissions, honest connection details](#1-sftp-users)
 2. [Pulling a GitHub push without breaking the server](#2-safe-deploy)
@@ -14,10 +14,10 @@ Everything here is run **inside the container**, as root, from
 ## 0. One-time setup (do this once per container)
 
 ```bash
-# on the LXD host "vanced"
-lxc exec horaki -- bash -lc 'cd /opt/horeki/app && git pull --ff-only'
+# on the host — pull the new code into the checkout
+sudo -u horeki git -C /opt/horeki/app pull --ff-only      # or: sudo bash /opt/horeki/app/deploy/sync.sh
 
-# inside the container
+# install / refresh the API service
 sudo bash /opt/horeki/app/deploy/install-api.sh
 ```
 
@@ -117,14 +117,14 @@ The panel shows what is *measured*: protocol (`SFTP`), host, port (read from
 `sshd_config`, not hard-coded 22), username, assigned folder, permission label,
 and the real on-disk owner/mode.
 
-Because horaki has no public IP, the panel flags it:
+Because the box has only a private/bridge address, the panel flags it:
 
 > `10.x.x.x` is a private/bridge address — reachable from your LAN and from the
 > host, not from the public internet. From outside, tunnel first:
-> `ssh -L 2222:10.x.x.x:22 you@vanced` then connect the client to `localhost:2222`.
+> `ssh -L 2222:10.x.x.x:22 you@your-host` then connect the client to `localhost:2222`.
 
-Set the address users should really use (e.g. the vanced LAN IP + forwarded
-port) in `/etc/horeki/api.env`:
+Set the address users should really use (e.g. the host's LAN IP plus the
+forwarded port) in `/etc/horeki/api.env`:
 
 ```bash
 sudo tee -a /etc/horeki/api.env >/dev/null <<'EOF'
@@ -159,11 +159,11 @@ git add -A && git commit -m "sftp: folders + permissions, safe deploy"
 git push origin main
 ```
 
-### On vanced (inside the container)
+### On the server (inside the container)
 
 ```bash
-lxc exec horaki -- bash -lc 'sudo bash /opt/horeki/app/deploy/sync.sh --check'   # inspect, changes nothing
-lxc exec horaki -- bash -lc 'sudo bash /opt/horeki/app/deploy/sync.sh'           # deploy
+sudo bash /opt/horeki/app/deploy/sync.sh --check    # inspect, changes nothing
+sudo bash /opt/horeki/app/deploy/sync.sh           # deploy
 ```
 
 or, once inside the container:

@@ -2,7 +2,7 @@
 # ─────────────────────────────────────────────────────────────────────────────
 #  Horeki c-Panel — safe pull / build / restart deploy.
 #
-#  Run on the server (inside the container "horaki" on host "vanced"):
+#  Run on the server, in the checkout root:
 #
 #      sudo bash deploy/sync.sh              # pull main, build, restart API, reload nginx
 #      sudo bash deploy/sync.sh --ref origin/main

@@ -39,7 +39,10 @@ export type NewDb = Pick<Database, "name" | "kind" | "charset" | "users" | "host
 
 export interface PanelValue {
   loggedIn: boolean;
+  /** true right after the first sign-in on a fresh install (seed password). */
+  mustChangePassword: boolean;
   login: (username: string, password: string, remember: boolean) => Promise<void>;
+  changePassword: (currentPassword: string, newPassword: string) => Promise<void>;
   logout: () => void;
   user: User;
   setUser: (u: User) => void;
@@ -109,6 +112,7 @@ const defaultPrefs: Prefs = {
 
 export function PanelProvider({ children }: { children: ReactNode }) {
   const [loggedIn, setLoggedIn] = useState<boolean>(() => !!getToken());
+  const [mustChangePassword, setMustChangePassword] = useState(false);
   const [user, setUser] = useState<User>(() => {
     try {
       const saved = localStorage.getItem("horeki-user");
@@ -159,12 +163,13 @@ export function PanelProvider({ children }: { children: ReactNode }) {
   /* real backend auth */
   const login = useCallback(
     async (username: string, password: string, remember: boolean) => {
-      const data = await apiFetch<{ token: string; user: { username: string; email: string } }>("/api/auth/login", {
+      const data = await apiFetch<{ token: string; user: { username: string; email: string }; mustChangePassword?: boolean }>("/api/auth/login", {
         method: "POST",
         body: JSON.stringify({ username, password }),
       });
       setToken(data.token);
       setUser({ ...M.user, username: data.user.username, email: data.user.email, plan: "Self-Hosted Node" });
+      setMustChangePassword(data.mustChangePassword === true);
       setLoggedIn(true);
       setPage("overview");
       setParams({});
@@ -178,9 +183,18 @@ export function PanelProvider({ children }: { children: ReactNode }) {
     [addActivity]
   );
 
+  const changePassword = useCallback(async (currentPassword: string, newPassword: string) => {
+    await apiFetch("/api/auth/change-password", {
+      method: "POST",
+      body: JSON.stringify({ currentPassword, newPassword }),
+    });
+    setMustChangePassword(false);
+  }, []);
+
   const logout = useCallback(() => {
     apiFetch("/api/auth/logout", { method: "POST" }).catch(() => {});
     setToken(null);
+    setMustChangePassword(false);
     try {
       localStorage.removeItem("horeki-user");
     } catch {
@@ -251,7 +265,7 @@ export function PanelProvider({ children }: { children: ReactNode }) {
             name: d.domain,
             root: d.root,
             php: d.phpVersion || "8.3",
-            server: "nginx",
+            server: "Nginx",
             app: "Static / PHP",
             status: d.status === "active" ? "active" : "suspended",
             ssl: d.ssl,
@@ -412,7 +426,7 @@ export function PanelProvider({ children }: { children: ReactNode }) {
 
   const value = useMemo<PanelValue>(
     () => ({
-      loggedIn, login, logout, user, setUser, theme, setTheme: setThemeState, page, params, navigate,
+      loggedIn, mustChangePassword, login, changePassword, logout, user, setUser, theme, setTheme: setThemeState, page, params, navigate,
       sidebarCollapsed, setSidebarCollapsed, mobileNavOpen, setMobileNavOpen, metrics, liveStats,
       domains, addDomain, updateDomain, deleteDomain, certs, addCert, updateCert, deleteCert,
       dbs, addDb, updateDb, deleteDb, assistants, attachAssistant, updateAssistant, detachAssistant,
@@ -421,7 +435,7 @@ export function PanelProvider({ children }: { children: ReactNode }) {
       toasts, toast, dismissToast, aiOpen, setAiOpen, prefs, setPrefs,
     }),
     [
-      loggedIn, login, logout, user, theme, page, params, navigate, sidebarCollapsed, mobileNavOpen, metrics, liveStats,
+      loggedIn, mustChangePassword, login, changePassword, logout, user, theme, page, params, navigate, sidebarCollapsed, mobileNavOpen, metrics, liveStats,
       domains, addDomain, updateDomain, deleteDomain, certs, addCert, updateCert, deleteCert,
       dbs, addDb, updateDb, deleteDb, assistants, attachAssistant, updateAssistant, detachAssistant,
       emails, addEmail, updateEmail, deleteEmail, crons, addCron, updateCron, deleteCron,

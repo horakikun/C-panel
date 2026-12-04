@@ -1,3 +1,8 @@
+#  NOTE  This image serves the static panel only (nginx, no Node runtime), so the
+#        /api routes are not available and there is no login. For the full panel
+#        with SSL / SFTP / terminal use the installer:
+#            sudo bash deploy.sh            (see README §1)
+#
 # ---- build stage: produce a single static dist/index.html ----
 FROM node:22-alpine AS build
 WORKDIR /app
