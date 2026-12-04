@@ -134,3 +134,43 @@ wrapping are built as argv and covered by unit tests.
 If systemd is not reachable (`systemctl` prints *Failed to connect to bus* inside
 a container), the page says so and disables the buttons instead of showing a
 fake "running" state. Without root, states are shown read-only.
+
+---
+
+## 5. Deploying this to the box (no remote access needed)
+
+The containers behind LXD/NAT are not reachable from outside, so nothing here is
+pushed remotely. On the server itself:
+
+```bash
+# 1. once, on a machine that can reach the repo (or on the box itself)
+cd /opt/horeki/app
+sudo git fetch origin
+sudo git checkout arena/f0614216-c-panel     # or main, after the PR is merged
+
+# 2. safe pull → tests → build → API restart → nginx reload
+sudo bash deploy/sync.sh --ref origin/arena/f0614216-c-panel
+sudo bash deploy/sync.sh --check             # inspect only, changes nothing
+
+# 3. API only came back up? check it
+sudo systemctl status horeki-api
+sudo journalctl -u horeki-api -n 50
+```
+
+`deploy/sync.sh` never touches `/opt/horeki/data` (state, SFTP accounts, admin
+password) or `/etc/horeki` (api.env, cloudflare-token), and it swaps `dist` only
+after a successful build, keeping one rollback step.
+
+After the restart:
+
+| Check | Command / page |
+| --- | --- |
+| API alive | `curl -s localhost:8091/api/health` |
+| Catalog | Network/Services pages load; `curl -s -H "Authorization: Bearer …" localhost:8091/api/community` |
+| systemd visible | the Software page shows real units, not "systemd unavailable" |
+| Cloudflare | connect the token on the Cloudflare page; `ls -l /etc/horeki/cloudflare-token` → `-rw-------` |
+| Tunnel | create one, then `sudo systemctl status horeki-tunnel-<name>` |
+
+If `cloudflared` was installed by hand before, the panel reuses it: it only reads
+`cloudflared --version` and writes configs under `HOREKI_CLOUDFLARED_DIR`
+(default `/etc/cloudflared`).
