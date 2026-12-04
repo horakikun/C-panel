@@ -5,11 +5,12 @@ import { Shell } from "./pages/Shell";
 import { Overview } from "./pages/Overview";
 import { Domains } from "./pages/Domains";
 import { SSL } from "./pages/SSL";
+import { CloudflarePage } from "./pages/Cloudflare";
 import { Databases } from "./pages/Databases";
 import { AIPage } from "./pages/AI";
 import { Files } from "./pages/Files";
 import { DeployPage } from "./pages/Deploy";
-import { BackupsPage, CronPage, EmailPage, LogsPage, SettingsPage, SoftwarePage } from "./pages/Extras";
+import { BackupsPage, CommunityInstallerPage, CronPage, EmailPage, LogsPage, SettingsPage, SoftwarePage } from "./pages/Extras";
 import { AIChatDrawer } from "./components/ai";
 import { WebTerminal } from "./components/WebTerminal";
 import { Button, Logo, ToneIcon } from "./components/ui";
@@ -115,6 +116,12 @@ function Root() {
       break;
     case "deploy":
       page = <DeployPage />;
+      break;
+    case "cloudflare":
+      page = <CloudflarePage />;
+      break;
+    case "community":
+      page = <CommunityInstallerPage />;
       break;
     default:
       page = <Overview />;

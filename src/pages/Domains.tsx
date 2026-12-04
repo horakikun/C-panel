@@ -2,7 +2,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, ArrowUpRight, Check, ExternalLink, FileText, FolderOpen, Globe, HardDrive, Network, Plus, Power, RefreshCw, RotateCcw, Search, ShieldCheck, Trash2 } from "lucide-react";
 import { usePanel } from "../store";
 import { fmtDate, fmtMB, uid } from "../data/mock";
-import type { Domain, DnsRecord } from "../types";
+import type { DnsCheckResult, Domain, DnsRecord } from "../types";
+import { apiFetch, errorMessage } from "../utils/api";
 import { Badge, Button, Card, ConfirmModal, CopyButton, Drawer, Dropdown, EmptyState, Field, IconBtn, Input, KV, Modal, PageHeader, Progress, RadioCard, Select, Stat, Stepper, Tabs, Td, Th, TaskList, Toggle, Checkbox, type Tone } from "../components/ui";
 
 const DOMAIN_RE = /^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}$/i;
@@ -188,14 +189,16 @@ function AddDomainWizard({ open, onClose }: { open: boolean; onClose: () => void
   const [err, setErr] = useState("");
   const [phase, setPhase] = useState<"form" | "running" | "done">("form");
   const [taskIdx, setTaskIdx] = useState(0);
-  const [dnsCheck, setDnsCheck] = useState<"idle" | "checking" | "done">("idle");
+  const [dnsCheck, setDnsCheck] = useState<DnsCheckResult | null>(null);
+  const [dnsChecking, setDnsChecking] = useState(false);
+  const [dnsError, setDnsError] = useState<string | null>(null);
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
 
   useEffect(() => {
     if (open) {
       setStep(0); setName(""); setWww(true); setRoot(""); setRootTouched(false); setServer("Nginx"); setPhp("8.3"); setApp("Empty site");
-      setSsl(true); setForce(true); setHsts(false); setBackup(true); setErr(""); setPhase("form"); setTaskIdx(0); setDnsCheck("idle");
+      setSsl(true); setForce(true); setHsts(false); setBackup(true); setErr(""); setPhase("form"); setTaskIdx(0); setDnsCheck(null); setDnsError(null);
     }
   }, [open]);
   useEffect(() => {
@@ -298,13 +301,45 @@ function AddDomainWizard({ open, onClose }: { open: boolean; onClose: () => void
                       A&nbsp;&nbsp;@ → {serverIp} &nbsp;·&nbsp; A&nbsp;&nbsp;www → {serverIp}
                     </p>
                   </div>
-                  <Button size="sm" variant="outline" loading={dnsCheck === "checking"} onClick={() => { setDnsCheck("checking"); setTimeout(() => setDnsCheck("done"), 900); }}>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    icon={Search}
+                    loading={dnsChecking}
+                    disabled={!valid}
+                    onClick={async () => {
+                      setDnsChecking(true);
+                      setDnsError(null);
+                      try {
+                        setDnsCheck(await apiFetch<DnsCheckResult>(`/api/dns/hostname?hostname=${encodeURIComponent(clean)}`));
+                      } catch (err) {
+                        setDnsCheck(null);
+                        setDnsError(errorMessage(err, "Could not look up the hostname"));
+                      } finally {
+                        setDnsChecking(false);
+                      }
+                    }}
+                  >
                     Check DNS
                   </Button>
                 </div>
-                {dnsCheck === "done" && (
-                  <p className="mt-2 text-xs text-ok flex items-center gap-1.5">
-                    <Check className="h-3.5 w-3.5" /> Point your domain registrar's A record to {serverIp} (or route via Cloudflare Tunnel).
+                {dnsError && (
+                  <p className="mt-2 text-xs text-bad flex items-start gap-1.5">
+                    <AlertTriangle className="h-3.5 w-3.5 mt-0.5 shrink-0" /> {dnsError}
+                  </p>
+                )}
+                {dnsCheck && (
+                  <p
+                    className={`mt-2 text-xs flex items-start gap-1.5 ${
+                      dnsCheck.status === "points-here" ? "text-ok" : dnsCheck.status === "not-found" ? "text-warn" : "text-fg-2"
+                    }`}
+                  >
+                    {dnsCheck.status === "points-here" ? (
+                      <Check className="h-3.5 w-3.5 mt-0.5 shrink-0" />
+                    ) : (
+                      <AlertTriangle className="h-3.5 w-3.5 mt-0.5 shrink-0" />
+                    )}
+                    <span className="break-words">{dnsCheck.message}</span>
                   </p>
                 )}
               </div>

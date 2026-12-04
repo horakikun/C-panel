@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { execSync, execFileSync, spawn } from 'node:child_process';
+import { execSync, execFileSync, spawn, spawnSync } from 'node:child_process';
 import {
   EXPIRING_THRESHOLD_DAYS,
   certificateRecord,
@@ -26,11 +26,68 @@ import {
   buildSelfSignedArgs
 } from './ssl.js';
 import {
+  CF_API_BASE,
+  CF_TIMEOUT_MS,
+  CF_TOKEN_FILE,
+  DNS_TYPES,
+  PROXYABLE_TYPES,
+  TOKEN_SCOPES,
+  buildDnsRecord,
+  buildProxyPatch,
+  buildTunnelRunArgs,
+  canToggleProxy,
+  cloudflaredInstallHint,
+  credentialsFromToken,
+  describeApiErrors,
+  describeProxyState,
+  explainHttpStatus,
+  hostnamesInZone,
+  isTunnelRecord,
+  maskToken,
+  mergeLocalState,
+  normalizeAccount,
+  normalizeDnsRecord,
+  normalizeTunnel,
+  normalizeZone,
+  isTunnelId,
+  parseCloudflaredVersion,
+  pickZone,
+  renderTunnelConfig,
+  renderTunnelUnit,
+  sortDnsRecords,
+  sortZones,
+  tunnelDnsRecord,
+  tunnelPaths,
+  validateApiToken,
+  validateHostname,
+  validateLocalService,
+  validateTunnelRequest
+} from './cloudflare.js';
+import {
+  SERVICE_ACTIONS,
+  SERVICE_KEYS,
+  buildServiceCommand,
+  describeUnitState,
+  isServiceKey,
+  parseUnitList,
+  pickUnit,
+  unitsFor
+} from './services.js';
+import {
+  COMMUNITY_CATALOG,
+  findCommunityApp,
+  groupCatalog,
+  planInstall,
+  publicCommunityEntry,
+  summarizeCatalog
+} from './community.js';
+import {
   hashPassword,
   needsRehash,
   validateNewPassword,
   verifyPassword
 } from './auth.js';
+import { classifyAddresses, normalizeAddresses } from './dns.js';
 import {
   DEFAULT_ALLOWED_ROOTS,
   resolveRuntimePaths,
@@ -146,7 +203,9 @@ function loadState() {
       backups: [],
       ftpUsers: [],
       sftp: {},
-      ssl: { trackedDomains: [], lastRenewAt: null, lastIssueAt: null }
+      ssl: { trackedDomains: [], lastRenewAt: null, lastIssueAt: null },
+      cloudflare: { configuredAt: null, account: null, lastVerifiedAt: null, lastError: null, tunnels: [] },
+      community: {}
     };
     fs.writeFileSync(STATE_FILE, JSON.stringify(initial, null, 2));
     return initial;
@@ -159,6 +218,9 @@ function loadState() {
   if (!parsed.ftpUsers) parsed.ftpUsers = [];
   if (!parsed.sftp) parsed.sftp = {};
   if (!parsed.ssl) parsed.ssl = { trackedDomains: [] };
+  if (!parsed.cloudflare) parsed.cloudflare = { tunnels: [] };
+  if (!Array.isArray(parsed.cloudflare.tunnels)) parsed.cloudflare.tunnels = [];
+  if (!parsed.community) parsed.community = {};
   if (!parsed.admin) parsed.admin = ensureSeedAdmin();
   if (typeof parsed.admin.mustChangePassword !== 'boolean') parsed.admin.mustChangePassword = false;
   if (!Array.isArray(parsed.ssl.trackedDomains)) parsed.ssl.trackedDomains = [];
@@ -277,6 +339,77 @@ app.get('/api/health', (_req, res) => {
   res.json({ ok: true, hostname: os.hostname(), uptime: os.uptime(), ips: getServerIps() });
 });
 
+/**
+ * What a DNS A record for this hostname should point at — a real resolver
+ * lookup, classified by dns.js, instead of the old simulated check.
+ */
+app.get('/api/dns/hostname', requireAuth, async (req, res) => {
+  const raw = String(req.query.hostname || req.query.name || '').trim().toLowerCase();
+  if (!raw) return res.status(400).json({ error: 'A hostname is required', field: 'hostname' });
+  const hostCheck = validateHostname(raw);
+  if (!hostCheck.ok) return res.status(400).json({ error: hostCheck.error, field: 'hostname' });
+
+  const ips = getServerIps();
+  const expected = normalizeAddresses([ips.publicIpv4, ips.localIpv4]);
+
+  const lookup = (command) =>
+    new Promise((resolve) => {
+      const child = spawn('getent', [command, hostCheck.hostname], { stdio: ['ignore', 'pipe', 'pipe'] });
+      let out = '';
+      let done = false;
+      const finish = (payload) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        resolve(payload);
+      };
+      const timer = setTimeout(() => {
+        child.kill('SIGKILL');
+        finish({ ok: false, answered: false, addresses: [], error: 'the lookup timed out' });
+      }, 6000);
+      child.stdout.on('data', (chunk) => {
+        out += chunk;
+      });
+      child.on('error', (err) =>
+        finish({
+          ok: false,
+          answered: false,
+          addresses: [],
+          error: err.code === 'ENOENT' ? 'getent is not available on this server' : err.message
+        })
+      );
+      child.on('close', (code) => {
+        const addresses = out
+          .split('\n')
+          .map((line) => line.split(/\s+/)[0])
+          .filter((value) => value && /^[0-9a-f.:]+$/i.test(value));
+        // getent exits 2 when the answer is "no such name" — the resolver did
+        // reply, which is different from a resolver that could not be reached.
+        finish({ ok: code === 0 && addresses.length > 0, answered: code === 0 || code === 2, addresses, exitCode: code, error: null });
+      });
+    });
+
+  const [a, aaaa] = await Promise.all([lookup('ahosts'), lookup('ahosts6')]);
+  const answered = a.answered || aaaa.answered;
+  const verdict = classifyAddresses({
+    hostname: hostCheck.hostname,
+    addresses: [...a.addresses, ...aaaa.addresses],
+    expected,
+    lookupOk: answered
+  });
+
+  res.json({
+    hostname: hostCheck.hostname,
+    status: verdict.status,
+    message: verdict.message,
+    matched: verdict.matched,
+    addresses: normalizeAddresses([...a.addresses, ...aaaa.addresses]),
+    expected,
+    lookupOk: answered,
+    error: answered ? null : a.error || aaaa.error || null,
+    checkedAt: new Date().toISOString()
+  });
+});
 
 app.post('/api/auth/login', (req, res) => {
   const { username, password } = req.body || {};
@@ -1961,6 +2094,1116 @@ app.delete('/api/ftp/users/:username', requireAuth, (req, res) => {
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
+});
+
+
+// ════════════════════════════════════════════════════════════════════════════
+//  Cloudflare — user account token, zones, DNS proxy, Tunnel (cloudflared)
+//
+//  The API token is the user's own, stored server-side only:
+//    • /etc/horeki/cloudflare-token  (mode 0600, root) when it can be written
+//    • otherwise the data dir, which lives outside the git checkout
+//  No route ever returns the token — only `maskToken()` of it. Validation and
+//  payload building live in cloudflare.js (pure, unit tested); this block is
+//  only HTTP + filesystem + argv-array command execution.
+// ════════════════════════════════════════════════════════════════════════════
+
+// HOREKI_CLOUDFLARE_API_BASE exists so a runbook (or a test doubles file) can
+// point the panel at a local mock — production always uses the real endpoint.
+const CF_API = (process.env.HOREKI_CLOUDFLARE_API_BASE || CF_API_BASE).replace(/\/+$/, '');
+const CF_SECURE_FILE = process.env.HOREKI_CLOUDFLARE_TOKEN_FILE || '/etc/horeki/cloudflare-token';
+const CF_FALLBACK_FILE = path.join(DATA_DIR, CF_TOKEN_FILE);
+const CLOUDFLARED_DIR = process.env.HOREKI_CLOUDFLARED_DIR || '/etc/cloudflared';
+const CLOUDFLARED_BIN = process.env.HOREKI_CLOUDFLARED_BIN || 'cloudflared';
+
+/** Where the token lives, first writable location wins. */
+function cfTokenPath({ forWrite = false } = {}) {
+  if (!forWrite) {
+    if (fs.existsSync(CF_SECURE_FILE)) return CF_SECURE_FILE;
+    if (fs.existsSync(CF_FALLBACK_FILE)) return CF_FALLBACK_FILE;
+    return CF_SECURE_FILE;
+  }
+  try {
+    fs.mkdirSync(path.dirname(CF_SECURE_FILE), { recursive: true, mode: 0o750 });
+    fs.accessSync(path.dirname(CF_SECURE_FILE), fs.constants.W_OK);
+    return CF_SECURE_FILE;
+  } catch {
+    return CF_FALLBACK_FILE; // data dir is owned by the API user and git-ignored
+  }
+}
+
+function readCfToken() {
+  for (const file of [CF_SECURE_FILE, CF_FALLBACK_FILE]) {
+    try {
+      const value = fs.readFileSync(file, 'utf8').trim();
+      if (value) return { token: value, path: file };
+    } catch {
+      /* try the next location */
+    }
+  }
+  return { token: null, path: null };
+}
+
+function writeCfToken(token) {
+  const target = cfTokenPath({ forWrite: true });
+  fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o750 });
+  const tmp = `${target}.tmp`;
+  fs.writeFileSync(tmp, `${token}\n`, { encoding: 'utf8', mode: 0o600 });
+  fs.chmodSync(tmp, 0o600);
+  fs.renameSync(tmp, target);
+  // Never leave a stale copy behind in the other location.
+  const other = target === CF_SECURE_FILE ? CF_FALLBACK_FILE : CF_SECURE_FILE;
+  if (fs.existsSync(other)) {
+    try {
+      fs.unlinkSync(other);
+    } catch {
+      /* best effort */
+    }
+  }
+  return target;
+}
+
+function cfState() {
+  const state = loadState();
+  if (!state.cloudflare) {
+    state.cloudflare = { configuredAt: null, account: null, lastVerifiedAt: null, lastError: null, tunnels: [] };
+  }
+  if (!Array.isArray(state.cloudflare.tunnels)) state.cloudflare.tunnels = [];
+  return state;
+}
+
+/**
+ * Call the Cloudflare API. `fetch` with an AbortController gives us a hard
+ * timeout; the token only ever appears in the Authorization header.
+ */
+async function cfFetch(token, endpointPath, { method = 'GET', body } = {}) {
+  const url = `${CF_API}${endpointPath}`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), CF_TIMEOUT_MS);
+  try {
+    const response = await fetch(url, {
+      method,
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json'
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: controller.signal
+    });
+    let payload = null;
+    try {
+      payload = await response.json();
+    } catch {
+      payload = null;
+    }
+    if (!response.ok || (payload && payload.success === false)) {
+      return {
+        ok: false,
+        status: response.status,
+        error: describeApiErrors(payload?.errors, explainHttpStatus(response.status)),
+        errors: payload?.errors || [],
+        result: payload?.result ?? null,
+        resultInfo: payload?.result_info ?? null
+      };
+    }
+    return { ok: true, status: response.status, result: payload?.result ?? null, resultInfo: payload?.result_info ?? null };
+  } catch (err) {
+    const aborted = err?.name === 'AbortError';
+    return {
+      ok: false,
+      status: 0,
+      error: aborted
+        ? `Cloudflare did not answer within ${Math.round(CF_TIMEOUT_MS / 1000)}s — check outbound HTTPS from this server (NAT/LXD boxes still need egress).`
+        : `Could not reach api.cloudflare.com: ${err?.message || err}. A NAT/LXD container needs outbound HTTPS access.`
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Zones visible to the token; cached in state for the panel's pickers. */
+async function cfListZones(token) {
+  const res = await cfFetch(token, '/zones?per_page=50&page=1');
+  if (!res.ok) return res;
+  const zones = sortZones((Array.isArray(res.result) ? res.result : []).map(normalizeZone).filter(Boolean));
+  return { ok: true, zones, resultInfo: res.resultInfo };
+}
+
+async function cfAccounts(token) {
+  const res = await cfFetch(token, '/accounts?per_page=50');
+  if (!res.ok) return res;
+  const accounts = (Array.isArray(res.result) ? res.result : []).map(normalizeAccount).filter(Boolean);
+  return { ok: true, accounts };
+}
+
+/** Everything the UI needs to know about the token + its reach. */
+async function cfStatusPayload() {
+  const state = cfState();
+  const stored = readCfToken();
+  const tools = cfTools();
+  if (!stored.token) {
+    return {
+      connected: false,
+      tokenMask: null,
+      tokenPath: null,
+      scopes: TOKEN_SCOPES,
+      tools,
+      account: null,
+      zones: [],
+      tunnels: [],
+      local: mergeLocalState({ tunnels: [], local: tools }),
+      tunnelsConfigured: state.cloudflare.tunnels
+    };
+  }
+  const [zones, accounts] = await Promise.all([cfListZones(stored.token), cfAccounts(stored.token)]);
+  return {
+    connected: true,
+    tokenMask: maskToken(stored.token),
+    tokenPath: stored.path,
+    scopes: TOKEN_SCOPES,
+    tools,
+    verified: zones.ok,
+    verifyError: zones.ok ? null : zones.error,
+    account: accounts.ok ? accounts.accounts[0] || null : state.cloudflare.account || null,
+    accounts: accounts.ok ? accounts.accounts : [],
+    zones: zones.ok ? zones.zones : [],
+    tunnels: state.cloudflare.tunnels,
+    local: mergeLocalState({ tunnels: [], local: tools }),
+    tunnelsConfigured: state.cloudflare.tunnels
+  };
+}
+
+/** Can the API create files in this directory (or its nearest existing parent)? */
+function dirWritable(target) {
+  let dir = target;
+  for (let i = 0; i < 6 && dir !== path.dirname(dir); i += 1) {
+    try {
+      if (fs.existsSync(dir)) {
+        fs.accessSync(dir, fs.constants.W_OK);
+        return true;
+      }
+    } catch {
+      return false;
+    }
+    dir = path.dirname(dir);
+  }
+  return false;
+}
+
+/** cloudflared presence + systemd state, without ever failing. */
+function cfTools() {
+  const version = tryRun(CLOUDFLARED_BIN, ['--version']);
+  const binary = version.ok;
+  const serviceActive = tryRun('systemctl', ['is-active', '--quiet', 'cloudflared']).ok;
+  return {
+    cloudflared: binary,
+    version: binary ? parseCloudflaredVersion(version.out) : null,
+    serviceActive,
+    serviceUnit: binary ? 'cloudflared' : null,
+    install: binary ? null : cloudflaredInstallHint(),
+    // Root can always write; a deployment may also chown /etc/cloudflared to the
+    // API user, which we detect rather than assume.
+    canWrite: (typeof process.getuid === 'function' && process.getuid() === 0) || dirWritable(CLOUDFLARED_DIR)
+  };
+}
+
+/* ─────────────────────────── token connect / verify ─────────────────────────── */
+
+app.get('/api/cloudflare', requireAuth, async (_req, res) => {
+  try {
+    res.json(await cfStatusPayload());
+  } catch (err) {
+    res.status(500).json({ error: `Could not read Cloudflare state: ${err.message}` });
+  }
+});
+
+app.post('/api/cloudflare/token', requireAuth, async (req, res) => {
+  const check = validateApiToken(req.body?.token);
+  if (!check.ok) return res.status(400).json({ error: check.error, field: 'token' });
+
+  // Verify before storing: an unverified token is worse than no token.
+  const verify = await cfFetch(check.token, '/user/tokens/verify');
+  if (!verify.ok) {
+    return res.status(verify.status === 401 || verify.status === 403 ? 400 : 502).json({
+      error: verify.error,
+      field: 'token',
+      hints: verify.status === 403 ? ['Edit the token in Cloudflare → My Profile → API Tokens and add Zone:Read + DNS:Edit.'] : undefined
+    });
+  }
+  const tokenStatus = verify.result?.status || 'active';
+  if (String(tokenStatus).toLowerCase() !== 'active') {
+    return res.status(400).json({ error: `Cloudflare reports this token as "${tokenStatus}" — create an active token.`, field: 'token' });
+  }
+
+  const zones = await cfListZones(check.token);
+  const accounts = await cfAccounts(check.token);
+
+  let savedTo;
+  try {
+    savedTo = writeCfToken(check.token);
+  } catch (err) {
+    return res.status(500).json({ error: `The token is valid but could not be stored: ${err.message}` });
+  }
+
+  const state = cfState();
+  state.cloudflare.account = accounts.ok ? accounts.accounts[0] || null : null;
+  state.cloudflare.configuredAt = state.cloudflare.configuredAt || new Date().toISOString();
+  state.cloudflare.lastVerifiedAt = new Date().toISOString();
+  state.cloudflare.lastError = zones.ok ? null : zones.error;
+  saveState(state);
+
+  res.json({
+    ok: true,
+    tokenMask: maskToken(check.token),
+    tokenPath: savedTo,
+    account: state.cloudflare.account,
+    zoneCount: zones.ok ? zones.zones.length : 0,
+    zones: zones.ok ? zones.zones : [],
+    warning: zones.ok ? undefined : `Token verified, but listing zones failed: ${zones.error}`,
+    scopes: TOKEN_SCOPES
+  });
+});
+
+app.post('/api/cloudflare/verify', requireAuth, async (_req, res) => {
+  const stored = readCfToken();
+  if (!stored.token) return res.status(400).json({ error: 'No Cloudflare token is configured yet' });
+  const [verify, zones] = await Promise.all([cfFetch(stored.token, '/user/tokens/verify'), cfListZones(stored.token)]);
+  const state = cfState();
+  state.cloudflare.lastVerifiedAt = new Date().toISOString();
+  state.cloudflare.lastError = verify.ok ? null : verify.error;
+  saveState(state);
+  if (!verify.ok) {
+    return res.status(502).json({ ok: false, error: verify.error, tokenMask: maskToken(stored.token) });
+  }
+  res.json({
+    ok: true,
+    status: verify.result?.status || 'active',
+    tokenMask: maskToken(stored.token),
+    zones: zones.ok ? zones.zones : [],
+    zoneError: zones.ok ? undefined : zones.error
+  });
+});
+
+app.delete('/api/cloudflare/token', requireAuth, (req, res) => {
+  let removed = 0;
+  for (const file of [CF_SECURE_FILE, CF_FALLBACK_FILE]) {
+    try {
+      if (fs.existsSync(file)) {
+        fs.unlinkSync(file);
+        removed += 1;
+      }
+    } catch {
+      /* already gone */
+    }
+  }
+  const state = cfState();
+  state.cloudflare.account = null;
+  state.cloudflare.lastError = null;
+  saveState(state);
+  res.json({ ok: true, removed, note: 'Zones and tunnels on Cloudflare itself were not changed.' });
+});
+
+/* ─────────────────────────── zones ─────────────────────────── */
+
+app.get('/api/cloudflare/zones', requireAuth, async (_req, res) => {
+  const stored = readCfToken();
+  if (!stored.token) return res.status(400).json({ error: 'Connect a Cloudflare API token first' });
+  const zones = await cfListZones(stored.token);
+  if (!zones.ok) return res.status(502).json({ error: zones.error });
+  res.json({ zones: zones.zones, total: zones.resultInfo?.total_count ?? zones.zones.length, tokenMask: maskToken(stored.token) });
+});
+
+app.get('/api/cloudflare/zones/:zoneId/records', requireAuth, async (req, res) => {
+  const stored = readCfToken();
+  if (!stored.token) return res.status(400).json({ error: 'Connect a Cloudflare API token first' });
+  const zoneId = String(req.params.zoneId || '');
+  if (!/^[0-9a-f]{32}$/i.test(zoneId)) return res.status(400).json({ error: 'Invalid zone id' });
+
+  const perPage = Math.min(Math.max(Number(req.query.perPage) || 100, 1), 100);
+  const type = String(req.query.type || '').toUpperCase();
+  const name = String(req.query.name || '').trim();
+  let endpoint = `/zones/${zoneId}/dns_records?per_page=${perPage}&page=${Math.max(Number(req.query.page) || 1, 1)}`;
+  if (DNS_TYPES.includes(type)) endpoint += `&type=${type}`;
+  if (name) endpoint += `&name=${encodeURIComponent(name.toLowerCase())}`;
+
+  const records = await cfFetch(stored.token, endpoint);
+  if (!records.ok) return res.status(502).json({ error: records.error });
+
+  const list = sortDnsRecords((Array.isArray(records.result) ? records.result : []).map(normalizeDnsRecord).filter(Boolean));
+  res.json({
+    zoneId,
+    records: list,
+    total: records.resultInfo?.total_count ?? list.length,
+    proxied: list.filter((r) => r.proxied).length,
+    proxiable: list.filter((r) => r.proxiable).length
+  });
+});
+
+app.post('/api/cloudflare/zones/:zoneId/records', requireAuth, async (req, res) => {
+  const stored = readCfToken();
+  if (!stored.token) return res.status(400).json({ error: 'Connect a Cloudflare API token first' });
+  const zoneId = String(req.params.zoneId || '');
+  if (!/^[0-9a-f]{32}$/i.test(zoneId)) return res.status(400).json({ error: 'Invalid zone id' });
+
+  const built = buildDnsRecord(req.body || {});
+  if (!built.ok) return res.status(400).json({ error: built.error, field: built.field });
+
+  const created = await cfFetch(stored.token, `/zones/${zoneId}/dns_records`, { method: 'POST', body: built.payload });
+  if (!created.ok) return res.status(502).json({ error: created.error, payload: built.payload });
+  res.status(201).json({ ok: true, record: normalizeDnsRecord(created.result), payload: built.payload });
+});
+
+app.post('/api/cloudflare/zones/:zoneId/records/:recordId/proxy', requireAuth, async (req, res) => {
+  const stored = readCfToken();
+  if (!stored.token) return res.status(400).json({ error: 'Connect a Cloudflare API token first' });
+  const zoneId = String(req.params.zoneId || '');
+  const recordId = String(req.params.recordId || '');
+  if (!/^[0-9a-f]{32}$/i.test(zoneId) || !/^[0-9a-f]{32}$/i.test(recordId)) {
+    return res.status(400).json({ error: 'Invalid zone or record id' });
+  }
+  if (typeof req.body?.proxied !== 'boolean') {
+    return res.status(400).json({ error: 'Send { "proxied": true } or { "proxied": false }', field: 'proxied' });
+  }
+
+  // Read the record first: the proxy gate depends on its type and content.
+  const current = await cfFetch(stored.token, `/zones/${zoneId}/dns_records/${recordId}`);
+  if (!current.ok) return res.status(502).json({ error: current.error });
+  const record = normalizeDnsRecord(current.result);
+  if (!record) return res.status(502).json({ error: 'Cloudflare returned an unexpected record payload' });
+
+  const gate = canToggleProxy(record);
+  const patch = buildProxyPatch(record, req.body.proxied);
+  if (!patch.ok) {
+    return res.status(400).json({ error: patch.error || gate.error, record });
+  }
+
+  const updated = await cfFetch(stored.token, `/zones/${zoneId}/dns_records/${recordId}`, { method: 'PATCH', body: patch.payload });
+  if (!updated.ok) return res.status(502).json({ error: updated.error });
+
+  const after = normalizeDnsRecord(updated.result) || { ...record, proxied: patch.to };
+  const state = cfState();
+  state.cloudflare.lastVerifiedAt = new Date().toISOString();
+  saveState(state);
+  res.json({
+    ok: true,
+    record: after,
+    from: describeProxyState(patch.from),
+    to: describeProxyState(patch.to),
+    note: patch.to
+      ? 'Cloudflare now proxies this record — TLS is terminated at the edge and your origin sees Cloudflare IPs.'
+      : 'DNS-only: browsers connect straight to the origin, so the origin needs its own certificate.'
+  });
+});
+
+app.delete('/api/cloudflare/zones/:zoneId/records/:recordId', requireAuth, async (req, res) => {
+  const stored = readCfToken();
+  if (!stored.token) return res.status(400).json({ error: 'Connect a Cloudflare API token first' });
+  const zoneId = String(req.params.zoneId || '');
+  const recordId = String(req.params.recordId || '');
+  if (!/^[0-9a-f]{32}$/i.test(zoneId) || !/^[0-9a-f]{32}$/i.test(recordId)) {
+    return res.status(400).json({ error: 'Invalid zone or record id' });
+  }
+  const current = await cfFetch(stored.token, `/zones/${zoneId}/dns_records/${recordId}`);
+  if (!current.ok) return res.status(502).json({ error: current.error });
+  const record = normalizeDnsRecord(current.result);
+  if (record && isTunnelRecord(record)) {
+    return res.status(409).json({
+      error: 'This record routes a Cloudflare Tunnel — delete the tunnel instead so cloudflared and DNS stay in sync.',
+      code: 'TUNNEL_RECORD',
+      record
+    });
+  }
+  const removed = await cfFetch(stored.token, `/zones/${zoneId}/dns_records/${recordId}`, { method: 'DELETE' });
+  if (!removed.ok) return res.status(502).json({ error: removed.error });
+  res.json({ ok: true, note: 'DNS record deleted. The record may stay in resolver caches until its TTL expires.' });
+});
+
+/* ─────────────────────────── tunnels ─────────────────────────── */
+
+app.get('/api/cloudflare/tunnels', requireAuth, async (_req, res) => {
+  const stored = readCfToken();
+  const tools = cfTools();
+  const state = cfState();
+  if (!stored.token) {
+    return res.json({ tunnels: [], configured: state.cloudflare.tunnels, local: mergeLocalState({ tunnels: [], local: tools }) });
+  }
+  const accounts = await cfAccounts(stored.token);
+  if (!accounts.ok || !accounts.accounts.length) {
+    return res.status(502).json({
+      error: accounts.ok ? 'The token cannot see any Cloudflare account, so tunnels cannot be listed.' : accounts.error,
+      local: mergeLocalState({ tunnels: [], local: tools }),
+      configured: state.cloudflare.tunnels
+    });
+  }
+  const accountId = accounts.accounts[0].id;
+  const listed = await cfFetch(stored.token, `/accounts/${accountId}/cfd_tunnel?is_deleted=false&per_page=50`);
+  if (!listed.ok) return res.status(502).json({ error: listed.error, accountId });
+  const tunnels = (Array.isArray(listed.result) ? listed.result : []).map(normalizeTunnel).filter(Boolean);
+  res.json({
+    accountId,
+    account: accounts.accounts[0],
+    tunnels,
+    configured: state.cloudflare.tunnels,
+    local: mergeLocalState({ tunnels, local: tools }),
+    tools
+  });
+});
+
+app.post('/api/cloudflare/tunnels', requireAuth, async (req, res) => {
+  const stored = readCfToken();
+  if (!stored.token) return res.status(400).json({ error: 'Connect a Cloudflare API token first' });
+
+  const request = validateTunnelRequest(req.body || {});
+  if (!request.ok) return res.status(400).json({ error: request.error, field: request.field });
+
+  const zones = await cfListZones(stored.token);
+  if (!zones.ok) return res.status(502).json({ error: zones.error });
+  const zoneMatch = pickZone(request.hostname, zones.zones);
+  if (!zoneMatch.ok) return res.status(400).json({ error: zoneMatch.error, field: 'hostname', zones: zones.zones });
+
+  const accounts = await cfAccounts(stored.token);
+  if (!accounts.ok || !accounts.accounts.length) {
+    return res.status(502).json({ error: accounts.ok ? 'The token cannot see a Cloudflare account' : accounts.error });
+  }
+  const accountId = accounts.accounts[0].id;
+
+  // 1. create the tunnel
+  const secret = crypto.randomBytes(32).toString('base64');
+  const created = await cfFetch(stored.token, `/accounts/${accountId}/cfd_tunnel`, {
+    method: 'POST',
+    body: { name: request.name, tunnel_secret: secret, config_src: 'local' }
+  });
+  if (!created.ok) return res.status(502).json({ error: `Tunnel creation failed: ${created.error}` });
+  const tunnel = normalizeTunnel(created.result);
+  if (!tunnel) return res.status(502).json({ error: 'Cloudflare created a tunnel but returned no id' });
+
+  const steps = [`cloudflare: tunnel ${tunnel.name} (${tunnel.id}) created in account ${accountId}`];
+
+  // 2. point the hostname at it (proxied CNAME)
+  const dns = tunnelDnsRecord({ tunnelId: tunnel.id, hostname: request.hostname });
+  if (!dns.ok) return res.status(400).json({ error: dns.error });
+  const record = await cfFetch(stored.token, `/zones/${zoneMatch.zone.id}/dns_records`, { method: 'POST', body: dns.payload });
+  if (!record.ok) {
+    // Roll the tunnel back so a half-created state is not left behind.
+    await cfFetch(stored.token, `/accounts/${accountId}/cfd_tunnel/${tunnel.id}`, { method: 'DELETE' });
+    return res.status(502).json({
+      error: `Tunnel created, but the DNS record for ${request.hostname} failed, so the tunnel was removed again: ${record.error}`,
+      hints: ['Check that a record with this name does not already exist in the zone.']
+    });
+  }
+  steps.push(`dns: ${request.hostname} → ${dns.payload.content} (proxied)`);
+
+  const recordId = record.result?.id ? String(record.result.id) : null;
+  const paths = tunnelPaths(tunnel.name, { etcDir: CLOUDFLARED_DIR, tunnelId: tunnel.id });
+  if (!paths.ok) return res.status(400).json({ error: paths.error });
+
+  const config = renderTunnelConfig({
+    tunnelId: tunnel.id,
+    credentialsFile: paths.credentialsPath,
+    hostname: request.hostname,
+    service: request.service
+  });
+  if (!config.ok) return res.status(400).json({ error: config.error });
+
+  const credentials = credentialsFromToken(
+    Buffer.from(JSON.stringify({ a: accountId, t: tunnel.id, s: secret }), 'utf8').toString('base64')
+  );
+
+  // 3. write config + credentials + systemd unit (only if we can, and only if
+  //    cloudflared is installed — otherwise we keep the plan for the UI to copy)
+  const tools = cfTools();
+  const local = { written: false, reason: null, files: [], unitInstalled: false };
+  if (!tools.cloudflared) {
+    local.reason = 'cloudflared is not installed on this server — the tunnel is routed at Cloudflare, but nothing serves it yet.';
+  } else if (!tools.canWrite) {
+    local.reason = `The API cannot write to ${CLOUDFLARED_DIR} — run the API as root, or chown that directory to the API user.`;
+  } else {
+    try {
+      fs.mkdirSync(CLOUDFLARED_DIR, { recursive: true, mode: 0o700 });
+      fs.writeFileSync(paths.credentialsPath, `${JSON.stringify(credentials.file, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
+      fs.chmodSync(paths.credentialsPath, 0o600);
+      fs.writeFileSync(paths.configPath, config.yaml, { encoding: 'utf8', mode: 0o644 });
+      local.files = [paths.configPath, paths.credentialsPath];
+      steps.push(`local: wrote ${paths.configPath} and its credentials file (0600)`);
+
+      // The systemd unit is optional: without write access to /etc/systemd the
+      // tunnel still works, it just will not survive a reboot until the unit is
+      // installed — so report that honestly instead of failing the request.
+      const unit = renderTunnelUnit({
+        name: tunnel.name,
+        configPath: paths.configPath,
+        binary: CLOUDFLARED_BIN === 'cloudflared' ? '/usr/bin/cloudflared' : CLOUDFLARED_BIN
+      });
+      if (unit.ok && dirWritable(path.dirname(paths.unitPath))) {
+        fs.writeFileSync(paths.unitPath, unit.unit, { encoding: 'utf8', mode: 0o644 });
+        local.files.push(paths.unitPath);
+        local.unitInstalled = true;
+        tryRun('systemctl', ['daemon-reload']);
+        const started = tryRun('systemctl', ['enable', '--now', unit.unitName]);
+        if (started.ok) {
+          steps.push(`systemd: enabled and started ${unit.unitName}`);
+        } else {
+          local.reason = `Config and unit written, but systemd could not start ${unit.unitName}: ${started.err}`;
+          steps.push(`systemd: ${local.reason}`);
+        }
+      } else {
+        local.reason = `Config and credentials written. The systemd unit was not installed (${path.dirname(paths.unitPath)} is not writable by the API), so the tunnel will not restart after a reboot until you add it.`;
+        steps.push(`systemd: skipped — ${path.dirname(paths.unitPath)} not writable`);
+      }
+      local.written = true;
+    } catch (err) {
+      local.written = false;
+      local.reason = `Could not write the tunnel config: ${err.message}`;
+    }
+  }
+  if (!local.written) {
+    steps.push(`local: skipped — ${local.reason}`);
+  }
+
+  const state = cfState();
+  state.cloudflare.lastVerifiedAt = new Date().toISOString();
+  state.cloudflare.tunnels = [
+    ...state.cloudflare.tunnels.filter((t) => t.id !== tunnel.id),
+    {
+      id: tunnel.id,
+      name: tunnel.name,
+      accountId,
+      hostname: request.hostname,
+      zoneId: zoneMatch.zone.id,
+      zoneName: zoneMatch.zone.name,
+      service: request.service,
+      recordId,
+      configPath: paths.configPath,
+      credentialsPath: paths.credentialsPath,
+      unitName: paths.unitName,
+      configYaml: config.yaml,
+      createdAt: new Date().toISOString()
+    }
+  ];
+  saveState(state);
+
+  res.status(201).json({
+    ok: true,
+    tunnel: { ...tunnel, hostname: request.hostname, service: request.service },
+    dns: { hostname: request.hostname, recordId, target: dns.payload.content },
+    steps,
+    local,
+    config: config.yaml,
+    tools,
+    commands: local.unitInstalled
+      ? [`sudo systemctl status ${paths.unitName}`, `sudo journalctl -u ${paths.unitName} -n 50`]
+      : local.written
+        ? [`${CLOUDFLARED_BIN} tunnel --config ${paths.configPath} run`, `sudo systemctl status cloudflared`]
+        : [cloudflaredInstallHint().commands[0], 'sudo dpkg -i /tmp/cloudflared.deb'],
+    note: 'Cloudflare routes the hostname as soon as cloudflared is connected. Until then the DNS record exists but nothing answers.'
+  });
+});
+
+app.post('/api/cloudflare/tunnels/:tunnelId/route', requireAuth, async (req, res) => {
+  const stored = readCfToken();
+  if (!stored.token) return res.status(400).json({ error: 'Connect a Cloudflare API token first' });
+  const tunnelId = String(req.params.tunnelId || '');
+  if (!isTunnelId(tunnelId)) return res.status(400).json({ error: 'Invalid tunnel id' });
+
+  const request = validateTunnelRequest({ ...(req.body || {}), name: (req.body?.name || 'route'), hostname: req.body?.hostname, service: req.body?.service });
+  if (!request.ok) return res.status(400).json({ error: request.error, field: request.field });
+
+  const zones = await cfListZones(stored.token);
+  if (!zones.ok) return res.status(502).json({ error: zones.error });
+  const zoneMatch = pickZone(request.hostname, zones.zones);
+  if (!zoneMatch.ok) return res.status(400).json({ error: zoneMatch.error, field: 'hostname' });
+
+  const dns = tunnelDnsRecord({ tunnelId, hostname: request.hostname });
+  if (!dns.ok) return res.status(400).json({ error: dns.error });
+  const record = await cfFetch(stored.token, `/zones/${zoneMatch.zone.id}/dns_records`, { method: 'POST', body: dns.payload });
+  if (!record.ok) return res.status(502).json({ error: record.error });
+
+  const state = cfState();
+  const known = state.cloudflare.tunnels.find((t) => t.id === tunnelId);
+  if (known) {
+    const config = renderTunnelConfig({
+      tunnelId,
+      credentialsFile: known.credentialsPath,
+      hostname: known.hostname,
+      service: known.service,
+      extraRoutes: [{ hostname: request.hostname, service: request.service }]
+    });
+    if (config.ok) {
+      known.configYaml = config.yaml;
+      known.extraRoutes = [...(known.extraRoutes || []), { hostname: request.hostname, service: request.service }];
+      if (known.configPath && cfTools().canWrite) {
+        try {
+          fs.writeFileSync(known.configPath, config.yaml, { encoding: 'utf8', mode: 0o644 });
+          tryRun('systemctl', ['restart', known.unitName]);
+        } catch {
+          /* the DNS route exists either way; the UI shows the config to paste */
+        }
+      }
+    }
+  }
+  saveState(state);
+  res.status(201).json({
+    ok: true,
+    hostname: request.hostname,
+    service: request.service,
+    record: normalizeDnsRecord(record.result),
+    note: 'Route added. cloudflared picks up a new ingress rule after a restart.'
+  });
+});
+
+app.delete('/api/cloudflare/tunnels/:tunnelId', requireAuth, async (req, res) => {
+  const stored = readCfToken();
+  if (!stored.token) return res.status(400).json({ error: 'Connect a Cloudflare API token first' });
+  const tunnelId = String(req.params.tunnelId || '');
+  if (!isTunnelId(tunnelId)) return res.status(400).json({ error: 'Invalid tunnel id' });
+
+  const state = cfState();
+  const known = state.cloudflare.tunnels.find((t) => t.id === tunnelId);
+  const steps = [];
+
+  // Stop the local unit first so cloudflared stops reconnecting.
+  if (known?.unitName && cfTools().cloudflared) {
+    tryRun('systemctl', ['disable', '--now', known.unitName]);
+    steps.push(`systemd: stopped ${known.unitName}`);
+  }
+
+  // Remove the DNS route we created (only if it really points at this tunnel).
+  if (known?.zoneId && known?.recordId) {
+    const current = await cfFetch(stored.token, `/zones/${known.zoneId}/dns_records/${known.recordId}`);
+    if (current.ok && isTunnelRecord(normalizeDnsRecord(current.result), tunnelId)) {
+      const removed = await cfFetch(stored.token, `/zones/${known.zoneId}/dns_records/${known.recordId}`, { method: 'DELETE' });
+      steps.push(removed.ok ? `dns: removed ${known.hostname}` : `dns: could not remove ${known.hostname} — ${removed.error}`);
+    }
+  }
+
+  const accounts = await cfAccounts(stored.token);
+  const accountId = known?.accountId || (accounts.ok ? accounts.accounts[0]?.id : null);
+  if (!accountId) return res.status(502).json({ error: 'Could not determine the Cloudflare account for this tunnel' });
+
+  const removed = await cfFetch(stored.token, `/accounts/${accountId}/cfd_tunnel/${tunnelId}`, { method: 'DELETE' });
+  if (!removed.ok) return res.status(502).json({ error: removed.error, steps });
+  steps.push(`cloudflare: tunnel ${tunnelId} deleted`);
+
+  if (known) {
+    for (const file of [known.configPath, known.credentialsPath, known.unitPath]) {
+      if (!file) continue;
+      try {
+        if (fs.existsSync(file)) {
+          fs.unlinkSync(file);
+          steps.push(`local: removed ${file}`);
+        }
+      } catch {
+        /* leave it; harmless without the tunnel */
+      }
+    }
+  }
+
+  state.cloudflare.tunnels = state.cloudflare.tunnels.filter((t) => t.id !== tunnelId);
+  saveState(state);
+  res.json({ ok: true, steps, note: 'The tunnel is gone. Any other DNS records you created by hand were left untouched.' });
+});
+
+app.post('/api/cloudflare/tunnels/:tunnelId/restart', requireAuth, (req, res) => {
+  const tunnelId = String(req.params.tunnelId || '');
+  if (!isTunnelId(tunnelId)) return res.status(400).json({ error: 'Invalid tunnel id' });
+  if (!cfTools().cloudflared) {
+    return res.status(400).json({
+      error: 'cloudflared is not installed on this server',
+      hints: cloudflaredInstallHint().commands
+    });
+  }
+  const known = cfState().cloudflare.tunnels.find((t) => t.id === tunnelId);
+  if (!known?.unitName) {
+    return res.status(400).json({ error: 'This tunnel was not created by Horeki, so the panel does not know its systemd unit.' });
+  }
+  const result = tryRun('systemctl', ['restart', known.unitName]);
+  if (!result.ok) return res.status(500).json({ error: `systemctl restart ${known.unitName} failed: ${result.err}` });
+  res.json({ ok: true, unit: known.unitName, status: tryRun('systemctl', ['is-active', known.unitName]).out || 'unknown' });
+});
+
+/** Hostnames the panel already hosts — quick picks for tunnel/record forms. */
+app.get('/api/cloudflare/hints', requireAuth, (_req, res) => {
+  const state = loadState();
+  const domains = trackedDomains(state);
+  const tools = cfTools();
+  res.json({
+    domains,
+    services: [
+      { label: 'Horeki panel (this API)', value: `http://127.0.0.1:${PORT}` },
+      { label: 'Panel through nginx', value: 'http://127.0.0.1:80' },
+      { label: 'Local HTTPS', value: 'https://127.0.0.1:443' }
+    ],
+    tools,
+    install: tools.cloudflared ? null : cloudflaredInstallHint(),
+    proxyableTypes: PROXYABLE_TYPES,
+    dnsTypes: DNS_TYPES,
+    scopes: TOKEN_SCOPES,
+    examples: {
+      ssh: 'Cloudflare Tunnel can also reach sshd, but this panel only exposes HTTP(S) services.',
+      nat: 'On a NAT/LXD box without a public IP, a tunnel gives you a public hostname without port forwarding.'
+    }
+  });
+});
+
+/* ─────────────────────────── community catalog ─────────────────────────── */
+
+/**
+ * Community Installer catalog. Each entry runs install/host commands as argv
+ * arrays (never a shell string), records its status in state.community and
+ * reports the real exit codes. Nothing here is simulated.
+ */
+/** Is the tool already on this box? Reads the verify command, never guesses. */
+function communityDetect(entry) {
+  const binary = entry.verify ? entry.verify.cmd : entry.steps?.[0]?.cmd;
+  const present = binary ? tryRun('which', [binary]).ok : false;
+  const verify = entry.verify ? tryRun(entry.verify.cmd, entry.verify.args) : { ok: false, out: '', err: '' };
+  return {
+    binary,
+    present,
+    verified: verify.ok,
+    output: (verify.ok ? verify.out : verify.err || '').split('\n').filter(Boolean).slice(0, 3).join('\n')
+  };
+}
+
+/** Verified-installed map, used by planInstall() for dependency checks. */
+function communityInstalledMap() {
+  const map = {};
+  for (const entry of COMMUNITY_CATALOG) map[entry.id] = communityDetect(entry).verified;
+  return map;
+}
+
+/**
+ * Software page: real systemd state. The frontend sends a catalog key, never a
+ * unit name, so the API can only ever touch units in services.js.
+ */
+function serviceSnapshot() {
+  // A container often ships the systemctl binary without systemd as PID 1;
+  // /run/systemd/system only exists when systemd is actually running.
+  const hasBinary = fs.existsSync('/run/systemd/system') && tryRun('systemctl', ['--version']).ok;
+  const list = hasBinary
+    ? tryRun('systemctl', ['list-units', '--type=service', '--all', '--no-pager', '--no-legend', '--plain'])
+    : { ok: false, out: '', err: '' };
+  // `list-units` fails with "Failed to connect to bus" inside a container that
+  // ships systemd tools without running it — that is "unreachable", not "empty".
+  const systemd = hasBinary && list.ok;
+  const units = list.ok ? parseUnitList(list.out) : [];
+  const byName = new Map(units.map((unit) => [unit.unit, unit]));
+  const isRoot = typeof process.getuid === 'function' && process.getuid() === 0;
+
+  const services = SERVICE_KEYS.map((key) => {
+    const name = pickUnit(key, units);
+    const found = name ? byName.get(name) : null;
+    const state = systemd ? describeUnitState(found) : { status: 'unknown', label: 'systemd unavailable', tone: 'neutral' };
+    return {
+      key,
+      unit: systemd ? name ?? null : null,
+      candidates: unitsFor(key),
+      status: state.status,
+      label: state.label,
+      tone: state.tone,
+      subState: found?.subState ?? null,
+      description: found?.description ?? null,
+      controllable: systemd && Boolean(found) && isRoot
+    };
+  });
+  return { services, systemd };
+}
+
+app.get('/api/services', requireAuth, (_req, res) => {
+  const { services, systemd: systemctl } = serviceSnapshot();
+  const isRoot = typeof process.getuid === 'function' && process.getuid() === 0;
+  res.json({
+    services,
+    systemd: systemctl,
+    managed: services.filter((s) => s.unit && s.status !== 'not-installed').length,
+    running: services.filter((s) => s.status === 'running').length,
+    canControl: systemctl && isRoot,
+    note: systemctl
+      ? null
+      : "'systemctl' cannot reach a systemd bus on this host (a container without systemd as PID 1?) — service state cannot be read or changed here. The panel still runs; start services with your container supervisor."
+  });
+});
+
+app.post('/api/services/:key/:action', requireAuth, (req, res) => {
+  const key = String(req.params.key || '');
+  const action = String(req.params.action || '');
+  if (!isServiceKey(key)) return res.status(404).json({ error: `"${key}" is not a service this panel manages` });
+  if (!SERVICE_ACTIONS.includes(action)) {
+    return res.status(400).json({ error: `"${action}" is not supported — use ${SERVICE_ACTIONS.join(', ')}` });
+  }
+  if (typeof process.getuid === 'function' && process.getuid() !== 0) {
+    return res.status(403).json({
+      error: 'The Horeki API is not running as root, so it cannot change systemd units.',
+      hints: ['Run the API service as root (deploy/horeki-api.service already does).']
+    });
+  }
+  const snapshot = serviceSnapshot();
+  if (!snapshot.systemd) {
+    return res.status(409).json({
+      error: 'systemd is not reachable on this host — nothing was changed.',
+      hints: ['Start the service from the container supervisor, or run systemctl in a host shell.']
+    });
+  }
+
+  const current = snapshot.services.find((service) => service.key === key);
+  if (!current?.unit || current.status === 'not-installed') {
+    return res.status(404).json({ error: `${key} is not installed on this server — nothing to ${action}.` });
+  }
+
+  const command = buildServiceCommand(action, current.unit);
+  if (!command.ok) return res.status(400).json({ error: command.error });
+  const result = runCatalogStep({ cmd: command.cmd, args: command.args, timeout: 60_000 });
+  const after = serviceSnapshot().services.find((service) => service.key === key);
+  if (!result.ok) {
+    return res.status(500).json({
+      error: `systemctl ${action} ${current.unit}.service failed${result.exitCode === null ? '' : ` (exit ${result.exitCode})`}: ${(result.err || result.out || 'no output').split('\n').filter(Boolean).slice(-2).join(' ')}`,
+      command: [command.cmd, ...command.args].join(' '),
+      service: after
+    });
+  }
+  res.json({
+    ok: true,
+    action,
+    command: [command.cmd, ...command.args].join(' '),
+    output: (result.out || '').split('\n').filter(Boolean).slice(0, 5),
+    service: after,
+    note: `Ran \`${[command.cmd, ...command.args].join(' ')}\` on this server.`
+  });
+});
+
+app.get('/api/community', requireAuth, (_req, res) => {
+  const state = cfState();
+  const records = state.community || {};
+  const catalog = COMMUNITY_CATALOG.map((entry) => {
+    const detect = communityDetect(entry);
+    return {
+      ...publicCommunityEntry(entry, records[entry.id] || null),
+      installed: detect.verified,
+      present: detect.present,
+      detectOutput: detect.output
+    };
+  });
+  res.json({
+    catalog,
+    groups: groupCatalog(catalog),
+    summary: summarizeCatalog(catalog),
+    environment: {
+      root: typeof process.getuid === 'function' && process.getuid() === 0,
+      apt: tryRun('which', ['apt-get']).ok,
+      dpkg: tryRun('which', ['dpkg']).ok,
+      supported: tryRun('which', ['apt-get']).ok
+    }
+  });
+});
+
+function runCatalogStep(step, { timeout = 300_000 } = {}) {
+  const cmd = String(step.cmd || '');
+  const args = Array.isArray(step.args) ? step.args : [];
+  if (!cmd) return { ok: false, err: 'empty command', out: '', exitCode: null };
+  try {
+    const result = spawnSync(cmd, args, {
+      encoding: 'utf8',
+      timeout,
+      // pipe the environment so apt/dpkg behave in a non-TTY service context
+      env: { ...process.env, DEBIAN_FRONTEND: 'noninteractive', LC_ALL: 'C' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+      maxBuffer: 8 * 1024 * 1024
+    });
+    const out = `${result.stdout || ''}`.trim();
+    // A few apt/curl messages land on stderr; only treat real diagnostics as
+    // errors once the exit code says the step failed.
+    const errText = `${result.stderr || ''}`.trim();
+    if (result.error) {
+      const missing = result.error.code === 'ENOENT';
+      return {
+        ok: false,
+        out,
+        err: missing ? `${cmd}: command not found` : result.error.message,
+        exitCode: null,
+        missing
+      };
+    }
+    return { ok: result.status === 0, out, err: errText, exitCode: result.status };
+  } catch (err) {
+    return { ok: false, out: '', err: err.message, exitCode: null };
+  }
+}
+
+/** Write a catalog entry's files without a shell, with an explicit mode. */
+function writeCatalogFiles(entry) {
+  const written = [];
+  for (const file of entry.files || []) {
+    if (!file.path || !file.path.startsWith('/') || file.path.includes('..')) {
+      return { ok: false, error: `Refusing to write "${file.path}" — the path must be absolute and cannot contain ".."` };
+    }
+    try {
+      fs.mkdirSync(path.dirname(file.path), { recursive: true });
+      fs.writeFileSync(file.path, file.content ?? '', { encoding: 'utf8', mode: Number.parseInt(file.mode || '0644', 8) });
+      fs.chmodSync(file.path, Number.parseInt(file.mode || '0644', 8));
+      written.push(file.path);
+    } catch (err) {
+      return { ok: false, error: `Could not write ${file.path}: ${err.message}`, written };
+    }
+  }
+  return { ok: true, written };
+}
+
+app.post('/api/community/:id/install', requireAuth, async (req, res) => {
+  const id = String(req.params.id || '');
+  const entry = findCommunityApp(id);
+  if (!entry) return res.status(404).json({ error: `Unknown community app "${id}"` });
+
+  const state = cfState();
+  if (!state.community) state.community = {};
+
+  // Every precondition is decided by planInstall() — pure, unit tested, and it
+  // runs before anything on the system is touched.
+  const plan = planInstall(entry, {
+    isRoot: ensureRunningAsRoot().ok,
+    hasApt: tryRun('which', ['apt-get']).ok,
+    installed: communityInstalledMap(),
+    running: Object.fromEntries(Object.entries(state.community).map(([key, value]) => [key, value?.status === 'running']))
+  });
+  if (!plan.ok) return res.status(plan.status).json({ error: plan.error, code: plan.code, dependency: plan.dependency });
+
+  const startedAt = new Date().toISOString();
+  state.community[id] = { status: 'running', startedAt, steps: [] };
+  saveState(state);
+
+  const steps = [];
+  const recordStep = (line, tone = 'info') => {
+    const text = String(line || '').slice(0, 2000);
+    if (!text) return;
+    steps.push({ time: new Date().toISOString(), tone, line: text });
+  };
+  const finish = (payload, httpStatus = 200) => {
+    state.community[id] = {
+      status: payload.status,
+      startedAt,
+      finishedAt: new Date().toISOString(),
+      installedAt: payload.status === 'installed' ? new Date().toISOString() : state.community[id]?.installedAt || null,
+      exitCode: payload.exitCode ?? null,
+      lastError: payload.ok ? null : payload.error,
+      steps
+    };
+    saveState(state);
+    res.status(httpStatus).json({ ...payload, steps });
+  };
+
+  recordStep(`install ${entry.name} (${id}) as uid ${process.getuid?.() ?? 'n/a'}`);
+
+  // 1. packages
+  if (entry.packages?.length) {
+    recordStep(`apt-get install -y ${entry.packages.join(' ')}`);
+    const apt = runCatalogStep({ cmd: 'apt-get', args: ['install', '-y', ...entry.packages] });
+    (apt.out || apt.err || '').split('\n').slice(-8).forEach((line) => recordStep(line, apt.ok ? 'out' : 'error'));
+    if (!apt.ok) {
+      return finish(
+        {
+          ok: false,
+          status: 'failed',
+          exitCode: apt.exitCode,
+          error: `Package installation failed: ${(apt.err || apt.out || 'apt-get returned an error').split('\n').slice(-3).join(' ')}`,
+          hints: ['Run `sudo apt-get update` on the server and try again.', 'The full log is in /var/log/apt/term.log.']
+        },
+        500
+      );
+    }
+    recordStep('packages installed', 'ok');
+  }
+
+  // 2. files
+  if (entry.files?.length) {
+    const written = writeCatalogFiles(entry);
+    written.written?.forEach((file) => recordStep(`wrote ${file}`, 'out'));
+    if (!written.ok) return finish({ ok: false, status: 'failed', exitCode: 1, error: written.error }, 500);
+    recordStep(`${written.written.length} file(s) written`, 'ok');
+  }
+
+  // 3. commands
+  for (const step of entry.steps || []) {
+    const command = [step.cmd, ...(step.args || [])].join(' ');
+    recordStep(`${step.label}: ${command}`);
+    const result = runCatalogStep(step);
+    (result.ok ? result.out : `${result.err}\n${result.out}`)
+      .trim()
+      .split('\n')
+      .slice(0, 12)
+      .forEach((line) => line && recordStep(line, result.ok ? 'out' : 'error'));
+    if (!result.ok) {
+      const detail = (result.err || result.out || 'no output').split('\n').filter(Boolean).slice(-2).join(' ');
+      const hints = result.missing
+        ? [`"${step.cmd}" is not installed on this server — install it first or pick another app.`]
+        : step.cmd === 'apt-get' || step.cmd === 'dpkg'
+          ? ['A package step failed — see /var/log/apt/term.log on the server.']
+          : undefined;
+      return finish(
+        {
+          ok: false,
+          status: 'failed',
+          exitCode: result.exitCode,
+          failedStep: step.label,
+          error: `${step.label} failed${result.exitCode === null ? '' : ` (exit ${result.exitCode})`}: ${detail}`,
+          hints
+        },
+        500
+      );
+    }
+    recordStep(`${step.label} ok`, 'ok');
+  }
+
+  // 4. verify — the install is only "done" when the check passes
+  const detect = communityDetect(entry);
+  detect.output && detect.output.split('\n').forEach((line) => recordStep(line, 'out'));
+  if (entry.verify && !detect.verified) {
+    return finish(
+      {
+        ok: false,
+        status: 'failed',
+        exitCode: 2,
+        error: `Commands finished, but the check \`${[entry.verify.cmd, ...entry.verify.args].join(' ')}\` still fails.`,
+        output: detect.output,
+        hints: ['The commands ran without a fatal error but the binary is not usable yet — read the output above.']
+      },
+      500
+    );
+  }
+
+  recordStep(`verified with ${entry.verify ? [entry.verify.cmd, ...entry.verify.args].join(' ') : 'an existence check'}`, 'ok');
+  return finish(
+    {
+      ok: true,
+      status: 'installed',
+      exitCode: 0,
+      detected: detect,
+      followUp: entry.followUp || null,
+      note: 'Every command above ran on this server — nothing here is simulated.'
+    },
+    200
+  );
+});
+
+app.get('/api/community/:id', requireAuth, (req, res) => {
+  const entry = findCommunityApp(req.params.id);
+  if (!entry) return res.status(404).json({ error: 'Unknown community app' });
+  const record = cfState().community?.[entry.id] || null;
+  const detect = communityDetect(entry);
+  res.json({
+    app: { ...publicCommunityEntry(entry, record), installed: detect.verified, present: detect.present },
+    output: detect.output,
+    log: record?.steps || []
+  });
+});
+
+/** Forget the stored status of one app (does not uninstall anything). */
+app.delete('/api/community/:id', requireAuth, (req, res) => {
+  const id = String(req.params.id || '');
+  if (!findCommunityApp(id)) return res.status(404).json({ error: 'Unknown community app' });
+  const state = cfState();
+  if (state.community) delete state.community[id];
+  saveState(state);
+  res.json({ ok: true, note: 'Status cleared. Nothing was uninstalled — the app is still on disk if it was installed.' });
 });
 
 /**

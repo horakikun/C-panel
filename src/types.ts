@@ -11,6 +11,8 @@ export type Page =
   | "cron"
   | "logs"
   | "deploy"
+  | "cloudflare"
+  | "community"
   | "settings";
 
 export type DomainStatus = "active" | "provisioning" | "suspended";
@@ -280,4 +282,244 @@ export interface Prefs {
   billingAlerts: boolean;
   twoFactor: boolean;
   ipWhitelist: string[];
+}
+
+/* ── Cloudflare (CDN proxy + Tunnel) ── */
+
+export interface CloudflareScope {
+  scope: string;
+  permission: string;
+  why: string;
+}
+
+export interface CloudflareZone {
+  id: string;
+  name: string;
+  status: string;
+  paused: boolean;
+  type: string | null;
+  plan: string | null;
+  developmentMode: boolean;
+  nameServers: string[];
+  createdOn: string | null;
+  modifiedOn: string | null;
+}
+
+export interface CloudflareDnsRecord {
+  id: string;
+  zoneId: string | null;
+  zoneName: string | null;
+  name: string;
+  type: string;
+  content: string;
+  proxied: boolean;
+  proxiable: boolean;
+  ttl: number;
+  priority: number | null;
+  locked: boolean;
+  comments: string | null;
+  createdOn: string | null;
+  modifiedOn: string | null;
+}
+
+export interface ProxyState {
+  label: string;
+  tone: "accent" | "neutral";
+  detail: string;
+}
+
+export interface CloudflareTunnelConnection {
+  id: string | null;
+  coloName: string | null;
+  clientVersion: string | null;
+  openedAt: string | null;
+  originIp: string | null;
+}
+
+export interface CloudflareTunnel {
+  id: string;
+  name: string;
+  status: string;
+  createdAt: string | null;
+  connections: CloudflareTunnelConnection[];
+  health?: { healthy: boolean; tone: "ok" | "warn" | "bad" | "neutral"; label: string };
+  local?: { serviceActive: boolean; binary: boolean };
+  hostname?: string;
+  service?: string;
+}
+
+export interface CloudflaredInstallHint {
+  url: string;
+  commands: string[];
+  alt: string;
+}
+
+export interface CloudflareTools {
+  cloudflared: boolean;
+  version: string | null;
+  serviceActive: boolean;
+  serviceUnit: string | null;
+  install: CloudflaredInstallHint | null;
+  canWrite: boolean;
+}
+
+export interface LocalTunnelState {
+  binary: boolean;
+  binaryVersion: string | null;
+  serviceActive: boolean;
+  serviceUnit: string | null;
+  hint: string | null;
+  tunnels: CloudflareTunnel[];
+}
+
+export interface CloudflareConfiguredTunnel {
+  id: string;
+  name: string;
+  hostname: string;
+  service: string;
+  zoneName?: string;
+  configPath?: string;
+  unitName?: string;
+  createdAt?: string;
+}
+
+export interface CloudflareStatus {
+  connected: boolean;
+  tokenMask: string | null;
+  tokenPath: string | null;
+  scopes: CloudflareScope[];
+  tools: CloudflareTools;
+  verified?: boolean;
+  verifyError?: string | null;
+  account: { id: string; name: string; type: string | null } | null;
+  accounts?: { id: string; name: string; type: string | null }[];
+  zones: CloudflareZone[];
+  tunnels: CloudflareConfiguredTunnel[];
+  local: LocalTunnelState;
+  tunnelsConfigured: CloudflareConfiguredTunnel[];
+}
+
+export interface CloudflareDnsResponse {
+  zoneId: string;
+  records: CloudflareDnsRecord[];
+  total: number;
+  proxied: number;
+  proxiable: number;
+}
+
+export interface CloudflareTunnelRunResult {
+  ok: boolean;
+  error?: string;
+  steps?: string[];
+  hints?: string[];
+  local?: { written: boolean; reason: string | null; files: string[] };
+  tunnel?: CloudflareTunnel;
+  dns?: { hostname: string; recordId: string | null; target: string };
+  config?: string;
+  commands?: string[];
+  note?: string;
+}
+
+/* ── Community Installer ── */
+
+export interface CommunityStep {
+  label: string;
+  command: string;
+}
+
+export type CommunityStatus = "not-installed" | "running" | "installed" | "failed";
+
+export interface CommunityApp {
+  id: string;
+  name: string;
+  category: string;
+  description: string;
+  details: string;
+  requiresRoot: boolean;
+  packages: string[];
+  dependsOn: string[];
+  steps: CommunityStep[];
+  files: { path: string; mode: string }[];
+  verify: string | null;
+  followUp: string | null;
+  docs: string | null;
+  status: CommunityStatus;
+  installed?: boolean;
+  present?: boolean;
+  detectOutput?: string;
+  installedAt: string | null;
+  finishedAt: string | null;
+  lastError: string | null;
+  exitCode: number | null;
+}
+
+export interface CommunityLogLine {
+  time: string;
+  tone: string;
+  line: string;
+}
+
+export interface CommunityCatalogResponse {
+  catalog: CommunityApp[];
+  groups: { category: string; apps: CommunityApp[] }[];
+  summary: { total: number; installed: number; running: number; failed: number; available: number };
+  environment: { root: boolean; apt: boolean; dpkg: boolean; supported: boolean };
+}
+
+export interface CommunityInstallResult {
+  ok: boolean;
+  status: CommunityStatus;
+  exitCode?: number | null;
+  error?: string;
+  hints?: string[];
+  steps?: CommunityLogLine[];
+  failedStep?: string;
+  output?: string;
+  followUp?: string | null;
+  note?: string;
+  detected?: { binary: string; present: boolean; verified: boolean; output: string };
+}
+
+/** GET /api/dns/hostname — a real resolver lookup, not a simulated check. */
+export interface DnsCheckResult {
+  hostname: string;
+  status: "points-here" | "cloudflare" | "elsewhere" | "not-found" | "unknown";
+  message: string;
+  addresses: string[];
+  expected: string[];
+  lookupOk: boolean;
+  checkedAt: string;
+}
+
+/** GET /api/services — real systemd state for the Software page. */
+export type ServiceAction = "start" | "stop" | "restart";
+
+export interface ServiceState {
+  key: string;
+  unit: string | null;
+  candidates: string[];
+  status: "running" | "stopped" | "failed" | "masked" | "unknown" | "not-installed";
+  label: string;
+  tone: string;
+  subState: string | null;
+  description: string | null;
+  controllable: boolean;
+}
+
+export interface ServiceListResponse {
+  services: ServiceState[];
+  systemd: boolean;
+  managed: number;
+  running: number;
+  canControl: boolean;
+  note: string | null;
+}
+
+export interface ServiceActionResult {
+  ok: boolean;
+  action: ServiceAction;
+  command: string;
+  output: string[];
+  service?: ServiceState;
+  note: string;
 }

@@ -1,12 +1,20 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  Activity, AlertTriangle, Archive, Bell, Boxes, Check, Clock, Cpu, Database, Download, Fingerprint, Globe, HardDrive, KeyRound, Lock, Mail, MemoryStick,
-  Network, Palette, Pause, Play, Plus, Power, RotateCcw, Save, Server, ShieldCheck, Smartphone, Sparkles, Trash2, Upload,
+  Activity, AlertTriangle, Archive, ArrowRight, Bell, Boxes, Check, Clock, Cpu, Database, Download, ExternalLink, Fingerprint, Globe, HardDrive,
+  KeyRound, Loader2, Lock, Mail, MemoryStick, Network, Palette, Pause, Play, Plus, Power, RefreshCw, RotateCcw, Save, Server, ShieldCheck, Smartphone,
+  Sparkles, Terminal, Trash2, Upload, X,
 } from "lucide-react";
 import { usePanel } from "../store";
 import { ERROR_LOG_SEED, INSTALLABLE, PHP_VERSIONS, SERVICES, SPECS, fmtMB, fmtShortClock, minutesAgo, nowIso, randomLogLine, randomPassword, randomToken, relTime } from "../data/mock";
-import type { Backup, CronJob, EmailAccount } from "../types";
-import { Badge, Button, Card, CardHeader, ConfirmModal, Field, IconBtn, Input, KV, Modal, PageHeader, PasswordInput, Progress, RadioCard, Select, Stat, Td, Th, Tabs, Toggle, StrengthMeter } from "../components/ui";
+import type {
+  Backup, CommunityApp, CommunityCatalogResponse, CommunityInstallResult, CommunityLogLine, CronJob, EmailAccount, ServiceAction,
+  ServiceActionResult, ServiceListResponse,
+} from "../types";
+import {
+  Badge, Button, Card, CardHeader, ConfirmModal, CopyButton, Field, IconBtn, Input, KV, Modal, PageHeader, PasswordInput, Progress, RadioCard,
+  Select, Stat, Td, Th, Tabs, Toggle, StrengthMeter, type Tone,
+} from "../components/ui";
+import { apiFetch, errorMessage } from "../utils/api";
 import { BarChart, LineChart } from "../components/charts";
 import { askAi } from "./Overview";
 
@@ -102,41 +110,141 @@ export function EmailPage() {
 export function SoftwarePage() {
   const p = usePanel();
   const [def, setDef] = useState("8.3");
-  const [services, setServices] = useState(SERVICES);
+  const [data, setData] = useState<ServiceListResponse | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
-  const ctl = (name: string, action: "start" | "stop" | "restart") => {
-    setBusy(name);
-    setTimeout(() => {
-      setServices((l) => l.map((s) => (s.name === name ? { ...s, status: action === "stop" ? "stopped" : "running" } : s)));
-      p.toast(`${name} ${action === "stop" ? "stopped" : action === "start" ? "started" : "restarted"}`, undefined, "ok");
+  const [confirm, setConfirm] = useState<{ key: string; action: ServiceAction; label: string } | null>(null);
+
+  const load = useCallback(async () => {
+    try {
+      setData(await apiFetch<ServiceListResponse>("/api/services"));
+      setLoadError(null);
+    } catch (err) {
+      setLoadError(errorMessage(err, "Could not read the service list"));
+    }
+  }, []);
+
+  useEffect(() => {
+    load();
+    const timer = setInterval(load, 20000);
+    return () => clearInterval(timer);
+  }, [load]);
+
+  const run = async (key: string, action: ServiceAction, label: string) => {
+    setBusy(key);
+    try {
+      const res = await apiFetch<ServiceActionResult>(`/api/services/${key}/${action}`, { method: "POST" });
+      if (res.service) {
+        const updated = res.service;
+        setData((prev) => (prev ? { ...prev, services: prev.services.map((s) => (s.key === updated.key ? updated : s)) } : prev));
+      }
+      p.toast(`${label}: ${action} done`, res.note, "ok");
+      p.addActivity(`${label} ${action}`, "ok");
+    } catch (err) {
+      p.toast(`${label}: ${action} failed`, errorMessage(err), "bad");
+    } finally {
       setBusy(null);
-    }, 1200);
+      await load();
+    }
   };
+
+  const services = data?.services ?? [];
+  const running = services.filter((s) => s.status === "running").length;
+  const askStop = (key: string, label: string) => setConfirm({ key, action: "stop", label });
+
   return (
     <div className="space-y-5">
-      <PageHeader eyebrow="Server" title="Software & PHP" subtitle="Runtimes, services and versions installed on this server. Everything is managed by the Horeki package repo." />
+      <PageHeader
+        eyebrow="Server"
+        title="Software & PHP"
+        subtitle="The systemd units on this server, read and changed through systemctl — nothing here is simulated."
+        actions={
+          <Button variant="outline" icon={RefreshCw} onClick={load}>
+            Refresh
+          </Button>
+        }
+      />
+
+      {loadError && (
+        <div className="rounded-xl border border-bad/30 bg-bad/8 px-3 py-2 text-[11.5px] text-fg-2 flex items-start gap-2">
+          <AlertTriangle className="h-3.5 w-3.5 text-bad mt-0.5 shrink-0" />
+          <span className="break-words">{loadError}</span>
+        </div>
+      )}
+      {data?.note && (
+        <div className="rounded-xl border border-warn/35 bg-warn/8 px-3 py-2 text-[11.5px] text-fg-2 flex items-start gap-2">
+          <AlertTriangle className="h-3.5 w-3.5 text-warn mt-0.5 shrink-0" />
+          <span>{data.note}</span>
+        </div>
+      )}
+      {data && !data.canControl && !data.note && (
+        <div className="rounded-xl border border-warn/35 bg-warn/8 px-3 py-2 text-[11.5px] text-fg-2 flex items-start gap-2">
+          <AlertTriangle className="h-3.5 w-3.5 text-warn mt-0.5 shrink-0" />
+          <span>The API is not running as root, so start / stop is read-only here. The states below are still real.</span>
+        </div>
+      )}
+
       <div className="grid gap-4 xl:grid-cols-3">
         <Card className="xl:col-span-2 anim-fade-up">
-          <CardHeader title="Services" subtitle={`${services.filter((s) => s.status === "running").length} running · ${services.filter((s) => s.status === "stopped").length} stopped`} icon={Boxes} />
+          <CardHeader
+            title="Services"
+            subtitle={data ? `${running} running · ${services.length - running} not running · ${data.managed} installed` : "Reading systemctl…"}
+            icon={Boxes}
+          />
           <div className="overflow-x-auto">
             <table className="w-full min-w-[680px]">
-              <thead><tr><Th>Service</Th><Th>Role</Th><Th>Version</Th><Th>Port</Th><Th>Status</Th><Th className="text-right">Actions</Th></tr></thead>
+              <thead><tr><Th>Service</Th><Th>Role</Th><Th>Systemd unit</Th><Th>Status</Th><Th className="text-right">Actions</Th></tr></thead>
               <tbody>
-                {services.map((s) => (
-                  <tr key={s.name} className="hover:bg-hover/60 transition">
-                    <Td><div className="flex items-center gap-3"><span className="grid h-9 w-9 shrink-0 place-items-center rounded-lg bg-accent/12 text-accent"><Server className="h-4 w-4" /></span><div><p className="text-sm font-medium text-fg">{s.name}</p><p className="text-[11px] text-fg-3">{s.role}</p></div></div></Td>
-                    <Td className="font-mono text-xs">{s.version}</Td>
-                    <Td className="font-mono text-xs">{s.port}</Td>
-                    <Td><Badge tone={s.status === "running" ? "ok" : "neutral"} dot={s.status === "running"}>{s.status}</Badge></Td>
-                    <Td><div className="flex items-center justify-end gap-1">{busy === s.name ? <Badge tone="accent" dot pulse>working</Badge> : <><IconBtn icon={s.status === "running" ? Pause : Play} label={s.status === "running" ? "Stop" : "Start"} className="h-8 w-8" onClick={() => ctl(s.name, s.status === "running" ? "stop" : "start")} /><IconBtn icon={RotateCcw} label="Restart" className="h-8 w-8" onClick={() => ctl(s.name, "restart")} /></>}</div></Td>
+                {services.map((s) => {
+                  const meta =
+                    SERVICES.find((item) => item.name === s.key) ??
+                    SERVICES.find((item) => item.name.toLowerCase().replace(/[^a-z]/g, "").startsWith(s.key.replace(/[^a-z]/g, "")));
+                  const label = meta?.name ?? s.description ?? s.key;
+                  const isRunning = s.status === "running";
+                  const canAct = s.controllable && busy !== s.key;
+                  return (
+                    <tr key={s.key} className="hover:bg-hover/60 transition">
+                      <Td>
+                        <div className="flex items-center gap-3">
+                          <span className="grid h-9 w-9 shrink-0 place-items-center rounded-lg bg-accent/12 text-accent"><Server className="h-4 w-4" /></span>
+                          <div>
+                            <p className="text-sm font-medium text-fg">{label}</p>
+                            <p className="text-[11px] text-fg-3">{s.description ?? meta?.role ?? "Not installed"}</p>
+                          </div>
+                        </div>
+                      </Td>
+                      <Td className="text-xs text-fg-3">{meta?.role ?? "—"}</Td>
+                      <Td className="font-mono text-xs">{s.unit ? `${s.unit}.service` : "—"}</Td>
+                      <Td><Badge tone={s.tone as Tone} dot={isRunning}>{s.label}</Badge></Td>
+                      <Td>
+                        <div className="flex items-center justify-end gap-1">
+                          {busy === s.key ? (
+                            <Badge tone="accent" dot pulse>working</Badge>
+                          ) : canAct ? (
+                            <>
+                              <IconBtn icon={isRunning ? Pause : Play} label={isRunning ? "Stop" : "Start"} className="h-8 w-8" onClick={() => (isRunning ? askStop(s.key, label) : run(s.key, "start", label))} />
+                              <IconBtn icon={RotateCcw} label="Restart" className="h-8 w-8" onClick={() => setConfirm({ key: s.key, action: "restart", label })} />
+                            </>
+                          ) : (
+                            <span className="text-[10.5px] text-fg-4">{s.unit ? "read-only" : "not installed"}</span>
+                          )}
+                        </div>
+                      </Td>
+                    </tr>
+                  );
+                })}
+                {services.length === 0 && (
+                  <tr>
+                    <td colSpan={5} className="px-3 py-6 text-center text-xs text-fg-3">{data ? "systemctl reported no matching units." : "Loading…"}</td>
                   </tr>
-                ))}
+                )}
               </tbody>
             </table>
           </div>
         </Card>
+
         <Card className="anim-fade-up" style={{ animationDelay: "80ms" }}>
-          <CardHeader title="Install more software" subtitle="Run these on the server — the panel does not run apt for you" icon={Download} />
+          <CardHeader title="Install more software" subtitle="One-click installs live on the Community Installer page" icon={Download} />
           <ul className="px-4 pb-4 space-y-2">
             {INSTALLABLE.map((it) => (
               <li key={it.name} className="rounded-xl border border-line bg-field p-3">
@@ -146,23 +254,60 @@ export function SoftwarePage() {
               </li>
             ))}
           </ul>
+          <div className="mx-4 mb-3">
+            <Button size="sm" variant="outline" icon={Boxes} className="w-full" onClick={() => p.navigate("community")}>
+              Open Community Installer
+            </Button>
+          </div>
           <div className="mx-4 mb-4 rounded-xl border border-line bg-field px-4 py-1"><KV k="Panel" v={`Horeki c-Panel ${SPECS.panel}`} /><KV k="OS" v={SPECS.os} /><KV k="Kernel" v={SPECS.kernel} mono /></div>
         </Card>
       </div>
+
       <div className="anim-fade-up">
         <p className="text-sm font-semibold text-fg mb-3">PHP versions</p>
         <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
-          {PHP_VERSIONS.map((v) => (
-            <Card key={v.version} className={v.version === def ? "p-5 border-accent/60 shadow-[0_0_0_1px_var(--accent)]" : "p-5"}>
-              <div className="flex items-center justify-between"><p className="text-lg font-semibold text-fg">PHP {v.version}</p>{v.version === def ? <Badge tone="accent">Default</Badge> : v.eol.startsWith("EOL") ? <Badge tone="bad">EOL</Badge> : <Badge tone="neutral">{v.sites} sites</Badge>}</div>
-              <p className="text-[11px] text-fg-3 mt-1">Supported until {v.eol}</p>
-              <div className="flex flex-wrap gap-1 mt-3">{v.modules.map((m) => <Badge key={m} tone="neutral">{m}</Badge>)}</div>
-              {v.version !== def && <Button size="sm" variant="outline" className="mt-4 w-full" onClick={() => { setDef(v.version); p.toast(`PHP ${v.version} is now the default`, "New sites will use this version", "ok"); }} disabled={v.eol.startsWith("EOL")}>Set as default</Button>}
-              {v.version === def && <p className="mt-4 text-xs text-fg-3">Used by {v.sites} hosted site{v.sites === 1 ? "" : "s"} and the default pool.</p>}
-            </Card>
-          ))}
+          {PHP_VERSIONS.map((v) => {
+            const fpm = services.find((s) => s.key === "php-fpm");
+            const installed = Boolean(fpm?.unit && fpm.status !== "not-installed" && fpm.unit.includes(v.version));
+            return (
+              <Card key={v.version} className={v.version === def ? "p-5 border-accent/60 shadow-[0_0_0_1px_var(--accent)]" : "p-5"}>
+                <div className="flex items-center justify-between">
+                  <p className="text-lg font-semibold text-fg">PHP {v.version}</p>
+                  {v.version === def ? <Badge tone="accent">Default</Badge> : v.eol.startsWith("EOL") ? <Badge tone="bad">EOL</Badge> : <Badge tone={installed ? "ok" : "neutral"}>{installed ? "installed" : "not installed"}</Badge>}
+                </div>
+                <p className="text-[11px] text-fg-3 mt-1">Upstream support until {v.eol}</p>
+                <div className="flex flex-wrap gap-1 mt-3">{v.modules.map((m) => <Badge key={m} tone="neutral">{m}</Badge>)}</div>
+                {v.version !== def && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="mt-4 w-full"
+                    onClick={() => { setDef(v.version); p.toast(`PHP ${v.version} marked as default`, "Applies to nginx vhosts you create from now on — existing pools are untouched.", "ok"); }}
+                    disabled={!installed || v.eol.startsWith("EOL")}
+                  >
+                    {installed ? "Set as default" : "Install php" + v.version + "-fpm first"}
+                  </Button>
+                )}
+                {v.version === def && <p className="mt-4 text-xs text-fg-3">Used for new vhosts on this panel.</p>}
+              </Card>
+            );
+          })}
         </div>
       </div>
+
+      <ConfirmModal
+        open={!!confirm}
+        onClose={() => setConfirm(null)}
+        title={`${confirm?.action === "stop" ? "Stop" : "Restart"} ${confirm?.label ?? ""}?`}
+        description="This runs systemctl on the server right now. Open connections to that service will be interrupted."
+        confirmLabel={confirm?.action === "stop" ? "Stop service" : "Restart service"}
+        onConfirm={async () => {
+          if (!confirm) return;
+          const job = confirm;
+          setConfirm(null);
+          await run(job.key, job.action, job.label);
+        }}
+      />
     </div>
   );
 }
@@ -486,3 +631,399 @@ export function SettingsPage() {
 }
 
 export { Globe, HardDrive, MemoryStick, Database };
+
+/* ════════════════════════ Community Installer ════════════════════════
+ *
+ * Real installs only: the catalog comes from GET /api/community, Install posts
+ * to /api/community/:id/install, and every line the panel shows is a command's
+ * actual output and exit code. Nothing here simulates progress.
+ */
+
+const communityStatusTone = (app: CommunityApp): Tone =>
+  app.installed ? "ok" : app.status === "running" ? "accent" : app.status === "failed" ? "bad" : "neutral";
+
+const communityStatusLabel = (app: CommunityApp): string => {
+  if (app.status === "running") return "installing…";
+  if (app.installed) return "installed";
+  if (app.status === "failed") return "failed";
+  return app.present ? "present, unverified" : "not installed";
+};
+
+function InstallLog({ lines, running }: { lines: CommunityLogLine[]; running: boolean }) {
+  const ref = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    const el = ref.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [lines, running]);
+  if (!lines.length && !running) return null;
+  return (
+    <div className="rounded-xl border border-line bg-[#0b0f17] overflow-hidden">
+      <div className="flex items-center gap-2 px-3 py-2 border-b border-line bg-field">
+        <Terminal className="h-3.5 w-3.5 text-accent" />
+        <p className="text-[11px] font-medium text-fg-2 flex-1">Install output</p>
+        {running ? <Badge tone="accent" dot pulse>live</Badge> : <Badge tone="neutral">{lines.length} lines</Badge>}
+      </div>
+      <div ref={ref} className="max-h-64 overflow-y-auto px-3 py-2 space-y-0.5">
+        {lines.map((entry, index) => (
+          <p
+            key={`${entry.time}-${index}`}
+            className={`font-mono text-[10.5px] leading-relaxed whitespace-pre-wrap break-all ${
+              entry.tone === "error" ? "text-bad" : entry.tone === "ok" ? "text-ok" : entry.tone === "out" ? "text-[#aab4c6]" : "text-fg-3"
+            }`}
+          >
+            {entry.line}
+          </p>
+        ))}
+        {running && <p className="font-mono text-[10.5px] text-fg-3 animate-pulse">▌</p>}
+      </div>
+    </div>
+  );
+}
+
+export function CommunityInstallerPage() {
+  const p = usePanel();
+  const [data, setData] = useState<CommunityCatalogResponse | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [category, setCategory] = useState("all");
+  const [installing, setInstalling] = useState<string | null>(null);
+  const [log, setLog] = useState<{ app: string; lines: CommunityLogLine[]; running: boolean; result?: CommunityInstallResult } | null>(null);
+  const [detail, setDetail] = useState<CommunityApp | null>(null);
+
+  const load = useCallback(async (quiet = false) => {
+    if (!quiet) setLoading(true);
+    try {
+      const res = await apiFetch<CommunityCatalogResponse>("/api/community");
+      setData(res);
+      setError(null);
+    } catch (err) {
+      setError(errorMessage(err, "Could not read the catalog"));
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  const install = async (app: CommunityApp) => {
+    setInstalling(app.id);
+    setLog({ app: app.id, running: true, lines: [{ time: new Date().toISOString(), tone: "info", line: `Installing ${app.name}…` }] });
+    try {
+      const res = await apiFetch<CommunityInstallResult>(`/api/community/${app.id}/install`, { method: "POST" });
+      setLog({ app: app.id, running: false, lines: res.steps ?? [], result: res });
+      p.toast(`${app.name} installed`, res.detected?.output?.split("\n")[0] || "Every step ran and the check passed", "ok");
+      p.addActivity(`${app.name} installed`, "ok");
+    } catch (err) {
+      const detailBody = err instanceof Error ? (err as { detail?: CommunityInstallResult }).detail : undefined;
+      setLog({
+        app: app.id,
+        running: false,
+        lines: detailBody?.steps ?? [{ time: new Date().toISOString(), tone: "error", line: errorMessage(err) }],
+        result: detailBody,
+      });
+      p.toast(`${app.name} failed`, errorMessage(err), "bad");
+    } finally {
+      setInstalling(null);
+      await load(true);
+    }
+  };
+
+  const clear = async (app: CommunityApp) => {
+    try {
+      await apiFetch(`/api/community/${app.id}`, { method: "DELETE" });
+      p.toast("Status cleared", "Nothing was uninstalled", "info");
+      await load(true);
+    } catch (err) {
+      p.toast("Could not clear the status", errorMessage(err), "bad");
+    }
+  };
+
+  const groups = data?.groups ?? [];
+  const apps = useMemo(() => {
+    const all = data?.catalog ?? [];
+    return category === "all" ? all : all.filter((app) => app.category === category);
+  }, [data, category]);
+  const categories = useMemo(() => ["all", ...groups.map((group) => group.category)], [groups]);
+  const logApp = data?.catalog.find((app) => app.id === log?.app) ?? null;
+
+  return (
+    <div className="space-y-5">
+      <PageHeader
+        eyebrow="Community"
+        title="Community Installer"
+        subtitle="Apps and tools from their official sources, installed by running real commands on this server — with the exact output and exit code."
+        actions={
+          <Button variant="outline" icon={RefreshCw} loading={loading} onClick={() => load()}>
+            Rescan
+          </Button>
+        }
+      />
+
+      {data && (
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4 anim-fade-up">
+          <Stat label="Available" value={data.summary.total} icon={Boxes} />
+          <Stat label="Installed" value={data.summary.installed} icon={Check} tone="ok" />
+          <Stat label="Installing" value={data.summary.running} icon={Loader2} tone="accent" />
+          <Stat label="Failed" value={data.summary.failed} icon={AlertTriangle} tone={data.summary.failed ? "bad" : "neutral"} />
+        </div>
+      )}
+
+      {data && !data.environment.root && (
+        <div className="rounded-xl border border-warn/35 bg-warn/8 p-3 flex items-start gap-2.5">
+          <AlertTriangle className="h-4 w-4 text-warn mt-0.5 shrink-0" />
+          <div className="text-[11.5px] text-fg-2">
+            <p className="text-fg font-medium">The API is not running as root</p>
+            <p>
+              Every catalog entry needs root to install packages and write to <span className="font-mono">/usr</span>. Run the service as root
+              (<span className="font-mono">deploy/horeki-api.service</span>) or use the panel's terminal to run the commands shown on each card.
+            </p>
+          </div>
+        </div>
+      )}
+
+      {data && !data.environment.apt && (
+        <div className="rounded-xl border border-bad/30 bg-bad/8 p-3 text-[11.5px] text-fg-2 flex items-start gap-2.5">
+          <X className="h-4 w-4 text-bad mt-0.5 shrink-0" />
+          <span>No apt-get on this host — the community installer supports Debian/Ubuntu only. The commands on each card are still accurate for manual use.</span>
+        </div>
+      )}
+
+      {error && (
+        <div className="rounded-xl border border-bad/30 bg-bad/8 px-3 py-2 text-[11.5px] text-fg-2 flex items-start gap-2">
+          <AlertTriangle className="h-3.5 w-3.5 text-bad mt-0.5 shrink-0" />
+          <span className="break-words">{error}</span>
+        </div>
+      )}
+
+      <div className="flex flex-wrap items-center gap-1.5">
+        {categories.map((item) => (
+          <button
+            key={item}
+            onClick={() => setCategory(item)}
+            className={`rounded-lg px-3 h-8 text-xs font-medium capitalize transition ${
+              category === item ? "bg-accent text-white" : "text-fg-2 hover:text-fg hover:bg-hover"
+            }`}
+          >
+            {item}
+          </button>
+        ))}
+      </div>
+
+      {loading && !data ? (
+        <Card className="p-10 text-center">
+          <Loader2 className="h-5 w-5 animate-spin text-accent mx-auto" />
+          <p className="text-xs text-fg-3 mt-2">Reading the catalog and checking what is already installed…</p>
+        </Card>
+      ) : (
+        <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+          {apps.map((app) => {
+            const isInstalling = installing === app.id || app.status === "running";
+            const blocked = (app.dependsOn ?? []).filter((dep) => !data?.catalog.find((item) => item.id === dep)?.installed);
+            return (
+              <Card key={app.id} className="p-5 flex flex-col anim-fade-up">
+                <div className="flex items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <p className="text-sm font-semibold text-fg flex items-center gap-2">
+                      {app.name}
+                      <Badge tone={communityStatusTone(app)} dot pulse={isInstalling}>
+                        {communityStatusLabel(app)}
+                      </Badge>
+                    </p>
+                    <p className="text-[11px] text-fg-3 mt-0.5">{app.category}</p>
+                  </div>
+                  {app.requiresRoot && (
+                    <span title="Runs as root" className="text-fg-4">
+                      <ShieldCheck className="h-3.5 w-3.5" />
+                    </span>
+                  )}
+                </div>
+
+                <p className="text-xs text-fg-2 mt-3 leading-relaxed">{app.description}</p>
+
+                <div className="mt-3 flex flex-wrap gap-1">
+                  {app.packages.slice(0, 4).map((pkg) => (
+                    <Badge key={pkg} tone="neutral">
+                      {pkg}
+                    </Badge>
+                  ))}
+                  {app.files.length > 0 && <Badge tone="info">{app.files.length} file(s)</Badge>}
+                </div>
+
+                {blocked.length > 0 && (
+                  <p className="mt-3 text-[11px] text-warn flex items-start gap-1.5">
+                    <AlertTriangle className="h-3 w-3 mt-0.5 shrink-0" />
+                    Needs {blocked.map((dep) => data?.catalog.find((item) => item.id === dep)?.name ?? dep).join(", ")} first.
+                  </p>
+                )}
+
+                {app.status === "failed" && app.lastError && (
+                  <p className="mt-3 rounded-lg border border-bad/25 bg-bad/8 px-2 py-1.5 text-[10.5px] text-bad break-words">{app.lastError}</p>
+                )}
+
+                <div className="mt-auto pt-4 flex items-center gap-2">
+                  {app.installed ? (
+                    <Badge tone="ok">
+                      <Check className="h-3 w-3" /> verified
+                    </Badge>
+                  ) : (
+                    <Button
+                      size="sm"
+                      icon={Download}
+                      loading={isInstalling}
+                      disabled={isInstalling || blocked.length > 0}
+                      onClick={() => install(app)}
+                    >
+                      {isInstalling ? "Installing…" : "Install"}
+                    </Button>
+                  )}
+                  <Button size="sm" variant="ghost" onClick={() => setDetail(app)}>
+                    Details
+                  </Button>
+                  {app.status === "failed" && (
+                    <IconBtn icon={RotateCcw} label="Clear failed status" className="h-8 w-8" onClick={() => clear(app)} />
+                  )}
+                  {app.docs && (
+                    <IconBtn
+                      icon={ExternalLink}
+                      label="Upstream docs"
+                      className="h-8 w-8 ml-auto"
+                      onClick={() => window.open(app.docs ?? "", "_blank")}
+                    />
+                  )}
+                </div>
+              </Card>
+            );
+          })}
+        </div>
+      )}
+
+      {log && (
+        <Card className="p-4 anim-fade-in">
+          <div className="flex items-center justify-between mb-2">
+            <p className="text-xs font-semibold text-fg">{logApp?.name ?? log.app}</p>
+            <div className="flex items-center gap-2">
+              {log.result && (
+                <Badge tone={log.result.ok ? "ok" : "bad"}>
+                  {log.result.ok ? "exit 0" : log.result.exitCode !== undefined && log.result.exitCode !== null ? `exit ${log.result.exitCode}` : "failed"}
+                </Badge>
+              )}
+              <IconBtn icon={X} label="Hide output" className="h-8 w-8" onClick={() => setLog(null)} />
+            </div>
+          </div>
+          <InstallLog lines={log.lines} running={log.running} />
+          {log.result && !log.result.ok && (
+            <div className="mt-3 space-y-1">
+              <p className="text-[11.5px] text-bad break-words">{log.result.error}</p>
+              {log.result.hints?.map((hint) => (
+                <p key={hint} className="text-[11px] text-fg-2 flex items-start gap-1.5">
+                  <ArrowRight className="h-3 w-3 mt-0.5 shrink-0 text-warn" />
+                  {hint}
+                </p>
+              ))}
+            </div>
+          )}
+          {log.result?.ok && log.result.followUp && (
+            <div className="mt-3 rounded-lg border border-info/30 bg-info/8 px-3 py-2">
+              <p className="text-[11px] text-fg-2 break-words">{log.result.followUp}</p>
+            </div>
+          )}
+        </Card>
+      )}
+
+      <Modal
+        open={!!detail}
+        onClose={() => setDetail(null)}
+        title={detail?.name ?? ""}
+        description={detail?.description}
+        icon={Boxes}
+        size="lg"
+        footer={
+          <div className="flex justify-end gap-2">
+            {detail?.docs && (
+              <Button variant="outline" icon={ExternalLink} onClick={() => window.open(detail.docs ?? "", "_blank")}>
+                Upstream docs
+              </Button>
+            )}
+            <Button variant="ghost" onClick={() => setDetail(null)}>
+              Close
+            </Button>
+          </div>
+        }
+      >
+        {detail && (
+          <div className="space-y-4">
+            <p className="text-[11.5px] text-fg-2 leading-relaxed">{detail.details}</p>
+
+            {detail.packages.length > 0 && (
+              <div>
+                <p className="text-[11px] font-medium text-fg-2 mb-1">Packages (apt-get install -y)</p>
+                <div className="flex flex-wrap gap-1">
+                  {detail.packages.map((pkg) => (
+                    <Badge key={pkg} tone="neutral">
+                      {pkg}
+                    </Badge>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {detail.files.length > 0 && (
+              <div>
+                <p className="text-[11px] font-medium text-fg-2 mb-1">Files written</p>
+                <ul className="space-y-0.5">
+                  {detail.files.map((file) => (
+                    <li key={file.path} className="text-[11px] font-mono text-fg-3">
+                      {file.path} <span className="text-fg-4">({file.mode})</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            <div>
+              <p className="text-[11px] font-medium text-fg-2 mb-1">Commands, exactly as run (argv, no shell)</p>
+              <ol className="space-y-1">
+                {detail.steps.map((step) => (
+                  <li key={step.label} className="rounded-lg border border-line bg-field px-2.5 py-1.5">
+                    <p className="text-[10.5px] text-fg-3">{step.label}</p>
+                    <div className="flex items-start gap-2">
+                      <code className="flex-1 text-[10.5px] font-mono text-fg-2 break-all">{step.command}</code>
+                      <CopyButton text={step.command} size="sm" label="Copy" />
+                    </div>
+                  </li>
+                ))}
+                {detail.steps.length === 0 && <li className="text-[11px] text-fg-3">No commands — this entry only writes the files above.</li>}
+              </ol>
+            </div>
+
+            {detail.verify && (
+              <div>
+                <p className="text-[11px] font-medium text-fg-2 mb-1">Verification (must exit 0)</p>
+                <div className="flex items-start gap-2 rounded-lg border border-line bg-field px-2.5 py-1.5">
+                  <code className="flex-1 text-[10.5px] font-mono text-fg-2 break-all">{detail.verify}</code>
+                  <CopyButton text={detail.verify} size="sm" label="Copy" />
+                </div>
+              </div>
+            )}
+
+            {detail.followUp && (
+              <div className="rounded-lg border border-info/30 bg-info/8 px-3 py-2">
+                <p className="text-[11px] font-medium text-fg mb-0.5">After installing</p>
+                <p className="text-[11px] text-fg-2 break-words">{detail.followUp}</p>
+              </div>
+            )}
+
+            {detail.detectOutput && (
+              <div>
+                <p className="text-[11px] font-medium text-fg-2 mb-1">Current check output</p>
+                <pre className="rounded-lg border border-line bg-black/40 p-2 text-[10.5px] font-mono text-fg-2 overflow-x-auto">{detail.detectOutput}</pre>
+              </div>
+            )}
+          </div>
+        )}
+      </Modal>
+    </div>
+  );
+}

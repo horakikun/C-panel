@@ -51,8 +51,9 @@ Options (or the env var in brackets, when running through curl):
   -h, --help                   show this help
 
 Optional tools are detected, never forced. certbot is installed only when
---domain is given; nginx/openssl/ss/runuser/systemctl are reported in the
-summary so a minimal container shows what is missing instead of failing late.
+--domain is given; nginx/openssl/ss/runuser/systemctl/cloudflared are reported
+in the summary so a minimal container shows what is missing instead of failing
+late. cloudflared is never installed here — connect a tunnel from the panel.
 Re-running the installer never touches /opt/horeki/data (state, SFTP accounts,
 the first-boot admin password) or an existing /etc/horeki/api.env.
 EOF
@@ -130,7 +131,7 @@ check_os() {
 have() { command -v "$1" >/dev/null 2>&1; }
 report_tools() {
   local missing=() line="" t
-  for t in nginx git curl openssl ss runuser systemctl certbot; do
+  for t in nginx git curl openssl ss runuser systemctl certbot cloudflared; do
     if have "$t"; then line+=" $(printf '%s' "$t")"; else missing+=("$t"); fi
   done
   step "detected:${line:- (none)}"
@@ -142,6 +143,7 @@ report_tools() {
         openssl|ss|runuser) warn "$t is missing — SSL details / port checks degrade gracefully, the panel still runs" ;;
         systemctl) warn "systemd is not running here — the API must be started by hand (the summary prints the command)" ;;
         certbot) [[ -n "$DOMAIN" ]] && step "  certbot will be installed for --domain $DOMAIN" || step "  certbot is optional: install it when you want Let's Encrypt (SSL page stays self-signed capable)" ;;
+        cloudflared) step "  cloudflared is optional: needed only for Cloudflare Tunnels — install it from the panel's Community Installer, or see the Cloudflare page for the exact command" ;;
       esac
     done
   fi

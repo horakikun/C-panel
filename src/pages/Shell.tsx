@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import {
-  Activity, Archive, Bell, Boxes, Check, ChevronRight, Clock, Command, CornerDownLeft, Database, FolderOpen, Globe, Home, LayoutDashboard, LogOut, Mail, Menu,
-  Moon, PanelLeftClose, PanelLeftOpen, Plus, Rocket, Search, Settings, ShieldCheck, Sparkles, Sun, User as UserIcon, X,
+  Activity, Archive, Bell, Boxes, Check, ChevronRight, Clock, Cloud, Command, CornerDownLeft, Database, FolderOpen, Globe, Home, LayoutDashboard, LogOut, Mail, Menu,
+  Moon, PackagePlus, PanelLeftClose, PanelLeftOpen, Plus, Rocket, Search, Settings, ShieldCheck, Sparkles, Sun, User as UserIcon, X,
 } from "lucide-react";
 import { usePanel } from "../store";
 import type { Page } from "../types";
@@ -22,13 +22,16 @@ export const PAGE_META: Record<Page, { label: string; icon: IconType; hint: stri
   cron: { label: "Cron Jobs", icon: Clock, hint: "cron scheduler scheduled tasks" },
   logs: { label: "Logs & Monitoring", icon: Activity, hint: "access log error log tail metrics" },
   deploy: { label: "Deploy & updates", icon: Rocket, hint: "install update github ubuntu server deploy rollback docker" },
+  cloudflare: { label: "Cloudflare", icon: Cloud, hint: "cloudflare cdn proxy dns tunnel cloudflared nat" },
+  community: { label: "Community Installer", icon: PackagePlus, hint: "community install wordpress wp-cli redis composer template apps" },
   settings: { label: "Settings", icon: Settings, hint: "profile security 2fa theme preferences api token" },
 };
 
 const NAV: { section: string; items: Page[] }[] = [
   { section: "Workspace", items: ["overview", "domains", "databases", "files", "ai", "email"] },
   { section: "Security", items: ["ssl", "backups"] },
-  { section: "Server", items: ["software", "cron", "logs", "deploy", "settings"] },
+  { section: "Network", items: ["cloudflare"] },
+  { section: "Server", items: ["software", "community", "cron", "logs", "deploy", "settings"] },
 ];
 
 export function Shell({ children }: { children: React.ReactNode }) {

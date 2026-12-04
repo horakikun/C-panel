@@ -86,6 +86,23 @@ se chalta hai. Panel sirf wahi host/port dikhata hai jo measued hai; private
 bridge address ho to "tunnel karo" warning bhi dikhti hai. Poora detail:
 [`docs/SFTP-AND-DEPLOY.md`](docs/SFTP-AND-DEPLOY.md).
 
+**Cloudflare (CDN + Tunnel):** sidebar → **Network → Cloudflare**. Apna API token
+paste karo (scopes: Zone:Read, DNS:Edit, Account:Cloudflare Tunnel:Edit) — token
+sirf server par `/etc/horeki/cloudflare-token` (0600) me rehta hai, kabhi browser
+response me nahi, kabhi log me nahi. Zones/DNS records list hote hain aur A/AAAA/
+CNAME ka **proxied** toggle asli `PATCH` chalata hai. Tunnel NAT/LXD boxes ke liye
+hai: panel tunnel + proxied CNAME banata hai, phir local config likhta hai; agar
+`cloudflared` install nahi hai to wo saaf-saaf batata hai aur install commands
+deta hai (fake "connected" nahi). Detail:
+[`docs/CLOUDFLARE-AND-COMMUNITY.md`](docs/CLOUDFLARE-AND-COMMUNITY.md).
+
+**Community Installer:** sidebar → **Server → Community Installer**. Catalog data
+ke roop me hai (argv steps + verified check), `planInstall()` root / apt /
+dependency pehle check karta hai, aur "installed" tabhi kehta hai jab verify
+command pass ho. Koi simulated progress nahi — exit code aur output asli.
+**Domains → Check DNS** ab real `getent` lookup hai, aur **Software** page
+systemd units ko asli `systemctl` se start/stop karta hai (koi simulation nahi).
+
 ---
 
 ## 2. Update kaise laate hain
@@ -250,6 +267,7 @@ deploy/
   docker.nginx.conf
 docs/SFTP-AND-DEPLOY.md   SFTP folders/permissions + deploy runbook + verification
 docs/SSL.md               SSL/Certbot modes, endpoints, server verification
+docs/CLOUDFLARE-AND-COMMUNITY.md  Cloudflare token/DNS/tunnels, Community Installer, DNS check, services
 Dockerfile · docker-compose.yml
 .github/workflows/deploy.yml   build + optional pages/ssh deploy
 ```
