@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle, Check, Cloud, CloudOff, ExternalLink, Globe, KeyRound,
   Loader2, Lock, Network, Play, Plus, RefreshCw, Route, ShieldCheck, Terminal, Trash2, Unplug, Zap,
@@ -7,7 +7,7 @@ import { usePanel } from "../store";
 import type {
   CloudflareDnsRecord, CloudflareStatus, CloudflareTunnel, CloudflareTunnelRunResult, CloudflareZone, ProxyState,
 } from "../types";
-import { apiFetch, copyText, errorHints, errorMessage } from "../utils/api";
+import { ApiError, apiFetch, copyText, errorHints, errorMessage } from "../utils/api";
 import {
   Badge, Button, Card, CardHeader, ConfirmModal, CopyButton, EmptyState, Field, IconBtn, Input, KV, Modal,
   PageHeader, PasswordInput, Select, Td, Th, Toggle, type Tone,
@@ -16,6 +16,9 @@ import {
 /* ─────────────────────────── helpers ─────────────────────────── */
 
 const tokenLooksPlausible = (value: string) => /^[A-Za-z0-9_-]{20,200}$/.test(value.trim());
+
+/** A cancelled request is not an error to show the user. */
+const isAborted = (err: unknown) => err instanceof ApiError && err.aborted;
 
 const zoneStatusTone = (status: string): Tone =>
   status === "active" ? "ok" : status === "pending" ? "warn" : status === "moved" ? "bad" : "neutral";
@@ -62,21 +65,40 @@ export function CloudflarePage() {
   const [disconnectOpen, setDisconnectOpen] = useState(false);
   const [verifying, setVerifying] = useState(false);
 
-  const load = useCallback(
-    async (quiet = false) => {
-      if (!quiet) setLoading(true);
-      try {
-        const data = await apiFetch<CloudflareStatus>("/api/cloudflare");
-        setStatus(data);
-        setLoadError(null);
-      } catch (err) {
-        setLoadError(errorMessage(err, "Could not read Cloudflare state"));
-      } finally {
-        setLoading(false);
+  // One in-flight request at a time. A second Refresh click cancels the first
+  // instead of stacking two slow round-trips; leaving the page cancels both, so
+  // an unreachable API can never leave state updates queued against a dead tree.
+  const inflight = useRef<AbortController | null>(null);
+  const alive = useRef(true);
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+      inflight.current?.abort();
+      inflight.current = null;
+    };
+  }, []);
+
+  const load = useCallback(async (quiet = false) => {
+    inflight.current?.abort();
+    const controller = new AbortController();
+    inflight.current = controller;
+    if (!quiet) setLoading(true);
+    try {
+      const data = await apiFetch<CloudflareStatus>("/api/cloudflare", { signal: controller.signal });
+      if (!alive.current || controller.signal.aborted) return;
+      setStatus(data);
+      setLoadError(null);
+    } catch (err) {
+      if (!alive.current || controller.signal.aborted || isAborted(err)) return;
+      setLoadError(errorMessage(err, "Could not read Cloudflare state"));
+    } finally {
+      if (inflight.current === controller) {
+        inflight.current = null;
+        if (alive.current) setLoading(false);
       }
-    },
-    []
-  );
+    }
+  }, []);
 
   useEffect(() => {
     load();
@@ -85,23 +107,25 @@ export function CloudflarePage() {
   const verify = async () => {
     setVerifying(true);
     try {
-      const res = await apiFetch<{ ok: boolean; zoneError?: string }>("/api/cloudflare/verify", { method: "POST" });
+      const res = await apiFetch<{ ok: boolean; zoneError?: string }>("/api/cloudflare/verify", { method: "POST", timeoutMs: 45_000 });
       p.toast("Token is valid", res.zoneError ? `Zones could not be listed: ${res.zoneError}` : "Cloudflare accepted the token", res.zoneError ? "warn" : "ok");
       await load(true);
     } catch (err) {
+      if (isAborted(err)) return;
       p.toast("Token check failed", errorMessage(err), "bad");
     } finally {
-      setVerifying(false);
+      if (alive.current) setVerifying(false);
     }
   };
 
   const disconnect = async () => {
     try {
-      await apiFetch("/api/cloudflare/token", { method: "DELETE" });
+      await apiFetch("/api/cloudflare/token", { method: "DELETE", timeoutMs: 30_000 });
       p.toast("Cloudflare disconnected", "The token file was removed; nothing on Cloudflare was deleted", "info");
       setDisconnectOpen(false);
       await load(true);
     } catch (err) {
+      if (isAborted(err)) return;
       p.toast("Could not disconnect", errorMessage(err), "bad");
     }
   };
@@ -295,12 +319,19 @@ function ConnectTokenModal({ open, onClose, onConnected }: { open: boolean; onCl
   const [hints, setHints] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
 
+  // Clear the field whenever the dialog opens, and cancel whatever was in
+  // flight when it closes — the token check can take seconds on a slow link.
+  const request = useRef<AbortController | null>(null);
   useEffect(() => {
-    if (open) {
-      setToken("");
-      setError(null);
-      setHints([]);
-    }
+    if (!open) return;
+    setToken("");
+    setError(null);
+    setHints([]);
+    setBusy(false);
+    return () => {
+      request.current?.abort();
+      request.current = null;
+    };
   }, [open]);
 
   const submit = async () => {
@@ -311,10 +342,17 @@ function ConnectTokenModal({ open, onClose, onConnected }: { open: boolean; onCl
       return;
     }
     setBusy(true);
+    request.current?.abort();
+    const controller = new AbortController();
+    request.current = controller;
     try {
       const res = await apiFetch<{ zoneCount: number; account: { name: string } | null; warning?: string }>("/api/cloudflare/token", {
         method: "POST",
         body: JSON.stringify({ token }),
+        signal: controller.signal,
+        // Cloudflare verification is one round-trip; 45 s is generous and still
+        // bounded, so the button can never spin forever on an unreachable API.
+        timeoutMs: 45_000,
       });
       p.toast(
         "Cloudflare connected",
@@ -323,10 +361,12 @@ function ConnectTokenModal({ open, onClose, onConnected }: { open: boolean; onCl
       );
       onConnected();
     } catch (err) {
+      if (isAborted(err)) return;
       setError(errorMessage(err, "Cloudflare rejected the token"));
       setHints(errorHints(err));
       if (/invalid|revoked|401/i.test(errorMessage(err))) setToken("");
     } finally {
+      if (request.current === controller) request.current = null;
       setBusy(false);
     }
   };
@@ -411,17 +451,36 @@ function DnsTab({ zones }: { zones: CloudflareZone[] }) {
     if (!zoneId && zones[0]) setZoneId(zones[0].id);
   }, [zones, zoneId]);
 
+  // Switching zones quickly used to leave two fetches racing; the slower one
+  // won and the table showed the previous zone's records. Abort + a generation
+  // counter make the last click authoritative.
+  const request = useRef<AbortController | null>(null);
+  const generation = useRef(0);
+  useEffect(
+    () => () => {
+      request.current?.abort();
+      request.current = null;
+    },
+    []
+  );
+
   const load = useCallback(async (id: string, quiet = false) => {
     if (!id) return;
+    request.current?.abort();
+    const controller = new AbortController();
+    request.current = controller;
+    const mine = ++generation.current;
     if (!quiet) setLoading(true);
     try {
-      const res = await apiFetch<{ records: CloudflareDnsRecord[] }>(`/api/cloudflare/zones/${id}/records`);
+      const res = await apiFetch<{ records: CloudflareDnsRecord[] }>(`/api/cloudflare/zones/${id}/records`, { signal: controller.signal });
+      if (mine !== generation.current || controller.signal.aborted) return;
       setRecords(res.records);
       setError(null);
     } catch (err) {
+      if (mine !== generation.current || controller.signal.aborted || isAborted(err)) return;
       setError(errorMessage(err, "Could not list DNS records"));
     } finally {
-      setLoading(false);
+      if (mine === generation.current) setLoading(false);
     }
   }, []);
 
@@ -435,12 +494,13 @@ function DnsTab({ zones }: { zones: CloudflareZone[] }) {
     try {
       const res = await apiFetch<{ record: CloudflareDnsRecord; to: ProxyState; note: string }>(
         `/api/cloudflare/zones/${record.zoneId ?? zoneId}/records/${record.id}/proxy`,
-        { method: "POST", body: JSON.stringify({ proxied: next }) }
+        { method: "POST", body: JSON.stringify({ proxied: next }), timeoutMs: 45_000 }
       );
       setRecords((list) => list.map((item) => (item.id === record.id ? res.record : item)));
       p.toast(`${record.name} → ${res.to.label}`, res.note, next ? "ok" : "info");
       p.addActivity(`${record.name} proxy ${next ? "enabled" : "disabled"}`, next ? "ok" : "info");
     } catch (err) {
+      if (isAborted(err)) return;
       p.toast("Proxy change failed", errorMessage(err), "bad");
       await load(zoneId, true);
     } finally {
@@ -451,11 +511,12 @@ function DnsTab({ zones }: { zones: CloudflareZone[] }) {
   const remove = async () => {
     if (!del) return;
     try {
-      await apiFetch(`/api/cloudflare/zones/${del.zoneId ?? zoneId}/records/${del.id}`, { method: "DELETE" });
+      await apiFetch(`/api/cloudflare/zones/${del.zoneId ?? zoneId}/records/${del.id}`, { method: "DELETE", timeoutMs: 45_000 });
       p.toast(`${del.name} deleted`, "Cached answers may live until the TTL expires", "info");
       setDel(null);
       await load(zoneId, true);
     } catch (err) {
+      if (isAborted(err)) return;
       p.toast("Delete failed", errorMessage(err), "bad");
       setDel(null);
     }
@@ -527,29 +588,33 @@ function DnsTab({ zones }: { zones: CloudflareZone[] }) {
         )}
 
         <div className="overflow-x-auto">
-          <table className="w-full min-w-[820px]">
+          <table className="w-full min-w-[720px] table-fixed">
             <thead>
               <tr>
-                <Th>Name</Th>
-                <Th>Type</Th>
+                <Th className="w-[26%]">Name</Th>
+                <Th className="w-[9%]">Type</Th>
                 <Th>Content</Th>
-                <Th>TTL</Th>
-                <Th>CDN</Th>
-                <Th className="text-right">Actions</Th>
+                <Th className="w-[9%]">TTL</Th>
+                <Th className="w-[16%]">CDN</Th>
+                <Th className="w-[14%] text-right">Actions</Th>
               </tr>
             </thead>
             <tbody>
               {visible.map((record) => (
                 <tr key={record.id} className="hover:bg-hover/60 transition">
                   <Td>
-                    <p className="text-sm text-fg font-mono truncate max-w-[220px]">{record.name}</p>
+                    <p className="text-sm text-fg font-mono truncate" title={record.name}>
+                      {record.name}
+                    </p>
                   </Td>
                   <Td>
                     <Badge tone={recordTypeTone(record.type)}>{record.type}</Badge>
                   </Td>
                   <Td>
-                    <span className="font-mono text-xs text-fg-2 break-all">{record.content || "—"}</span>
-                    {record.comments && <p className="text-[10.5px] text-fg-3 mt-0.5">{record.comments}</p>}
+                    <span className="block font-mono text-xs text-fg-2 truncate" title={record.content || undefined}>
+                      {record.content || "—"}
+                    </span>
+                    {record.comments && <p className="text-[10.5px] text-fg-3 mt-0.5 truncate">{record.comments}</p>}
                   </Td>
                   <Td className="text-xs text-fg-3 tabular">{record.ttl === 1 ? "auto" : `${record.ttl}s`}</Td>
                   <Td>
@@ -684,6 +749,7 @@ function AddRecordModal({
     try {
       const res = await apiFetch<{ record: CloudflareDnsRecord }>(`/api/cloudflare/zones/${zoneId}/records`, {
         method: "POST",
+        timeoutMs: 45_000,
         body: JSON.stringify({
           name,
           type,
@@ -696,6 +762,7 @@ function AddRecordModal({
       p.toast(`${res.record.name} created`, `${res.record.type} → ${res.record.content}${res.record.proxied ? " (proxied)" : ""}`, "ok");
       onCreated();
     } catch (err) {
+      if (isAborted(err)) return;
       setError(errorMessage(err, "Could not create the record"));
     } finally {
       setBusy(false);
@@ -776,18 +843,33 @@ function TunnelsTab({ status, onChanged }: { status: CloudflareStatus | null; on
   const [detail, setDetail] = useState<CloudflareTunnelRunResult | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
 
+  const request = useRef<AbortController | null>(null);
+  useEffect(
+    () => () => {
+      request.current?.abort();
+      request.current = null;
+    },
+    []
+  );
+
   const load = useCallback(async () => {
+    request.current?.abort();
+    const controller = new AbortController();
+    request.current = controller;
     try {
       const res = await apiFetch<{ tunnels: CloudflareTunnel[]; configured: typeof configured; local: { hint: string | null } }>(
-        "/api/cloudflare/tunnels"
+        "/api/cloudflare/tunnels",
+        { signal: controller.signal }
       );
+      if (controller.signal.aborted) return;
       setTunnels(res.tunnels);
       setConfigured(res.configured || []);
       setError(res.local?.hint ?? null);
     } catch (err) {
+      if (controller.signal.aborted || isAborted(err)) return;
       setError(errorMessage(err, "Could not list tunnels"));
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted) setLoading(false);
     }
   }, []);
 
@@ -798,10 +880,11 @@ function TunnelsTab({ status, onChanged }: { status: CloudflareStatus | null; on
   const restart = async (tunnel: CloudflareTunnel) => {
     setBusy(tunnel.id);
     try {
-      await apiFetch(`/api/cloudflare/tunnels/${tunnel.id}/restart`, { method: "POST" });
+      await apiFetch(`/api/cloudflare/tunnels/${tunnel.id}/restart`, { method: "POST", timeoutMs: 60_000 });
       p.toast(`${tunnel.name} restarted`, "systemd restarted the tunnel unit", "ok");
       await load();
     } catch (err) {
+      if (isAborted(err)) return;
       p.toast("Restart failed", errorMessage(err), "bad");
     } finally {
       setBusy(null);
@@ -812,12 +895,13 @@ function TunnelsTab({ status, onChanged }: { status: CloudflareStatus | null; on
     if (!del) return;
     setBusy(del.id);
     try {
-      const res = await apiFetch<{ steps: string[] }>(`/api/cloudflare/tunnels/${del.id}`, { method: "DELETE" });
+      const res = await apiFetch<{ steps: string[] }>(`/api/cloudflare/tunnels/${del.id}`, { method: "DELETE", timeoutMs: 60_000 });
       p.toast(`${del.name} deleted`, res.steps?.join(" · ") || "Tunnel removed", "info");
       setDel(null);
       await load();
       onChanged();
     } catch (err) {
+      if (isAborted(err)) return;
       p.toast("Could not delete the tunnel", errorMessage(err), "bad");
     } finally {
       setBusy(null);
@@ -1081,12 +1165,23 @@ function CreateTunnelModal({
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
+  // The hints call used to run unguarded: closing the dialog (or unmounting the
+  // tab) while it was in flight still resolved into a dead component. Abort it.
   useEffect(() => {
     if (!open) return;
     setError(null);
-    apiFetch<{ domains: string[]; services: { label: string; value: string }[] }>("/api/cloudflare/hints")
-      .then(setHints)
-      .catch(() => setHints(null));
+    const controller = new AbortController();
+    apiFetch<{ domains: string[]; services: { label: string; value: string }[] }>("/api/cloudflare/hints", {
+      signal: controller.signal,
+      timeoutMs: 10_000,
+    })
+      .then((res) => {
+        if (!controller.signal.aborted) setHints(res);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setHints(null);
+      });
+    return () => controller.abort();
   }, [open]);
 
   const submit = async () => {
@@ -1096,10 +1191,14 @@ function CreateTunnelModal({
       const res = await apiFetch<CloudflareTunnelRunResult & { ok: true }>("/api/cloudflare/tunnels", {
         method: "POST",
         body: JSON.stringify({ hostname, service, name: name.trim() || undefined }),
+        // Creating a tunnel talks to Cloudflare *and* writes config files on the
+        // server, so it gets a longer budget than a plain read — but still a bound.
+        timeoutMs: 60_000,
       });
       p.toast(`${res.tunnel?.name ?? "Tunnel"} created`, res.local?.written ? "cloudflared config written and unit started" : res.local?.reason ?? undefined, res.local?.written ? "ok" : "warn");
       onCreated(res);
     } catch (err) {
+      if (isAborted(err)) return;
       setError(errorMessage(err, "Could not create the tunnel"));
     } finally {
       setBusy(false);

@@ -336,16 +336,39 @@ export function StrengthMeter({ value }: { value: number }) {
 }
 
 /* ───────── Overlay ───────── */
+/**
+ * Shared overlay behaviour: Escape closes, the page behind cannot scroll, and —
+ * the part that matters for performance — the page behind stops painting.
+ *
+ * `content-visibility: hidden` on the app root takes the entire dashboard out of
+ * layout/paint while a dialog is open. Without it, a background that re-renders
+ * on a timer (the panel polls /api/stats every 2 s) keeps compositing animated
+ * layers *underneath* the dialog's backdrop-filter, which is what made dialogs
+ * feel like they freezes the tab.
+ */
+/** How many dialogs/drawers are open right now (0 = none). */
+export const overlayDepth = { current: 0 };
+
 function useOverlay(open: boolean, onClose: () => void) {
   useEffect(() => {
     if (!open) return;
     const h = (e: KeyboardEvent) => e.key === "Escape" && onClose();
     window.addEventListener("keydown", h);
-    const prev = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
+    const body = document.body;
+    const root = document.getElementById("root");
+    const prevOverflow = body.style.overflow;
+    const prevVisibility = root?.style.contentVisibility ?? "";
+    body.style.overflow = "hidden";
+    if (root) root.style.contentVisibility = "hidden";
+    overlayDepth.current += 1;
+    // Flag read by index.css: toasts lose their blur while a dialog is open.
+    document.documentElement.dataset.overlayOpen = "true";
     return () => {
       window.removeEventListener("keydown", h);
-      document.body.style.overflow = prev;
+      body.style.overflow = prevOverflow;
+      if (root) root.style.contentVisibility = prevVisibility;
+      overlayDepth.current = Math.max(0, overlayDepth.current - 1);
+      if (overlayDepth.current === 0) delete document.documentElement.dataset.overlayOpen;
     };
   }, [open, onClose]);
 }
@@ -356,7 +379,9 @@ export function Modal({ open, onClose, title, description, children, footer, siz
   const sizes = { sm: "max-w-md", md: "max-w-lg", lg: "max-w-2xl", xl: "max-w-4xl" };
   return (
     <div className="fixed inset-0 z-[90] flex items-end sm:items-center justify-center p-0 sm:p-6">
-      <div className="absolute inset-0 bg-black/55 backdrop-blur-sm anim-fade-in" onClick={onClose} />
+      {/* A flat scrim on purpose: a full-viewport backdrop blur here is exactly
+          the repaint that makes the browser report "this page is slowing down". */}
+      <div className="absolute inset-0 bg-black/65 anim-fade-in" onClick={onClose} />
       <div role="dialog" className={cn("relative w-full glass-2 rounded-t-3xl sm:rounded-2xl anim-scale-in flex flex-col max-h-[92vh]", sizes[size])}>
         <div className="flex items-start justify-between gap-4 px-6 pt-5 pb-3 border-b border-line">
           <div className="flex items-start gap-3 min-w-0">
@@ -410,8 +435,8 @@ export function Drawer({ open, onClose, title, subtitle, children, width = "max-
   if (!open) return null;
   return (
     <div className="fixed inset-0 z-[85]">
-      <div className="absolute inset-0 bg-black/45 backdrop-blur-[2px] anim-fade-in" onClick={onClose} />
-      <aside className={cn("absolute right-0 top-0 h-full w-full glass-2 border-l border-line-2 anim-slide-right flex flex-col", width)}>
+      <div className="absolute inset-0 bg-black/55 anim-fade-in" onClick={onClose} />
+      <aside className={cn("absolute right-0 top-0 h-full w-full glass-2 border-l border-line-2 anim-slide-right flex flex-col", width)} style={{ backdropFilter: "none", WebkitBackdropFilter: "none" }}>
         <div className="flex items-start justify-between gap-4 px-6 pt-5 pb-4 border-b border-line">
           <div className="min-w-0">
             <h2 className="text-base font-semibold text-fg truncate">{title}</h2>

@@ -66,7 +66,7 @@ function MobileSidebar() {
   if (!p.mobileNavOpen) return null;
   return (
     <div className="fixed inset-0 z-[70] lg:hidden">
-      <div className="absolute inset-0 bg-black/55 backdrop-blur-sm anim-fade-in" onClick={() => p.setMobileNavOpen(false)} />
+      <div className="absolute inset-0 bg-black/65 anim-fade-in" onClick={() => p.setMobileNavOpen(false)} />
       <aside className="absolute left-0 top-0 h-full w-[280px] p-3 anim-slide-left">
         <SidebarContent collapsed={false} />
       </aside>
@@ -377,7 +377,8 @@ export function CommandPalette() {
   let lastGroup = "";
   return (
     <div className="fixed inset-0 z-[95] flex items-start justify-center px-4 pt-[10vh]">
-      <div className="absolute inset-0 bg-black/55 backdrop-blur-sm anim-fade-in" onClick={() => setOpen(false)} />
+      {/* flat scrim — a blurred overlay over a page that polls is a repaint per frame */}
+      <div className="absolute inset-0 bg-black/65 anim-fade-in" onClick={() => setOpen(false)} />
       <div className="relative w-full max-w-xl glass-2 rounded-2xl anim-scale-in overflow-hidden shadow-2xl">
         <div className="flex items-center gap-3 px-4 h-14 border-b border-line">
           <Search className="h-4 w-4 text-fg-3" />

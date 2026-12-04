@@ -10,6 +10,9 @@
   --line: rgba(255, 255, 255, 0.08);
   --line-2: rgba(255, 255, 255, 0.16);
   --glass: rgba(255, 255, 255, 0.04);
+  /* Opaque-ish card surface: page colour + the old white overlay baked in, so
+     cards look identical to the blurred version without paying for a blur. */
+  --card-fill: linear-gradient(180deg, #141926 0%, #10141f 100%);
   --glass-2: rgba(15, 19, 29, 0.78);
   --hover: rgba(255, 255, 255, 0.06);
   --field: rgba(255, 255, 255, 0.035);
@@ -35,6 +38,7 @@
   --line: rgba(15, 23, 42, 0.09);
   --line-2: rgba(15, 23, 42, 0.18);
   --glass: rgba(255, 255, 255, 0.6);
+  --card-fill: linear-gradient(180deg, #fafbff 0%, #f2f4fa 100%);
   --glass-2: rgba(255, 255, 255, 0.88);
   --hover: rgba(15, 23, 42, 0.05);
   --field: rgba(255, 255, 255, 0.75);
@@ -131,27 +135,45 @@
   }
 }
 
-/* ───────────────────────── Glass surfaces ───────────────────────── */
+/* ── Glass surfaces ──────────────────────────────────────────────────────────
+   `backdrop-filter` is the single most expensive property a layout can keep
+   live: every frame it re-blurs whatever is underneath. A page with two dozen
+   cards that re-renders on a timer (the panel polls /api/stats every 2 s) then
+   pegs the compositor and the browser offers to kill the tab.
+
+   So the ambient look is built from a static, pre-composited background
+   instead: `--card-fill` bakes the page colour and the light overlay into one
+   opaque gradient. Visually the same card, no per-frame blur. */
 .glass {
-  background: linear-gradient(180deg, rgba(255, 255, 255, 0.055), rgba(255, 255, 255, 0.025));
+  position: relative;
+  background: var(--card-fill);
   border: 1px solid var(--line);
-  backdrop-filter: blur(16px) saturate(140%);
-  -webkit-backdrop-filter: blur(16px) saturate(140%);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), var(--shadow-card);
 }
 [data-theme="light"] .glass {
-  background: linear-gradient(180deg, rgba(255, 255, 255, 0.78), rgba(255, 255, 255, 0.52));
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.95), var(--shadow-card);
 }
+/* Overlays (modal, drawer, palette) still blur — but only while open, and only
+   one of them exists at a time. That is affordable where 30 always-on cards
+   are not. */
 .glass-2 {
   background: var(--glass-2);
   border: 1px solid var(--line-2);
   backdrop-filter: blur(26px) saturate(150%);
   -webkit-backdrop-filter: blur(26px) saturate(150%);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.07), 0 30px 80px -24px rgba(0, 0, 0, 0.6);
+  contain: paint;
 }
 [data-theme="light"] .glass-2 {
   box-shadow: inset 0 1px 0 #fff, 0 30px 80px -24px rgba(15, 23, 42, 0.28);
+}
+/* Toasts sit on top of a modal: they must not blur the modal behind them, and
+   they must not blur while it changes opacity — that combination is a classic
+   "compositor never idles" loop. Flat when a dialog is open. */
+html[data-overlay-open="true"] .anim-toast.glass-2 {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  background: var(--card-fill);
 }
 .glass-hover {
   transition: border-color 0.2s ease, transform 0.2s ease, filter 0.2s ease, box-shadow 0.2s ease;

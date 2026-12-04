@@ -174,3 +174,64 @@ After the restart:
 If `cloudflared` was installed by hand before, the panel reuses it: it only reads
 `cloudflared --version` and writes configs under `HOREKI_CLOUDFLARED_DIR`
 (default `/etc/cloudflared`).
+
+---
+
+## 6. Why the Cloudflare page froze (and what keeps it fixed)
+
+**Symptom:** opening *Network → Cloudflare*, clicking **Connect account**, or
+switching tabs made the browser show *"This page is slowing down"*.
+
+Two independent causes, both fixed:
+
+### a) Always-on `backdrop-filter` over a page that re-renders every 2 s
+
+`.glass` is on every card and used `backdrop-filter: blur(16px)`. The panel polls
+`/api/stats` every 2 s, so the compositor re-blurred two dozen stacked surfaces
+on every poll — forever. `.glass` now paints a pre-composited gradient
+(`--card-fill`); the only remaining blur is inside an overlay that is open and
+has stopped changing. No full-viewport scrim blurs any more (modal, drawer,
+mobile nav, command palette), and while a dialog is open the app root gets
+`content-visibility: hidden`, so the page behind it stops painting altogether.
+
+| Where | Before | Now |
+| --- | --- | --- |
+| `.glass` (every card) | `backdrop-filter: blur(16px)` | static `--card-fill` gradient |
+| modal scrim | `backdrop-blur-sm` + fade | flat `bg-black/65` |
+| drawer | `glass-2` + blur | blur set to `none` inline |
+| mobile nav / palette scrim | `backdrop-blur-sm` | flat scrim |
+| page behind a dialog | still painting + polling | `content-visibility: hidden` |
+
+### b) Requests that could never settle
+
+`apiFetch` used `fetch` with no timeout and no cancellation, and the page started
+overlapping requests on every click. With an unreachable API (NAT box, API
+stopped, Cloudflare hanging) the promise never settled, the spinner never
+stopped, and each click added another in-flight request.
+
+Now, in `src/utils/api.ts`:
+
+| Concern | Behaviour |
+| --- | --- |
+| reads | 20 s default (`DEFAULT_TIMEOUT_MS`) |
+| writes (installs, tunnels, certbot) | 180 s (`WRITE_TIMEOUT_MS`) |
+| per call | `timeoutMs:` override |
+| cancellation | `signal:` — page unmount, tab switch, dialog close |
+| failure shape | `ApiError` with `timeout` / `aborted` / `status` / `field` / `hints` |
+
+And in the page: the status read keeps one `AbortController` (a second Refresh
+cancels the first), the DNS tab uses a generation counter so a slow zone fetch
+can never overwrite a newer one, and every tab aborts on unmount. An aborted
+request is never reported as an error to the user.
+
+### Tests that keep it fixed
+
+- `src/tests/api-client.test.mjs` — real HTTP servers that hang: reads and writes
+  give up, caller aborts settle as "cancelled", already-aborted signals never hit
+  the network, normal/error responses are unchanged.
+- `src/tests/ui-budget.test.mjs` — fails if `.glass` regains a `backdrop-filter`,
+  if a scrim blurs the viewport, or if dialogs stop hiding the page behind them.
+- `src/tests/cloudflare-page.test.mjs` — every `apiFetch` in the page must pass a
+  `signal` or a `timeoutMs`; tabs must abort on unmount; aborts must not toast.
+
+`npm run test:api` runs all of them.

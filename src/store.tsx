@@ -224,9 +224,16 @@ export function PanelProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (!loggedIn || !prefs.refresh) return;
     let active = true;
+    let busy = false;
     const poll = async () => {
+      // A slow or unreachable API must not stack requests: with a 1 s interval
+      // and a 30 s DNS/TLS stall the old code queued 30 fetches and re-rendered
+      // every subscriber on each one. Skip a tick while one is still open.
+      if (busy) return;
+      if (typeof document !== "undefined" && document.hidden) return;
+      busy = true;
       try {
-        const s = await apiFetch<LiveSystemStats>("/api/stats");
+        const s = await apiFetch<LiveSystemStats>("/api/stats", { timeoutMs: 10_000 });
         if (!active) return;
         setLiveStats(s);
         setMetrics((m) => ({
@@ -239,6 +246,8 @@ export function PanelProvider({ children }: { children: ReactNode }) {
         }));
       } catch {
         if (!getToken() && active) setLoggedIn(false);
+      } finally {
+        busy = false;
       }
     };
     poll();
