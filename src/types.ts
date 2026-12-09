@@ -1,3 +1,4 @@
+cat <<'EOF' > src/types.ts
 export type Page =
   | "overview"
   | "domains"
@@ -10,6 +11,8 @@ export type Page =
   | "software"
   | "cron"
   | "logs"
+  | "terminal"
+  | "cloudflare"
   | "deploy"
   | "settings";
 
@@ -209,3 +212,4 @@ export interface Prefs {
   twoFactor: boolean;
   ipWhitelist: string[];
 }
+EOF
