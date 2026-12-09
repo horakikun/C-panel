@@ -287,6 +287,51 @@ app.post('/api/shell/exec', requireAuth, (req, res) => {
   session.proc.stdin.write(`${cmd}; pwd; echo ${marker}\n`);
 });
 
+// --- Lightweight Live-Streaming Terminal Endpoint ---
+app.post('/api/shell/stream', requireAuth, (req, res) => {
+  const { command, cwd } = req.body || {};
+  const cmd = String(command || '').trim();
+  if (!cmd) return res.status(400).end('Empty command');
+
+  res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+
+  const workDir = typeof cwd === 'string' && cwd.startsWith('/') && fs.existsSync(cwd) ? cwd : '/root';
+  const wrapped = `${cmd}\n__HOREKI_RC__=$?\nprintf "\\n__HOREKI_CWD__:%s\\n" "$PWD"\nexit $__HOREKI_RC__`;
+
+  const child = spawn('/bin/bash', ['-c', wrapped], {
+    cwd: workDir,
+    env: { ...process.env, TERM: 'xterm-256color', FORCE_COLOR: '0' }
+  });
+
+  const sendChunk = (chunk) => {
+    if (!res.writableEnded) {
+      const clean = chunk.toString('utf8').replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '');
+      res.write(clean);
+    }
+  };
+
+  child.stdout.on('data', sendChunk);
+  child.stderr.on('data', sendChunk);
+
+  child.on('close', () => {
+    if (!res.writableEnded) res.end();
+  });
+
+  child.on('error', (err) => {
+    if (!res.writableEnded) {
+      res.write(`\nError: ${err.message}\n`);
+      res.end();
+    }
+  });
+
+  req.on('close', () => {
+    if (!child.killed) child.kill('SIGTERM');
+  });
+});
+
 // --- Real Domain & Nginx Management ---
 app.get('/api/domains', requireAuth, (_req, res) => {
   const state = loadState();

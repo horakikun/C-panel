@@ -1,7 +1,5 @@
-cat <<'EOF' > src/pages/Terminal.tsx
 import { useEffect, useRef, useState } from "react";
 import { Plus, Trash2, X } from "lucide-react";
-import { apiFetch } from "../utils/api";
 
 interface LogEntry {
   id: number;
@@ -26,7 +24,7 @@ interface TermTab {
 function makeTab(index: number): TermTab {
   return {
     id: `tab-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-    title: `zsh / bash ${index}`,
+    title: `bash ${index}`,
     prompt: "root@horaki:~#",
     cwd: "/root",
     cmd: "",
@@ -37,12 +35,25 @@ function makeTab(index: number): TermTab {
       {
         id: Date.now() + index,
         prompt: "root@horaki:~#",
-        cmd: "uname -srm && uptime -p",
-        out: "Session ready. Click anywhere inside the terminal to type.",
+        cmd: "ready",
+        out: "Live streaming session ready. Click anywhere inside to type (Ctrl+C to stop running command).",
         ok: true,
       },
     ],
   };
+}
+
+function getAuthToken(): string {
+  try {
+    return (
+      localStorage.getItem("horeki_token") ||
+      localStorage.getItem("horeki_auth_token") ||
+      localStorage.getItem("token") ||
+      ""
+    );
+  } catch {
+    return "";
+  }
 }
 
 export function TerminalPage() {
@@ -52,17 +63,16 @@ export function TerminalPage() {
 
   const inputRef = useRef<HTMLInputElement | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
+  const abortMapRef = useRef<Record<string, AbortController>>({});
 
   const activeTab = tabs.find((t) => t.id === activeId) || tabs[0];
 
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [activeTab?.logs.length, activeTab?.id]);
+    bottomRef.current?.scrollIntoView({ behavior: "auto" });
+  }, [activeTab?.logs, activeTab?.id]);
 
   useEffect(() => {
-    const timer = window.setTimeout(() => {
-      inputRef.current?.focus();
-    }, 30);
+    const timer = window.setTimeout(() => inputRef.current?.focus(), 20);
     return () => window.clearTimeout(timer);
   }, [activeId]);
 
@@ -77,6 +87,9 @@ export function TerminalPage() {
   };
 
   const closeTab = (tabId: string) => {
+    abortMapRef.current[tabId]?.abort();
+    delete abortMapRef.current[tabId];
+
     if (tabs.length === 1) {
       const fresh = makeTab(1);
       setTabs([fresh]);
@@ -96,8 +109,15 @@ export function TerminalPage() {
     const q = String(rawCmd || "").trim();
     if (!q || tab.busy) return;
 
+    if (q === "clear") {
+      updateTab(tab.id, (prev) => ({ ...prev, cmd: "", logs: [] }));
+      return;
+    }
+
     const currentPrompt = tab.prompt;
     const entryId = Date.now();
+    const controller = new AbortController();
+    abortMapRef.current[tab.id] = controller;
 
     updateTab(tab.id, (prev) => ({
       ...prev,
@@ -105,47 +125,75 @@ export function TerminalPage() {
       busy: true,
       histIdx: -1,
       history: [q, ...prev.history.slice(0, 49)],
+      logs: [
+        ...prev.logs,
+        {
+          id: entryId,
+          prompt: currentPrompt,
+          cmd: q,
+          out: "",
+          ok: true,
+        },
+      ],
     }));
 
     try {
-      const res = await apiFetch<{ ok?: boolean; output?: string; cwd?: string; prompt?: string }>("/api/shell/exec", {
+      const token = getAuthToken();
+      const res = await fetch("/api/shell/stream", {
         method: "POST",
-        body: JSON.stringify({ command: q }),
+        credentials: "include",
+        signal: controller.signal,
+        headers: {
+          "Content-Type": "application/json",
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({ command: q, cwd: tab.cwd }),
       });
-      updateTab(tab.id, (prev) => ({
-        ...prev,
-        busy: false,
-        cwd: res?.cwd || prev.cwd,
-        prompt: res?.prompt || prev.prompt,
-        logs: [
-          ...prev.logs,
-          {
-            id: entryId,
-            prompt: currentPrompt,
-            cmd: q,
-            out: res?.output ?? "(ok)",
-            ok: res?.ok !== false,
-          },
-        ],
-      }));
+
+      if (!res.ok || !res.body) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const chunk = decoder.decode(value, { stream: true });
+
+        const cwdMatch = chunk.match(/\n?__HOREKI_CWD__:([^\n]+)\n?/);
+        const cleanChunk = cwdMatch ? chunk.replace(cwdMatch[0], "") : chunk;
+        const nextCwd = cwdMatch ? cwdMatch[1].trim() : null;
+
+        updateTab(tab.id, (prev) => {
+          const updatedCwd = nextCwd || prev.cwd;
+          const shortDir = updatedCwd === "/root" ? "~" : updatedCwd;
+          return {
+            ...prev,
+            cwd: updatedCwd,
+            prompt: `root@horaki:${shortDir}#`,
+            logs: prev.logs.map((entry) =>
+              entry.id === entryId ? { ...entry, out: entry.out + cleanChunk } : entry
+            ),
+          };
+        });
+      }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : "Execution failed";
+      const isAbort = err instanceof DOMException && err.name === "AbortError";
+      const msg = isAbort ? "^C" : err instanceof Error ? err.message : "Execution failed";
       updateTab(tab.id, (prev) => ({
         ...prev,
-        busy: false,
-        logs: [
-          ...prev.logs,
-          {
-            id: entryId,
-            prompt: currentPrompt,
-            cmd: q,
-            out: msg,
-            ok: false,
-          },
-        ],
+        logs: prev.logs.map((entry) =>
+          entry.id === entryId
+            ? { ...entry, out: entry.out + (entry.out ? "\n" : "") + msg, ok: isAbort }
+            : entry
+        ),
       }));
     } finally {
-      window.setTimeout(() => inputRef.current?.focus(), 20);
+      delete abortMapRef.current[tab.id];
+      updateTab(tab.id, (prev) => ({ ...prev, busy: false }));
+      window.setTimeout(() => inputRef.current?.focus(), 10);
     }
   };
 
@@ -250,13 +298,15 @@ export function TerminalPage() {
                   <span className="text-emerald-400 font-semibold select-none">{entry.prompt}</span>
                   <span className="text-white break-all">{entry.cmd}</span>
                 </div>
-                <pre
-                  className={`mt-1 whitespace-pre-wrap break-words ${
-                    entry.ok ? "text-zinc-300" : "text-rose-400"
-                  }`}
-                >
-                  {entry.out}
-                </pre>
+                {entry.out && (
+                  <pre
+                    className={`mt-1 whitespace-pre-wrap break-words ${
+                      entry.ok ? "text-zinc-300" : "text-rose-400"
+                    }`}
+                  >
+                    {entry.out}
+                  </pre>
+                )}
               </div>
             ))}
 
@@ -272,7 +322,7 @@ export function TerminalPage() {
 
               <div className="relative flex-1 min-w-0 flex items-center">
                 <span className="whitespace-pre-wrap break-all text-white">
-                  {activeTab.busy ? "Running command..." : activeTab.cmd}
+                  {activeTab.busy ? "" : activeTab.cmd}
                 </span>
                 <span
                   aria-hidden="true"
@@ -285,14 +335,20 @@ export function TerminalPage() {
                   ref={inputRef}
                   type="text"
                   value={activeTab.cmd}
-                  disabled={activeTab.busy}
                   onFocus={() => setFocused(true)}
                   onBlur={() => setFocused(false)}
                   onChange={(e) => {
+                    if (activeTab.busy) return;
                     const val = e.target.value;
                     updateTab(activeTab.id, (prev) => ({ ...prev, cmd: val }));
                   }}
                   onKeyDown={(e) => {
+                    if (e.ctrlKey && e.key.toLowerCase() === "c" && activeTab.busy) {
+                      e.preventDefault();
+                      abortMapRef.current[activeTab.id]?.abort();
+                      return;
+                    }
+                    if (activeTab.busy) return;
                     if (e.key === "ArrowUp") {
                       e.preventDefault();
                       const nextIdx = Math.min(activeTab.history.length - 1, activeTab.histIdx + 1);
@@ -336,4 +392,3 @@ export function TerminalPage() {
 }
 
 export default TerminalPage;
-EOF
