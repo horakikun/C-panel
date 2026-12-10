@@ -1,4 +1,3 @@
-cat <<'EOF' > src/types.ts
 export type Page =
   | "overview"
   | "domains"
@@ -212,4 +211,3 @@ export interface Prefs {
   twoFactor: boolean;
   ipWhitelist: string[];
 }
-EOF

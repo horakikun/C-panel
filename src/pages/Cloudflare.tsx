@@ -1,4 +1,3 @@
-cat <<'EOF' > src/pages/Cloudflare.tsx
 import { useCallback, useEffect, useState } from "react";
 import { apiFetch, copyText, errorHints, errorMessage } from "../utils/api";
 import { usePanel } from "../store";
@@ -609,4 +608,3 @@ export function CloudflarePage() {
 }
 
 export default CloudflarePage;
-EOF
