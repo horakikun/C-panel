@@ -137,8 +137,21 @@ function getNetworkStats() {
   }
 }
 
+function getRequestToken(req) {
+  return (
+    (req.headers.authorization || '').replace('Bearer ', '').trim() ||
+    String(req.query.token || '').trim()
+  );
+}
+
+function isAuthedToken(token) {
+  if (!token) return false;
+  const state = loadState();
+  return Boolean(state.sessions && state.sessions[token]);
+}
+
 function requireAuth(req, res, next) {
-  const token = (req.headers.authorization || '').replace('Bearer ', '').trim();
+  const token = getRequestToken(req);
   const state = loadState();
   if (!token || !state.sessions[token]) {
     return res.status(401).json({ error: 'Unauthorized' });
@@ -263,14 +276,14 @@ app.get('/api/monitoring/logs', requireAuth, async (req, res) => {
 // SSE live stream (1s). EventSource cannot set Authorization headers,
 // so the panel token is also accepted via ?token=.
 app.get('/api/monitoring/stream', (req, res) => {
-  const token = (req.headers.authorization || '').replace('Bearer ', '').trim() || String(req.query.token || '');
-  const state = loadState();
-  if (!token || !state.sessions[token]) {
+  const token = getRequestToken(req);
+  if (!isAuthedToken(token)) {
     return res.status(401).json({ error: 'Unauthorized' });
   }
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache, no-transform');
   res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
   res.flushHeaders?.();
   const send = async () => {
     try {
@@ -285,7 +298,7 @@ app.get('/api/monitoring/stream', (req, res) => {
   req.on('close', () => clearInterval(timer));
 });
 
-// --- Persistent Bash Web Terminal ---
+// --- Persistent Bash Web Terminal (Legacy Exec for WebTerminal widget) ---
 const shellSessions = new Map();
 
 function getOrCreateShell(sessionKey) {
@@ -369,7 +382,7 @@ app.post('/api/shell/exec', requireAuth, (req, res) => {
   session.proc.stdin.write(`${cmd}; pwd; echo ${marker}\n`);
 });
 
-// --- Lightweight Live-Streaming Terminal Endpoint ---
+// --- Lightweight Live-Streaming Terminal Endpoint (Legacy Fallback) ---
 app.post('/api/shell/stream', requireAuth, (req, res) => {
   const { command, cwd } = req.body || {};
   const cmd = String(command || '').trim();
@@ -412,6 +425,460 @@ app.post('/api/shell/stream', requireAuth, (req, res) => {
   req.on('close', () => {
     if (!child.killed) child.kill('SIGTERM');
   });
+});
+
+// --- Real Persistent PTY Shell over SSE + HTTP (Zero External Dependencies) ---
+const ptySessions = new Map();
+
+const PYTHON_PTY_BRIDGE = [
+  'import errno, fcntl, os, pty, select, signal, struct, sys, termios',
+  'ESC = chr(27)',
+  'BS = chr(92)',
+  'NL = chr(10)',
+  'BNL = bytes([10])',
+  'cols = max(20, min(500, int(sys.argv[1]))) if len(sys.argv) > 1 else 100',
+  'rows = max(5, min(200, int(sys.argv[2]))) if len(sys.argv) > 2 else 30',
+  'start_cwd = sys.argv[3] if len(sys.argv) > 3 and os.path.isdir(sys.argv[3]) else "/root"',
+  'if not os.path.isdir(start_cwd):',
+  '    start_cwd = os.path.expanduser("~")',
+  'pid, fd = pty.fork()',
+  'if pid == 0:',
+  '    try:',
+  '        os.chdir(start_cwd)',
+  '    except Exception:',
+  '        os.chdir("/")',
+  '    env = os.environ.copy()',
+  '    env.setdefault("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")',
+  '    env.setdefault("HOME", start_cwd if os.path.isdir(start_cwd) else "/root")',
+  '    env["TERM"] = "xterm-256color"',
+  '    env["COLORTERM"] = "truecolor"',
+  '    env["HISTCONTROL"] = "ignoreboth"',
+  '    env["PS1"] = f"{BS}[{ESC}[1;32m{BS}]{BS}u@{BS}h:{BS}w{BS}[{ESC}[0m{BS}]{BS}$ "',
+  '    os.execvpe("/bin/bash", ["/bin/bash", "--norc", "--noprofile", "-i"], env)',
+  'try:',
+  '    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))',
+  'except Exception:',
+  '    pass',
+  'sys.stderr.write(f"__PID__:{pid}{NL}")',
+  'sys.stderr.flush()',
+  'def write_all(target_fd, payload):',
+  '    mv = memoryview(payload)',
+  '    while mv:',
+  '        n = os.write(target_fd, mv)',
+  '        mv = mv[n:]',
+  'def cleanup(*_args):',
+  '    try:',
+  '        os.killpg(pid, signal.SIGHUP)',
+  '    except Exception:',
+  '        pass',
+  '    try:',
+  '        os.kill(pid, signal.SIGTERM)',
+  '    except Exception:',
+  '        pass',
+  '    os._exit(0)',
+  'signal.signal(signal.SIGTERM, cleanup)',
+  'signal.signal(signal.SIGINT, cleanup)',
+  'ctrl_fd = 3',
+  'ctrl_buf = b""',
+  'watch = [fd, 0, ctrl_fd]',
+  'try:',
+  '    while True:',
+  '        try:',
+  '            r, _, _ = select.select(watch, [], [], 0.25)',
+  '        except InterruptedError:',
+  '            continue',
+  '        except ValueError:',
+  '            break',
+  '        if fd in r:',
+  '            try:',
+  '                chunk = os.read(fd, 4096)',
+  '                if not chunk:',
+  '                    break',
+  '                write_all(1, chunk)',
+  '            except OSError as e:',
+  '                if e.errno == errno.EIO:',
+  '                    break',
+  '                raise',
+  '        if 0 in r:',
+  '            try:',
+  '                chunk = os.read(0, 4096)',
+  '                if not chunk:',
+  '                    break',
+  '                write_all(fd, chunk)',
+  '            except OSError:',
+  '                break',
+  '        if ctrl_fd in r:',
+  '            try:',
+  '                cchunk = os.read(ctrl_fd, 1024)',
+  '                if not cchunk:',
+  '                    watch.remove(ctrl_fd)',
+  '                else:',
+  '                    ctrl_buf += cchunk',
+  '                    while BNL in ctrl_buf:',
+  '                        line, ctrl_buf = ctrl_buf.split(BNL, 1)',
+  '                        parts = line.decode("utf-8", "ignore").strip().split()',
+  '                        if len(parts) == 3 and parts[0] == "RESIZE":',
+  '                            try:',
+  '                                c = max(20, min(500, int(parts[1])))',
+  '                                rw = max(5, min(200, int(parts[2])))',
+  '                                fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rw, c, 0, 0))',
+  '                                os.killpg(pid, signal.SIGWINCH)',
+  '                            except Exception:',
+  '                                pass',
+  '            except OSError:',
+  '                if ctrl_fd in watch:',
+  '                    watch.remove(ctrl_fd)',
+  '        wpid, _status = os.waitpid(pid, os.WNOHANG)',
+  '        if wpid == pid:',
+  '            while True:',
+  '                try:',
+  '                    r2, _, _ = select.select([fd], [], [], 0.05)',
+  '                    if not r2:',
+  '                        break',
+  '                    rem = os.read(fd, 4096)',
+  '                    if not rem:',
+  '                        break',
+  '                    write_all(1, rem)',
+  '                except OSError:',
+  '                    break',
+  '            break',
+  'finally:',
+  '    try:',
+  '        os.close(fd)',
+  '    except Exception:',
+  '        pass',
+  '    try:',
+  '        os.killpg(pid, signal.SIGHUP)',
+  '    except Exception:',
+  '        pass'
+].join('\n');
+
+let hasPython3 = null;
+function checkPython3() {
+  if (hasPython3 !== null) return hasPython3;
+  try {
+    execSync('python3 -c "import pty"', { stdio: 'ignore' });
+    hasPython3 = true;
+  } catch {
+    hasPython3 = false;
+  }
+  return hasPython3;
+}
+
+function readProcessCwd(pid, fallback) {
+  if (!pid) return fallback;
+  try {
+    return fs.readlinkSync(`/proc/${pid}/cwd`) || fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function sseSend(res, payload) {
+  if (!res || res.writableEnded) return;
+  try {
+    res.write(`data: ${JSON.stringify(payload)}\n\n`);
+  } catch {
+    // Ignore closed socket writes
+  }
+}
+
+function destroyPtySession(sessionId) {
+  const session = ptySessions.get(sessionId);
+  if (!session) return;
+  ptySessions.delete(sessionId);
+  if (session.orphanTimer) clearTimeout(session.orphanTimer);
+  if (session.heartbeatTimer) clearInterval(session.heartbeatTimer);
+  if (session.cwdTimer) clearInterval(session.cwdTimer);
+  try {
+    if (session.ctrlPipe && !session.ctrlPipe.destroyed) session.ctrlPipe.end();
+  } catch {
+    // ignore
+  }
+  try {
+    if (session.shellPid) process.kill(-session.shellPid, 'SIGHUP');
+  } catch {
+    // ignore
+  }
+  try {
+    if (session.proc && !session.proc.killed) session.proc.kill('SIGTERM');
+  } catch {
+    // ignore
+  }
+  try {
+    if (session.res && !session.res.writableEnded) session.res.end();
+  } catch {
+    // ignore
+  }
+}
+
+function createPtySession({ cols = 100, rows = 30, cwd = '/root' }) {
+  const id = crypto.randomBytes(12).toString('hex');
+  const startCwd = typeof cwd === 'string' && cwd.startsWith('/') && fs.existsSync(cwd)
+    ? cwd
+    : (fs.existsSync('/root') ? '/root' : os.homedir());
+
+  const usePty = checkPython3();
+  const safeCols = Math.max(20, Math.min(500, Number(cols) || 100));
+  const safeRows = Math.max(5, Math.min(200, Number(rows) || 30));
+
+  let proc;
+  let ctrlPipe = null;
+  if (usePty) {
+    proc = spawn('python3', ['-u', '-c', PYTHON_PTY_BRIDGE, String(safeCols), String(safeRows), startCwd], {
+      cwd: startCwd,
+      env: { ...process.env, TERM: 'xterm-256color', COLORTERM: 'truecolor' },
+      stdio: ['pipe', 'pipe', 'pipe', 'pipe']
+    });
+    ctrlPipe = proc.stdio[3];
+  } else {
+    proc = spawn('/bin/bash', ['--norc', '--noprofile', '-i'], {
+      cwd: startCwd,
+      env: { ...process.env, TERM: 'xterm-256color' },
+      stdio: ['pipe', 'pipe', 'pipe']
+    });
+  }
+
+  const session = {
+    id,
+    proc,
+    ctrlPipe,
+    usePty,
+    shellPid: usePty ? null : proc.pid,
+    cwd: startCwd,
+    backlog: '',
+    exited: false,
+    exitCode: null,
+    res: null,
+    orphanTimer: null,
+    heartbeatTimer: null,
+    cwdTimer: null,
+    lastActive: Date.now()
+  };
+
+  const emitOutput = (chunkStr) => {
+    session.lastActive = Date.now();
+    if (session.res && !session.res.writableEnded) {
+      sseSend(session.res, { type: 'output', data: chunkStr });
+    } else {
+      session.backlog += chunkStr;
+      if (session.backlog.length > 65536) {
+        session.backlog = session.backlog.slice(-65536);
+      }
+    }
+  };
+
+  proc.stdout.on('data', (buf) => {
+    emitOutput(buf.toString('utf8'));
+  });
+
+  proc.stderr.on('data', (buf) => {
+    const text = buf.toString('utf8');
+    if (usePty) {
+      const m = text.match(/__PID__:(\d+)/);
+      if (m) {
+        session.shellPid = Number(m[1]);
+        const rest = text.replace(/__PID__:\d+\r?\n?/, '');
+        if (rest) emitOutput(rest);
+        return;
+      }
+    }
+    emitOutput(text);
+  });
+
+  proc.on('exit', (code) => {
+    session.exited = true;
+    session.exitCode = code ?? 0;
+    if (session.res && !session.res.writableEnded) {
+      sseSend(session.res, { type: 'exit', code: session.exitCode });
+      session.res.end();
+    }
+    setTimeout(() => destroyPtySession(id), 5000);
+  });
+
+  proc.on('error', (err) => {
+    emitOutput(`\r\n[shell error: ${err.message}]\r\n`);
+    session.exited = true;
+    session.exitCode = 1;
+    if (session.res && !session.res.writableEnded) {
+      sseSend(session.res, { type: 'exit', code: 1 });
+      session.res.end();
+    }
+    setTimeout(() => destroyPtySession(id), 5000);
+  });
+
+  // Poll /proc/<pid>/cwd so tab title & status bar track `cd` live without marker hacks
+  session.cwdTimer = setInterval(() => {
+    if (session.exited) return;
+    const nextCwd = readProcessCwd(session.shellPid, session.cwd);
+    if (nextCwd && nextCwd !== session.cwd) {
+      session.cwd = nextCwd;
+      if (session.res && !session.res.writableEnded) {
+        sseSend(session.res, { type: 'cwd', cwd: nextCwd });
+      }
+    }
+  }, 400);
+
+  // Auto-clean if no SSE client attaches within 30s
+  session.orphanTimer = setTimeout(() => {
+    if (!session.res) destroyPtySession(id);
+  }, 30000);
+
+  ptySessions.set(id, session);
+  return session;
+}
+
+app.post('/api/shell/pty/create', requireAuth, (req, res) => {
+  const { cols, rows, cwd } = req.body || {};
+  try {
+    const session = createPtySession({ cols, rows, cwd });
+    res.json({
+      sessionId: session.id,
+      cwd: session.cwd,
+      pty: session.usePty,
+      hostname: os.hostname(),
+      user: os.userInfo().username || 'root'
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/shell/pty/stream', (req, res) => {
+  const token = getRequestToken(req);
+  if (!isAuthedToken(token)) {
+    return res.status(401).json({ error: 'Unauthorized' });
+  }
+  const sessionId = String(req.query.sessionId || '').trim();
+  const session = ptySessions.get(sessionId);
+  if (!session) {
+    return res.status(404).json({ error: 'Terminal session not found' });
+  }
+
+  if (session.orphanTimer) {
+    clearTimeout(session.orphanTimer);
+    session.orphanTimer = null;
+  }
+  if (session.heartbeatTimer) {
+    clearInterval(session.heartbeatTimer);
+    session.heartbeatTimer = null;
+  }
+  if (session.res && !session.res.writableEnded) {
+    try {
+      session.res.end();
+    } catch {
+      // ignore
+    }
+  }
+
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+
+  session.res = res;
+  session.lastActive = Date.now();
+
+  sseSend(res, { type: 'ready', cwd: session.cwd, pty: session.usePty });
+  if (session.backlog) {
+    sseSend(res, { type: 'output', data: session.backlog });
+    session.backlog = '';
+  }
+  if (session.exited) {
+    sseSend(res, { type: 'exit', code: session.exitCode ?? 0 });
+    res.end();
+    return;
+  }
+
+  // Keep Nginx reverse proxy connection alive while terminal is idle
+  session.heartbeatTimer = setInterval(() => {
+    if (!res.writableEnded) {
+      try {
+        res.write(': ping\n\n');
+      } catch {
+        // ignore
+      }
+    }
+  }, 20000);
+
+  req.on('close', () => {
+    if (session.heartbeatTimer) {
+      clearInterval(session.heartbeatTimer);
+      session.heartbeatTimer = null;
+    }
+    if (session.res === res) {
+      session.res = null;
+      // Grace period before killing in case of transient reconnect
+      session.orphanTimer = setTimeout(() => {
+        if (!session.res) destroyPtySession(sessionId);
+      }, 25000);
+    }
+  });
+});
+
+app.post('/api/shell/pty/input', requireAuth, (req, res) => {
+  const { sessionId, data } = req.body || {};
+  const session = ptySessions.get(String(sessionId || ''));
+  if (!session || session.exited) {
+    return res.status(404).json({ error: 'Terminal session not active' });
+  }
+  const text = String(data ?? '');
+  if (!text) return res.json({ ok: true });
+
+  session.lastActive = Date.now();
+  try {
+    if (!session.usePty && text === '\x03') {
+      session.proc.kill('SIGINT');
+    } else if (session.proc.stdin && !session.proc.stdin.destroyed) {
+      session.proc.stdin.write(text);
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/shell/pty/resize', requireAuth, (req, res) => {
+  const { sessionId, cols, rows } = req.body || {};
+  const session = ptySessions.get(String(sessionId || ''));
+  if (!session || session.exited) {
+    return res.json({ ok: false });
+  }
+  const c = Math.max(20, Math.min(500, Number(cols) || 100));
+  const r = Math.max(5, Math.min(200, Number(rows) || 30));
+  try {
+    if (session.ctrlPipe && !session.ctrlPipe.destroyed) {
+      session.ctrlPipe.write(`RESIZE ${c} ${r}\n`);
+    }
+    res.json({ ok: true });
+  } catch {
+    res.json({ ok: false });
+  }
+});
+
+app.post('/api/shell/pty/close', (req, res) => {
+  const token = getRequestToken(req);
+  if (!isAuthedToken(token)) {
+    return res.status(401).json({ error: 'Unauthorized' });
+  }
+  const sessionId = String(req.body?.sessionId || req.query.sessionId || '').trim();
+  if (sessionId) destroyPtySession(sessionId);
+  res.json({ ok: true });
+});
+
+function cleanupAllPtys() {
+  for (const id of Array.from(ptySessions.keys())) {
+    destroyPtySession(id);
+  }
+}
+process.on('SIGTERM', () => {
+  cleanupAllPtys();
+  process.exit(0);
+});
+process.on('SIGINT', () => {
+  cleanupAllPtys();
+  process.exit(0);
 });
 
 // --- Real Domain & Nginx Management ---
