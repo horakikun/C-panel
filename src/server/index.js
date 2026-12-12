@@ -5,8 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { execSync, spawn } from 'node:child_process';
-import http from 'node:http';
-import { WebSocketServer } from 'ws';
+import { collectMetrics, collectProcesses, collectServices, getLogSources, readLogs } from './monitoring.js';
 
 const app = express();
 const PORT = process.env.HOREKI_API_PORT || 8091;
@@ -148,16 +147,6 @@ function requireAuth(req, res, next) {
   next();
 }
 
-function isAuthedToken(token) {
-  if (!token) return false;
-  try {
-    const state = loadState();
-    return !!state.sessions[token];
-  } catch {
-    return false;
-  }
-}
-
 // --- Public Health & Auth ---
 app.get('/api/health', (_req, res) => {
   res.json({ ok: true, hostname: os.hostname(), uptime: os.uptime(), ips: getServerIps() });
@@ -186,33 +175,114 @@ app.post('/api/auth/logout', requireAuth, (req, res) => {
 });
 
 // --- Real Live System Stats + Real IPs ---
-app.get('/api/stats', requireAuth, (_req, res) => {
-  const totalMem = os.totalmem();
-  const freeMem = os.freemem();
-  const usedMem = totalMem - freeMem;
-  const cpus = os.cpus();
+app.get('/api/stats', requireAuth, async (_req, res) => {
+  try {
+    const m = await collectMetrics();
+    const primaryDisk = m.disks.find((d) => d.mount === '/') || m.disks[0];
+    const rxTotal = m.network.interfaces.filter((i) => i.name !== 'lo').reduce((a, i) => a + i.rxBytes, 0);
+    const txTotal = m.network.interfaces.filter((i) => i.name !== 'lo').reduce((a, i) => a + i.txBytes, 0);
+    res.json({
+      hostname: m.hostname,
+      platform: m.platform,
+      uptimeSeconds: m.uptimeSeconds,
+      ips: getServerIps(),
+      cpu: {
+        model: m.cpu.model || 'Unknown CPU',
+        cores: m.cpu.logicalCores,
+        usagePercent: m.cpu.usagePercent ?? 0,
+        loadAvg: m.cpu.loadAvg,
+        perCore: m.cpu.perCore,
+        breakdown: { user: m.cpu.user, system: m.cpu.system, iowait: m.cpu.iowait, idle: m.cpu.idle },
+        physicalCores: m.cpu.physicalCores,
+        freqGHz: m.cpu.freqGHz,
+        load1m: m.cpu.loadAvg[0],
+      },
+      memory: {
+        totalBytes: m.memory.totalBytes,
+        usedBytes: m.memory.usedBytes,
+        freeBytes: m.memory.freeBytes,
+        percent: m.memory.usedPercent,
+        breakdown: m.memory,
+      },
+      disk: primaryDisk
+        ? { totalBytes: primaryDisk.totalBytes, usedBytes: primaryDisk.usedBytes, freeBytes: primaryDisk.availableBytes, percent: primaryDisk.usedPercent }
+        : { totalBytes: 0, usedBytes: 0, freeBytes: 0, percent: 0 },
+      network: { rxBytes: rxTotal, txBytes: txTotal, rxBps: m.network.rxBps, txBps: m.network.txBps, selectedInterface: m.network.selectedInterface },
+      timestamp: m.timestamp,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
 
-  res.json({
-    hostname: os.hostname(),
-    platform: `${os.type()} ${os.release()} (${os.arch()})`,
-    uptimeSeconds: Math.floor(os.uptime()),
-    ips: getServerIps(),
-    cpu: {
-      model: cpus[0]?.model || 'vCPU',
-      cores: cpus.length,
-      usagePercent: getCpuPercent(),
-      loadAvg: os.loadavg().map((n) => Number(n.toFixed(2)))
-    },
-    memory: {
-      totalBytes: totalMem,
-      usedBytes: usedMem,
-      freeBytes: freeMem,
-      percent: Number(((usedMem / totalMem) * 100).toFixed(1))
-    },
-    disk: getDiskStats(),
-    network: getNetworkStats(),
-    timestamp: Date.now()
-  });
+// --- Real Linux / LXC Monitoring (ZERO synthetic data — /proc + /sys only) ---
+app.get('/api/monitoring/metrics', requireAuth, async (req, res) => {
+  try {
+    res.json(await collectMetrics(req.query.iface || undefined));
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/monitoring/processes', requireAuth, async (req, res) => {
+  try {
+    const [proc, services] = await Promise.all([
+      Promise.resolve(collectProcesses(Number(req.query.limit || 25))),
+      collectServices().catch(() => []),
+    ]);
+    res.json({ ...proc, services });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/monitoring/logs/sources', requireAuth, async (_req, res) => {
+  try {
+    res.json(await getLogSources());
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/monitoring/logs', requireAuth, async (req, res) => {
+  try {
+    const data = await readLogs({
+      source: String(req.query.source || 'access'),
+      vhost: String(req.query.vhost || ''),
+      lines: Number(req.query.lines || 200),
+      level: String(req.query.level || 'all'),
+      statusClass: String(req.query.status || ''),
+      q: String(req.query.q || ''),
+    });
+    res.json(data);
+  } catch (err) {
+    res.status(err.status || 500).json({ error: err.message });
+  }
+});
+
+// SSE live stream (1s). EventSource cannot set Authorization headers,
+// so the panel token is also accepted via ?token=.
+app.get('/api/monitoring/stream', (req, res) => {
+  const token = (req.headers.authorization || '').replace('Bearer ', '').trim() || String(req.query.token || '');
+  const state = loadState();
+  if (!token || !state.sessions[token]) {
+    return res.status(401).json({ error: 'Unauthorized' });
+  }
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders?.();
+  const send = async () => {
+    try {
+      const m = await collectMetrics(req.query.iface || undefined);
+      res.write(`data: ${JSON.stringify(m)}\n\n`);
+    } catch (e) {
+      res.write(`event: error\ndata: ${JSON.stringify({ error: String(e?.message || e) })}\n\n`);
+    }
+  };
+  send();
+  const timer = setInterval(send, 1000);
+  req.on('close', () => clearInterval(timer));
 });
 
 // --- Persistent Bash Web Terminal ---
@@ -645,132 +715,6 @@ app.delete('/api/ftp/users/:username', requireAuth, (req, res) => {
   }
 });
 
-// --- WebSocket PTY Shell ---
-const server = http.createServer(app);
-const wss = new WebSocketServer({ noServer: true });
-
-server.on('upgrade', (req, socket, head) => {
-  let url;
-  try {
-    url = new URL(req.url, 'http://localhost');
-  } catch {
-    socket.destroy();
-    return;
-  }
-  if (url.pathname !== '/api/shell/ws') {
-    socket.destroy();
-    return;
-  }
-  const token = url.searchParams.get('token') || String(req.headers.authorization || '').replace('Bearer ', '').trim();
-  if (!isAuthedToken(token)) {
-    socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
-    socket.destroy();
-    return;
-  }
-  wss.handleUpgrade(req, socket, head, (ws) => {
-    wss.emit('connection', ws, req, token);
-  });
-});
-
-wss.on('connection', (ws) => {
-  void handleShellWs(ws);
-});
-
-async function handleShellWs(ws) {
-  const cols = 80;
-  const rows = 24;
-  let ptyProcess = null;
-
-  const send = (obj) => {
-    if (ws.readyState === 1) {
-      try {
-        ws.send(JSON.stringify(obj));
-      } catch {
-        /* ignore */
-      }
-    }
-  };
-
-  try {
-    const nodePty = await import('node-pty');
-    const pty = nodePty.spawn('/bin/bash', [], {
-      name: 'xterm-256color',
-      cols,
-      rows,
-      cwd: '/root',
-      env: { ...process.env, TERM: 'xterm-256color', COLORTERM: 'truecolor', PS1: '' }
-    });
-    ptyProcess = pty;
-    pty.onData((data) => send({ type: 'output', data }));
-    pty.onExit(({ exitCode }) => send({ type: 'exit', code: exitCode ?? 0 }));
-  } catch (err) {
-    const child = spawn('/bin/bash', [], {
-      cwd: '/root',
-      env: { ...process.env, TERM: 'xterm-256color', PS1: '' },
-      stdio: ['pipe', 'pipe', 'pipe']
-    });
-    child.stdout.on('data', (d) => send({ type: 'output', data: d.toString('utf8') }));
-    child.stderr.on('data', (d) => send({ type: 'output', data: d.toString('utf8') }));
-    child.on('exit', (code) => send({ type: 'exit', code: code ?? 0 }));
-    ptyProcess = {
-      write: (d) => {
-        try {
-          child.stdin.write(d);
-        } catch {
-          /* ignore */
-        }
-      },
-      resize: () => {},
-      kill: () => {
-        try {
-          child.kill();
-        } catch {
-          /* ignore */
-        }
-      }
-    };
-  }
-
-  send({ type: 'ready' });
-
-  ws.on('message', (raw) => {
-    let msg = null;
-    try {
-      msg = JSON.parse(String(raw));
-    } catch {
-      msg = { type: 'input', data: String(raw) };
-    }
-    if (!msg || typeof msg !== 'object') return;
-    if (msg.type === 'input') {
-      try {
-        ptyProcess?.write(String(msg.data ?? ''));
-      } catch {
-        /* ignore */
-      }
-    } else if (msg.type === 'resize') {
-      const c = Number(msg.cols) || cols;
-      const r = Number(msg.rows) || rows;
-      try {
-        ptyProcess?.resize?.(c, r);
-      } catch {
-        /* ignore */
-      }
-    } else if (msg.type === 'ping') {
-      send({ type: 'pong' });
-    }
-  });
-
-  const cleanup = () => {
-    try {
-      ptyProcess?.kill?.();
-    } catch {
-      /* ignore */
-    }
-  };
-  ws.on('close', cleanup);
-  ws.on('error', cleanup);
-}
-
-server.listen(PORT, '127.0.0.1', () => {
+app.listen(PORT, '127.0.0.1', () => {
   console.log(`Horeki Backend Agent listening on 127.0.0.1:${PORT}`);
 });

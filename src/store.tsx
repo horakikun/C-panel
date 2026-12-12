@@ -27,10 +27,10 @@ export interface LiveSystemStats {
   platform: string;
   uptimeSeconds: number;
   ips: { publicIpv4: string; localIpv4: string };
-  cpu: { model: string; cores: number; usagePercent: number; loadAvg: number[] };
+  cpu: { model: string; cores: number; usagePercent: number; loadAvg: number[]; perCore?: (number | null)[] };
   memory: { totalBytes: number; usedBytes: number; freeBytes: number; percent: number };
   disk: { totalBytes: number; usedBytes: number; freeBytes: number; percent: number };
-  network: { rxBytes: number; txBytes: number };
+  network: { rxBytes: number; txBytes: number; rxBps?: number | null; txBps?: number | null };
 }
 
 export type NewDomain = Pick<Domain, "name" | "root" | "php" | "server" | "app" | "forceHttps" | "hsts" | "backup"> & { ssl: boolean };
@@ -202,7 +202,7 @@ export function PanelProvider({ children }: { children: ReactNode }) {
   }, []);
 
   /* real live server telemetry */
-  const [metrics, setMetrics] = useState<Metrics>(() => M.seedMetrics());
+  const [metrics, setMetrics] = useState<Metrics>({ cpu: [], mem: [], rx: [], tx: [], cores: [] }); // real samples only — filled by /api/stats, never seeded
   const [liveStats, setLiveStats] = useState<LiveSystemStats | null>(null);
   const [prefs, setPrefsState] = useState<Prefs>(defaultPrefs);
   const setPrefs = useCallback((patch: Partial<Prefs>) => setPrefsState((p) => ({ ...p, ...patch })), []);
@@ -217,11 +217,13 @@ export function PanelProvider({ children }: { children: ReactNode }) {
         setLiveStats(s);
         setMetrics((m) => ({
           ...m,
-          cpu: [...m.cpu.slice(1), s.cpu.usagePercent],
-          mem: [...m.mem.slice(1), s.memory.percent],
-          cores: Array.from({ length: Math.min(s.cpu.cores, 16) }, (_, idx) =>
-            Math.min(100, Math.max(1, Math.round(s.cpu.usagePercent + ((idx % 3) - 1) * 4)))
-          ),
+          cpu: [...m.cpu.slice(-39), s.cpu.usagePercent],
+          mem: [...m.mem.slice(-39), s.memory.percent],
+          // real net rates (Mbps) when the collector has two samples; otherwise keep history
+          rx: s.network.rxBps !== null && s.network.rxBps !== undefined ? [...m.rx.slice(-39), (s.network.rxBps * 8) / 1e6] : m.rx,
+          tx: s.network.txBps !== null && s.network.txBps !== undefined ? [...m.tx.slice(-39), (s.network.txBps * 8) / 1e6] : m.tx,
+          // real per-core utilization from /proc/stat deltas — never derived jitter
+          cores: s.cpu.perCore && s.cpu.perCore.length ? s.cpu.perCore.map((v) => v ?? 0) : m.cores,
         }));
       } catch {
         if (!getToken() && active) setLoggedIn(false);

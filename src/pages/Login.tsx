@@ -22,6 +22,8 @@ export function Login() {
   const [loading, setLoading] = useState(false);
   const [done, setDone] = useState(false);
   const [resetOpen, setResetOpen] = useState(false);
+  const [resetUser, setResetUser] = useState("");
+  const [resetSent, setResetSent] = useState(false);
   const [serverHost, setServerHost] = useState("horaki");
   const [apiOnline, setApiOnline] = useState(false);
 
@@ -179,7 +181,8 @@ export function Login() {
                   </>
                 )}
               </Button>
-            </form>
+            <p className="mt-3 text-center text-[11px] text-fg-3">Preview demo account (Supabase Auth): <span className="font-mono text-fg-2">admin@horeki.local</span> · <span className="font-mono text-fg-2">password123</span><br/>On your Ubuntu server, use the horeki-api admin you configured.</p>
+          </form>
 
             <div className="divider-text my-6">default credentials</div>
             <button
@@ -222,6 +225,7 @@ export function Login() {
         open={resetOpen}
         onClose={() => {
           setResetOpen(false);
+          setResetSent(false);
         }}
         title="Reset admin password"
         description="Reset directly on your server via SSH/LXC."

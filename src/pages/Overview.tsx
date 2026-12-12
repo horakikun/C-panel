@@ -1,9 +1,9 @@
 import { useMemo, type ReactNode } from "react";
-import { Activity, ArrowUpRight, Cpu, Globe, HardDrive, MemoryStick, Network, Server, ShieldCheck, Sparkles, Zap } from "lucide-react";
+import { Activity, ArrowUpRight, Cpu, Database, Globe, HardDrive, MemoryStick, Network, Server, ShieldCheck, Sparkles, Wifi, Zap } from "lucide-react";
 import { usePanel } from "../store";
-import { fmtShortClock, relTime } from "../data/mock";
-import { Badge, Button, Card, CardHeader, KV, Progress, type Tone } from "../components/ui";
-import { CoresBars, LineChart } from "../components/charts";
+import { fmtMB, fmtShortClock, relTime } from "../data/mock";
+import { Badge, Button, Card, CardHeader, KV, Progress, ToneIcon, type Tone } from "../components/ui";
+import { BarChart, CoresBars, LineChart } from "../components/charts";
 import { ProviderMark } from "../components/provider";
 
 function greeting() {

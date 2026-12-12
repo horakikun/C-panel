@@ -1,19 +1,22 @@
-import { useState, useRef, useEffect } from "react";
+import { useState, useRef, useEffect, type FormEvent, type KeyboardEvent } from "react";
 import { Terminal, Play, Trash2, Maximize2, Minimize2 } from "lucide-react";
 import { apiFetch } from "../utils/api";
 import { Badge, Button, Card, CardHeader } from "./ui";
 
 const QUICK_CMDS = ["pwd && ls -la", "df -h", "free -m", "nginx -t", "systemctl status horeki-api --no-pager"];
 
+interface TermLog { id: number; prompt: string; cmd: string; out: string; ok: boolean }
+interface ExecResult { cwd?: string; prompt?: string; output?: string; ok?: boolean }
+
 export function WebTerminal() {
-  const [cmd, setCmd] = useState<string>("");
-  const [prompt, setPrompt] = useState<string>("root@horaki:~#");
-  const [cwd, setCwd] = useState<string>("/root");
-  const [busy, setBusy] = useState<boolean>(false);
-  const [expanded, setExpanded] = useState<boolean>(false);
+  const [cmd, setCmd] = useState("");
+  const [prompt, setPrompt] = useState("root@horaki:~#");
+  const [cwd, setCwd] = useState("/root");
+  const [busy, setBusy] = useState(false);
+  const [expanded, setExpanded] = useState(false);
   const [cmdHistory, setCmdHistory] = useState<string[]>([]);
-  const [histIdx, setHistIdx] = useState<number>(-1);
-  const [logs, setLogs] = useState<any>([
+  const [histIdx, setHistIdx] = useState(-1);
+  const [logs, setLogs] = useState<TermLog[]>([
     {
       id: 1,
       prompt: "root@horaki:~#",
@@ -23,37 +26,37 @@ export function WebTerminal() {
     },
   ]);
 
-  const bottomRef = useRef<any>(null);
-  const inputRef = useRef<any>(null);
+  const bottomRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [logs]);
 
-  const runCommand = async (rawCmd: any) => {
+  const runCommand = async (rawCmd: string) => {
     const q = String(rawCmd || "").trim();
     if (!q || busy) return;
 
     setCmd("");
-    setCmdHistory((prev: any) => [q, ...prev.slice(0, 49)]);
+    setCmdHistory((prev) => [q, ...prev.slice(0, 49)]);
     setHistIdx(-1);
     setBusy(true);
 
     try {
-      const res = await apiFetch("/api/shell/exec", {
+      const res = await apiFetch<ExecResult>("/api/shell/exec", {
         method: "POST",
         body: JSON.stringify({ command: q }),
       });
       if (res.cwd) setCwd(res.cwd);
       if (res.prompt) setPrompt(res.prompt);
-      setLogs((prev: any) => [
+      setLogs((prev) => [
         ...prev,
-        { id: Date.now(), prompt, cmd: q, out: res.output, ok: res.ok },
+        { id: Date.now(), prompt, cmd: q, out: res.output ?? "(no output)", ok: res.ok ?? true },
       ]);
-    } catch (err: any) {
-      setLogs((prev: any) => [
+    } catch (err) {
+      setLogs((prev) => [
         ...prev,
-        { id: Date.now(), prompt, cmd: q, out: err.message || "Execution failed", ok: false },
+        { id: Date.now(), prompt, cmd: q, out: err instanceof Error ? err.message : "Execution failed", ok: false },
       ]);
     } finally {
       setBusy(false);
@@ -61,12 +64,12 @@ export function WebTerminal() {
     }
   };
 
-  const onSubmit = (e: any) => {
+  const onSubmit = (e: FormEvent) => {
     e.preventDefault();
     runCommand(cmd);
   };
 
-  const onKeyDown = (e: any) => {
+  const onKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
     if (e.key === "ArrowUp") {
       e.preventDefault();
       const next = Math.min(cmdHistory.length - 1, histIdx + 1);
@@ -134,7 +137,7 @@ export function WebTerminal() {
             expanded ? "h-[520px]" : "h-72"
           }`}
         >
-          {logs.map((entry: any) => (
+          {logs.map((entry) => (
             <div key={entry.id}>
               <div className="flex items-center gap-2">
                 <span className="text-emerald-400 font-semibold">{entry.prompt}</span>
@@ -162,7 +165,7 @@ export function WebTerminal() {
             onChange={(e) => setCmd(e.target.value)}
             onKeyDown={onKeyDown}
             disabled={busy}
-            placeholder="Type command (use ↑/↓ for history)..."
+            placeholder="Type command (use \u2191/\u2193 for history)..."
             className="flex-1 h-10 rounded-xl border border-line bg-field px-3.5 font-mono text-xs text-fg outline-none focus:border-accent"
           />
           <Button type="submit" size="sm" icon={Play} loading={busy}>
