@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import {
   Activity, Archive, Bell, Boxes, Check, ChevronRight, Clock, Command, CornerDownLeft, Database, FolderOpen, Globe, Home, LayoutDashboard, LogOut, Mail, Menu,
   Moon, PanelLeftClose, PanelLeftOpen, Plus, Rocket, Search, Settings, ShieldCheck, Sparkles, Sun, Terminal, User as UserIcon, X,
-} from "lucide-react";
+  Cloud } from "lucide-react";
 import { usePanel } from "../store";
 import type { Page } from "../types";
 import { relTime } from "../data/mock";
