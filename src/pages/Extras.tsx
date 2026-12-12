@@ -4,9 +4,11 @@ import {
   Network, Palette, Pause, Play, Plus, Power, RotateCcw, Save, Server, ShieldCheck, Smartphone, Sparkles, Trash2, Upload,
 } from "lucide-react";
 import { usePanel } from "../store";
-import { INSTALLABLE, PHP_VERSIONS, SERVICES, SPECS, fmtMB, minutesAgo, nowIso, randomPassword, randomToken, relTime } from "../data/mock";
+import { ERROR_LOG_SEED, INSTALLABLE, PHP_VERSIONS, SERVICES, SPECS, fmtMB, fmtShortClock, minutesAgo, nowIso, randomLogLine, randomPassword, randomToken, relTime } from "../data/mock";
 import type { Backup, CronJob, EmailAccount } from "../types";
 import { Badge, Button, Card, CardHeader, ConfirmModal, Field, IconBtn, Input, KV, Modal, PageHeader, PasswordInput, Progress, RadioCard, Select, Stat, Td, Th, Tabs, Toggle, StrengthMeter } from "../components/ui";
+import { BarChart, LineChart } from "../components/charts";
+import { askAi } from "./Overview";
 
 /* ════════════════════════ Email ════════════════════════ */
 export function EmailPage() {
@@ -283,6 +285,70 @@ export function BackupsPage() {
         </div>
       </Modal>
       <ConfirmModal open={!!restore} onClose={() => setRestore(null)} onConfirm={() => { if (restore) { p.toast(`Restoring ${restore.name}`, "Files are staged first; nginx reloads when done", "ok"); p.addActivity(`Restore started from ${restore.name}`, "info"); } setRestore(null); }} title={`Restore ${restore?.name ?? ""}?`} description="Current files with a newer modification time are kept. Databases are restored into _restore schemas so nothing live is overwritten until you confirm." confirmLabel="Start restore" />
+    </div>
+  );
+}
+
+/* ════════════════════════ Logs & Monitoring ════════════════════════ */
+type LogTab = "access" | "errors";
+export function LogsPage() {
+  const p = usePanel();
+  const [tab, setTab] = useState<LogTab>("access");
+  const [lines, setLines] = useState<string[]>(() => Array.from({ length: 25 }, randomLogLine));
+  const [paused, setPaused] = useState(false);
+  const [filter, setFilter] = useState("");
+  const [level, setLevel] = useState<"all" | "error" | "warn" | "info">("all");
+  const tailRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (paused || tab !== "access") return;
+    const id = setInterval(() => setLines((l) => [...l.slice(-79), randomLogLine()]), 1100);
+    return () => clearInterval(id);
+  }, [paused, tab]);
+  useEffect(() => { const el = tailRef.current; if (el) el.scrollTop = el.scrollHeight; }, [lines]);
+  const labels = useMemo(() => p.metrics.cpu.map((_, i) => fmtShortClock(Date.now() - (p.metrics.cpu.length - 1 - i) * 2000)), [p.metrics.cpu]);
+  const shown = lines.filter((l) => !filter || l.toLowerCase().includes(filter.toLowerCase()));
+  const errors = ERROR_LOG_SEED.filter((e) => level === "all" || e.level === level);
+  const statusColor = (s: string) => (/^2\d\d/.test(s) ? "text-ok" : /^3\d\d/.test(s) ? "text-info" : "text-bad");
+  return (
+    <div className="space-y-5">
+      <PageHeader eyebrow="Server" title="Logs & Monitoring" subtitle="Live resource charts and a real-time tail of every vhost's access and error logs." actions={<Button variant="outline" icon={Sparkles} onClick={() => askAi("Summarise today's error log")}>Explain errors with AI</Button>} />
+      <div className="grid gap-4 xl:grid-cols-3">
+        <Card className="xl:col-span-2 anim-fade-up">
+          <CardHeader title="CPU & memory" subtitle="Last 80 seconds · sampled every 2 s" icon={Cpu} actions={<Badge tone="accent" dot pulse>live</Badge>} />
+          <div className="px-3 pb-3"><LineChart labels={labels} height={240} series={[{ name: "CPU", color: "var(--accent)", data: p.metrics.cpu }, { name: "Memory", color: "#38bdf8", data: p.metrics.mem, dashed: true }]} /></div>
+        </Card>
+        <Card className="anim-fade-up" style={{ animationDelay: "60ms" }}>
+          <CardHeader title="Throughput" subtitle="Mb/s · last 80 s" icon={Network} />
+          <div className="px-3 pb-3"><BarChart groups={p.metrics.rx.map((_, i) => ({ label: i % 8 === 0 ? fmtShortClock(Date.now() - (p.metrics.rx.length - 1 - i) * 2000) : "", values: [p.metrics.rx[i], p.metrics.tx[i]] }))} series={[{ name: "RX", color: "var(--accent)" }, { name: "TX", color: "#a78bfa" }]} height={240} /></div>
+        </Card>
+      </div>
+      <Card className="anim-fade-up">
+        <div className="flex flex-col gap-3 md:flex-row md:items-center px-4 pt-4 pb-3">
+          <Tabs tabs={[{ id: "access", label: "Access log", count: lines.length }, { id: "errors", label: "Error log", count: ERROR_LOG_SEED.length }]} value={tab} onChange={setTab} />
+          <div className="md:ml-auto flex items-center gap-2">
+            <Input icon={Sparkles} placeholder={tab === "access" ? "Filter by domain, path or status…" : "Filter messages…"} value={filter} onChange={(e) => setFilter(e.target.value)} className="h-9 md:w-72" />
+            {tab === "access" ? <Button size="sm" variant="outline" icon={paused ? Play : Pause} onClick={() => setPaused((v) => !v)}>{paused ? "Resume" : "Pause"}</Button> : <Select h="sm" value={level} onChange={(v) => setLevel(v as typeof level)} options={[{ value: "all", label: "All levels" }, { value: "error", label: "Errors" }, { value: "warn", label: "Warnings" }, { value: "info", label: "Info" }]} className="w-36" />}
+            <Button size="sm" variant="outline" icon={Trash2} onClick={() => setLines([])}>Clear</Button>
+            <Button size="sm" variant="outline" icon={Download} onClick={() => p.toast("Log export started", "A .gz archive will appear in Backups", "info")}>Export</Button>
+          </div>
+        </div>
+        {tab === "access" ? (
+          <div ref={tailRef} className="mx-4 mb-4 h-[380px] overflow-y-auto rounded-xl border border-line bg-[#0b0f17] p-3 font-mono text-[11.5px] leading-relaxed text-[#aab4c6]">
+            {shown.length === 0 && <p className="text-[#5d6b80]">No lines match.</p>}
+            {shown.map((l, i) => <p key={i} className="whitespace-pre break-all">{l.replace(/ (\d{3}) /, " §$1§ ").split("§").map((seg, j) => (j === 1 ? <span key={j} className={statusColor(seg)}>{seg}</span> : seg))}</p>)}
+          </div>
+        ) : (
+          <ul className="px-4 pb-4 space-y-2">
+            {errors.map((e, i) => (
+              <li key={i} className="rounded-xl border border-line bg-field p-3 flex items-start gap-3">
+                <Badge tone={e.level === "error" ? "bad" : e.level === "warn" ? "warn" : "info"}>{e.level}</Badge>
+                <p className="text-xs font-mono text-fg-2 leading-relaxed flex-1 break-words">{e.text}</p>
+                <span className="text-[10px] text-fg-3 whitespace-nowrap">{relTime(e.time)}</span>
+              </li>
+            ))}
+          </ul>
+        )}
+      </Card>
     </div>
   );
 }

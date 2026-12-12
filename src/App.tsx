@@ -9,9 +9,7 @@ import { Databases } from "./pages/Databases";
 import { AIPage } from "./pages/AI";
 import { Files } from "./pages/Files";
 import { DeployPage } from "./pages/Deploy";
-import { BackupsPage, CronPage, EmailPage, SettingsPage, SoftwarePage } from "./pages/Extras";
-import { LogsPage } from "./pages/Monitoring";
-import { CloudflarePage } from "./pages/Cloudflare";
+import { BackupsPage, CronPage, EmailPage, LogsPage, SettingsPage, SoftwarePage } from "./pages/Extras";
 import { TerminalPage } from "./pages/Terminal";
 import { AIChatDrawer } from "./components/ai";
 import { Button, Logo, ToneIcon } from "./components/ui";
@@ -107,9 +105,6 @@ function Root() {
       break;
     case "terminal":
       page = <TerminalPage />;
-      break;
-    case "cloudflare":
-      page = <CloudflarePage />;
       break;
     case "settings":
       page = <SettingsPage />;

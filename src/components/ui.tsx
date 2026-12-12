@@ -197,19 +197,12 @@ export function Field({ label, hint, error, children, className, right }: { labe
   );
 }
 
-export function Input({ icon: Icon, className, label, ...rest }: InputHTMLAttributes<HTMLInputElement> & { icon?: IconType; label?: string }) {
-  const field = (
+export function Input({ icon: Icon, className, ...rest }: InputHTMLAttributes<HTMLInputElement> & { icon?: IconType }) {
+  return (
     <div className="relative">
       {Icon && <Icon className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-fg-3" />}
       <input className={cn(fieldCls, Icon && "pl-9", className)} {...rest} />
     </div>
-  );
-  if (!label) return field;
-  return (
-    <label className="block">
-      <span className="mb-1.5 block text-xs font-medium text-fg-2">{label}</span>
-      {field}
-    </label>
   );
 }
 
@@ -542,36 +535,11 @@ export function KV({ k, v, mono, className }: { k: ReactNode; v: ReactNode; mono
   );
 }
 
-export function Th({ children, className, ...rest }: { children?: ReactNode; className?: string } & import("react").ThHTMLAttributes<HTMLTableCellElement>) {
-  return <th {...rest} className={cn("text-left text-[11px] font-semibold uppercase tracking-wider text-fg-3 px-4 py-2.5 border-b border-line whitespace-nowrap", className)}>{children}</th>;
+export function Th({ children, className }: { children?: ReactNode; className?: string }) {
+  return <th className={cn("text-left text-[11px] font-semibold uppercase tracking-wider text-fg-3 px-4 py-2.5 border-b border-line whitespace-nowrap", className)}>{children}</th>;
 }
-export function Td({ children, className, ...rest }: { children?: ReactNode; className?: string } & import("react").TdHTMLAttributes<HTMLTableCellElement>) {
-  return <td {...rest} className={cn("px-4 py-3 text-sm text-fg-2 border-b border-line align-middle", className)}>{children}</td>;
-}
-
-export function SectionHeader({ title, subtitle, actions, className }: { title: ReactNode; subtitle?: ReactNode; actions?: ReactNode; className?: string }) {
-  return (
-    <div className={cn("flex flex-col gap-3 md:flex-row md:items-end md:justify-between", className)}>
-      <div className="min-w-0">
-        <h2 className="text-xl font-semibold tracking-tight text-fg">{title}</h2>
-        {subtitle && <p className="text-sm text-fg-3 mt-1">{subtitle}</p>}
-      </div>
-      {actions && <div className="flex items-center gap-2 flex-wrap shrink-0">{actions}</div>}
-    </div>
-  );
-}
-
-export function Table({ headers, rows, className }: { headers: string[]; rows: ReactNode[][]; className?: string }) {
-  return (
-    <div className={cn("overflow-x-auto", className)}>
-      <table className="w-full">
-        <thead><tr>{headers.map((h) => <Th key={h}>{h}</Th>)}</tr></thead>
-        <tbody>{rows.map((row, i) => (
-          <tr key={i} className="hover:bg-hover/60 transition">{row.map((cell, j) => <Td key={j}>{cell}</Td>)}</tr>
-        ))}</tbody>
-      </table>
-    </div>
-  );
+export function Td({ children, className }: { children?: ReactNode; className?: string }) {
+  return <td className={cn("px-4 py-3 text-sm text-fg-2 border-b border-line align-middle", className)}>{children}</td>;
 }
 
 export function EmptyState({ icon: Icon, title, description, action, className, compact }: { icon?: IconType; title: string; description?: string; action?: ReactNode; className?: string; compact?: boolean }) {

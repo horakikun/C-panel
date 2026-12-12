@@ -388,7 +388,7 @@ export function CloudflarePage() {
               ) : records.length === 0 ? (
                 <EmptyState
                   title="No DNS records shown"
-                  description={zones.length ? "Select a zone above or add records in Cloudflare." : "Connect a token with Zone:Read to list zones and DNS records."}
+                  desc={zones.length ? "Select a zone above or add records in Cloudflare." : "Connect a token with Zone:Read to list zones and DNS records."}
                 />
               ) : (
                 <Table

@@ -267,5 +267,61 @@ export const INSTALLABLE = [
   { name: "Python 3.13", desc: "Alternative runtime", version: "3.13.0" },
 ];
 
-/* Logs & Monitoring telemetry is NOT generated here — it is read live from horeki-api
-   (/api/monitoring/* → /proc + /sys). See src/pages/Monitoring.tsx. */
+/* ───────────── live metrics engine ───────────── */
+export const METRIC_LEN = 40;
+
+export function seedMetrics(): Metrics {
+  const cpu: number[] = [], mem: number[] = [], rx: number[] = [], tx: number[] = [];
+  let c = 34, m = 52, r = 60, t = 22;
+  for (let i = 0; i < METRIC_LEN; i++) {
+    c = clamp(c + (Math.random() - 0.5) * 9, 12, 86);
+    m = clamp(m + (Math.random() - 0.5) * 2, 44, 70);
+    r = clamp(r + (Math.random() - 0.5) * 24, 18, 130);
+    t = clamp(t + (Math.random() - 0.5) * 9, 8, 52);
+    cpu.push(r1(c)); mem.push(r1(m)); rx.push(r1(r)); tx.push(r1(t));
+  }
+  return { cpu, mem, rx, tx, cores: Array.from({ length: 8 }, () => Math.round(18 + Math.random() * 55)) };
+}
+
+export function tickMetrics(m: Metrics): Metrics {
+  const last = (a: number[]) => a[a.length - 1] ?? 0;
+  const push = (a: number[], v: number) => [...a.slice(1), r1(v)];
+  return {
+    cpu: push(m.cpu, clamp(last(m.cpu) + (Math.random() - 0.5) * 9, 8, 92)),
+    mem: push(m.mem, clamp(last(m.mem) + (Math.random() - 0.5) * 1.6, 40, 78)),
+    rx: push(m.rx, clamp(last(m.rx) + (Math.random() - 0.5) * 24, 12, 140)),
+    tx: push(m.tx, clamp(last(m.tx) + (Math.random() - 0.5) * 9, 6, 60)),
+    cores: m.cores.map((v) => Math.round(clamp(v + (Math.random() - 0.5) * 22, 6, 98))),
+  };
+}
+
+/* ───────────── log generator ───────────── */
+const LOG_PATHS = ["/", "/wp-json/wp/v2/posts", "/api/v2/products", "/assets/app.css", "/login", "/cart", "/api/v2/orders", "/robots.txt", "/.well-known/acme-challenge/x7Kd9", "/admin", "/blog/how-to-enable-ssl", "/api/v2/customers/1842"];
+const LOG_DOMAINS = ["noorbazaar.com", "api.noorbazaar.com", "horeki.dev", "umrani.pk"];
+const LOG_STATUS = [200, 200, 200, 301, 304, 200, 404, 200, 500, 200, 302];
+const pick = <T,>(a: T[]) => a[Math.floor(Math.random() * a.length)];
+const rnd = (a: number, b: number) => a + Math.floor(Math.random() * (b - a));
+
+export function randomLogLine() {
+  const ip = `${pick(["45", "103", "157", "66", "142", "185"])}.${rnd(10, 250)}.${rnd(1, 250)}.${rnd(1, 250)}`;
+  const method = pick(["GET", "GET", "GET", "POST", "GET", "PUT", "DELETE", "HEAD"]);
+  const status = pick(LOG_STATUS);
+  const d = new Date();
+  const ts = `${d.getDate()}/${d.toLocaleString("en-GB", { month: "short" })}/${d.getFullYear()}:${d
+    .toTimeString()
+    .slice(0, 8)} +0000`;
+  return `${pick(LOG_DOMAINS)} ${ip} - - [${ts}] "${method} ${pick(LOG_PATHS)} HTTP/2.0" ${status} ${rnd(180, 24000)} "-" "${pick(
+    ["Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/124", "Mozilla/5.0 (Macintosh) Safari/605", "Mozilla/5.0 (iPhone) Mobile Safari", "HorekiBot/1.0 (+https://horeki.host/bot)"]
+  )}"`;
+}
+
+export const ERROR_LOG_SEED = [
+  { level: "error", time: minutesAgo(2), text: "PHP Fatal error:  Allowed memory size of 134217728 bytes exhausted (tried to allocate 20480 bytes) in /home/admin/domains/umrani.pk/public_html/wp-includes/class-wp-post.php:248" },
+  { level: "warn", time: minutesAgo(14), text: "nginx: an upstream response is buffered to a temporary file /var/cache/nginx/fastcgi_temp/9 while reading response header from upstream, client: 45.13.209.18" },
+  { level: "error", time: minutesAgo(31), text: "upstream timed out (110: Connection timed out) while reading response header from upstream · api.noorbazaar.com:3000" },
+  { level: "warn", time: minutesAgo(52), text: "certbot[8812]: Certificate for old.umrani.pk has expired · renewal disabled" },
+  { level: "info", time: hoursAgo(1), text: "Fail2ban: banned 185.220.101.4 after 42 failed SSH logins (jail sshd)" },
+  { level: "error", time: hoursAgo(3), text: "WordPress database error Table 'umrani_blog.wp_wflivetraffic' doesn't exist for query SELECT * FROM wp_wflivetraffic" },
+  { level: "warn", time: hoursAgo(5), text: "systemd: nginx.service: SIGCHLD received but no child exited · reload requested by certbot deploy-hook" },
+  { level: "info", time: hoursAgo(9), text: "horeki-backup: full-2026-03-01-0300 completed · 4.2 GB · 1,284 files · S3 checksum OK" },
+];

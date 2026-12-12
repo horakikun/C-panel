@@ -16,28 +16,18 @@ import {
   Maximize2,
   Minimize2,
   CheckSquare,
-  Square,
   Terminal as TerminalIcon,
 } from "lucide-react";
-
-interface LogEntry {
-  id: number;
-  prompt: string;
-  cmd: string;
-  out: string;
-  ok: boolean;
-}
 
 interface TermTab {
   id: string;
   title: string;
   prompt: string;
-  cwd: string;
   cmd: string;
-  busy: boolean;
   history: string[];
   histIdx: number;
-  logs: LogEntry[];
+  output: string;
+  connected: boolean;
 }
 
 function makeTab(index: number): TermTab {
@@ -45,20 +35,11 @@ function makeTab(index: number): TermTab {
     id: `tab-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
     title: `bash ${index}`,
     prompt: "root@horaki:~#",
-    cwd: "/root",
     cmd: "",
-    busy: false,
     history: [],
     histIdx: -1,
-    logs: [
-      {
-        id: Date.now() + index,
-        prompt: "root@horaki:~#",
-        cmd: "ready",
-        out: "Live streaming session ready. Click anywhere inside to type (Ctrl+C to stop running command). Right-click for options.",
-        ok: true,
-      },
-    ],
+    output: "Connecting to real PTY shell…\r\n",
+    connected: false,
   };
 }
 
@@ -89,18 +70,118 @@ export function TerminalPage() {
   const [searchQuery, setSearchQuery] = useState<string>("");
   const [renameTabId, setRenameTabId] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState<string>("");
+  const [pasteOpen, setPasteOpen] = useState<boolean>(false);
+  const [pasteValue, setPasteValue] = useState<string>("");
 
   const inputRef = useRef<HTMLInputElement | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const terminalRef = useRef<HTMLDivElement | null>(null);
   const renameInputRef = useRef<HTMLInputElement | null>(null);
-  const abortMapRef = useRef<Record<string, AbortController>>({});
+  const pasteInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const wsMapRef = useRef<Record<string, WebSocket>>({});
 
   const activeTab = tabs.find((t) => t.id === activeId) || tabs[0];
 
+  const updateTab = (tabId: string, updater: (prev: TermTab) => TermTab) => {
+    setTabs((prev) => prev.map((t) => (t.id === tabId ? updater(t) : t)));
+  };
+
+  const wsUrl = () => {
+    const token = getAuthToken();
+    const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+    return `${protocol}//${window.location.host}/api/shell/ws?token=${encodeURIComponent(token)}`;
+  };
+
+  const connectTab = (tabId: string) => {
+    const existing = wsMapRef.current[tabId];
+    if (existing && (existing.readyState === WebSocket.OPEN || existing.readyState === WebSocket.CONNECTING)) {
+      return;
+    }
+    let ws: WebSocket;
+    try {
+      ws = new WebSocket(wsUrl());
+    } catch {
+      updateTab(tabId, (t) => ({ ...t, output: t.output + "\r\n[failed to create WebSocket]\r\n" }));
+      return;
+    }
+    wsMapRef.current[tabId] = ws;
+
+    ws.onopen = () => {
+      updateTab(tabId, (t) => ({ ...t, connected: true }));
+    };
+    ws.onmessage = (ev) => {
+      let msg: any = null;
+      try {
+        msg = JSON.parse(String(ev.data));
+      } catch {
+        msg = { type: "output", data: String(ev.data) };
+      }
+      if (msg?.type === "output") {
+        updateTab(tabId, (t) => ({ ...t, output: t.output + String(msg.data ?? "") }));
+      } else if (msg?.type === "exit") {
+        updateTab(tabId, (t) => ({
+          ...t,
+          connected: false,
+          output: t.output + `\r\n[process exited ${msg.code ?? 0}]\r\n`,
+        }));
+      } else if (msg?.type === "ready") {
+        updateTab(tabId, (t) => ({ ...t, connected: true }));
+      } else if (msg?.type === "error") {
+        updateTab(tabId, (t) => ({ ...t, output: t.output + `\r\n[error: ${msg.message ?? "unknown"}]\r\n` }));
+      }
+    };
+    ws.onclose = () => {
+      updateTab(tabId, (t) => ({
+        ...t,
+        connected: false,
+        output: t.output + "\r\n[disconnected]\r\n",
+      }));
+      delete wsMapRef.current[tabId];
+    };
+    ws.onerror = () => {
+      updateTab(tabId, (t) => ({ ...t, output: t.output + "\r\n[connection error]\r\n" }));
+    };
+  };
+
+  const disconnectTab = (tabId: string) => {
+    const ws = wsMapRef.current[tabId];
+    if (ws) {
+      try {
+        ws.close();
+      } catch {
+        /* ignore */
+      }
+      delete wsMapRef.current[tabId];
+    }
+  };
+
+  const sendInput = (tabId: string, data: string) => {
+    const ws = wsMapRef.current[tabId];
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: "input", data }));
+    }
+  };
+
+  const sendResize = (tabId: string, cols: number, rows: number) => {
+    const ws = wsMapRef.current[tabId];
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: "resize", cols, rows }));
+    }
+  };
+
+  useEffect(() => {
+    connectTab(activeId);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeId]);
+
+  useEffect(() => {
+    tabs.forEach((t) => connectTab(t.id));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "auto" });
-  }, [activeTab?.logs, activeTab?.id]);
+  }, [activeTab?.output]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => inputRef.current?.focus(), 20);
@@ -113,6 +194,13 @@ export function TerminalPage() {
       return () => window.clearTimeout(t);
     }
   }, [renameTabId]);
+
+  useEffect(() => {
+    if (pasteOpen) {
+      const t = window.setTimeout(() => pasteInputRef.current?.focus(), 20);
+      return () => window.clearTimeout(t);
+    }
+  }, [pasteOpen]);
 
   useEffect(() => {
     if (!ctx) return;
@@ -131,9 +219,19 @@ export function TerminalPage() {
     };
   }, [ctx]);
 
-  const updateTab = (tabId: string, updater: (prev: TermTab) => TermTab) => {
-    setTabs((prev) => prev.map((t) => (t.id === tabId ? updater(t) : t)));
-  };
+  // Resize observer -> PTY resize
+  useEffect(() => {
+    const el = terminalRef.current;
+    if (!el) return;
+    const ro = new ResizeObserver(() => {
+      const cols = Math.max(20, Math.floor(el.clientWidth / (fontSize * 0.6)));
+      const rows = Math.max(5, Math.floor(el.clientHeight / (fontSize * 1.4)));
+      sendResize(activeId, cols, rows);
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeId, fontSize]);
 
   const addTab = () => {
     const next = makeTab(tabs.length + 1);
@@ -142,9 +240,7 @@ export function TerminalPage() {
   };
 
   const closeTab = (tabId: string) => {
-    abortMapRef.current[tabId]?.abort();
-    delete abortMapRef.current[tabId];
-
+    disconnectTab(tabId);
     if (tabs.length === 1) {
       const fresh = makeTab(1);
       setTabs([fresh]);
@@ -161,11 +257,8 @@ export function TerminalPage() {
   };
 
   const closeOtherTabs = (keepId: string) => {
-    Object.keys(abortMapRef.current).forEach((id) => {
-      if (id !== keepId) {
-        abortMapRef.current[id]?.abort();
-        delete abortMapRef.current[id];
-      }
+    tabs.forEach((t) => {
+      if (t.id !== keepId) disconnectTab(t.id);
     });
     setTabs((prev) => prev.filter((t) => t.id === keepId));
     setActiveId(keepId);
@@ -176,8 +269,6 @@ export function TerminalPage() {
     if (!src) return;
     const next = makeTab(tabs.length + 1);
     next.title = `${src.title} (copy)`;
-    next.cwd = src.cwd;
-    next.prompt = src.prompt;
     setTabs((prev) => [...prev, next]);
     setActiveId(next.id);
   };
@@ -185,148 +276,13 @@ export function TerminalPage() {
   const resetTab = (tabId: string) => {
     updateTab(tabId, (prev) => ({
       ...prev,
-      cwd: "/root",
-      prompt: "root@horaki:~#",
       cmd: "",
-      busy: false,
       history: [],
       histIdx: -1,
-      logs: [
-        {
-          id: Date.now(),
-          prompt: "root@horaki:~#",
-          cmd: "reset",
-          out: "Terminal reset.",
-          ok: true,
-        },
-      ],
+      output: "Terminal reset.\r\n",
     }));
-  };
-
-  const runCommand = async (tab: TermTab, rawCmd: string) => {
-    const q = String(rawCmd || "").trim();
-    if (!q || tab.busy) return;
-
-    if (q === "clear") {
-      updateTab(tab.id, (prev) => ({ ...prev, cmd: "", logs: [] }));
-      return;
-    }
-
-    const currentPrompt = tab.prompt;
-    const entryId = Date.now();
-    const controller = new AbortController();
-    abortMapRef.current[tab.id] = controller;
-
-    updateTab(tab.id, (prev) => ({
-      ...prev,
-      cmd: "",
-      busy: true,
-      histIdx: -1,
-      history: [q, ...prev.history.slice(0, 49)],
-      logs: [
-        ...prev.logs,
-        {
-          id: entryId,
-          prompt: currentPrompt,
-          cmd: q,
-          out: "",
-          ok: true,
-        },
-      ],
-    }));
-
-    try {
-      const token = getAuthToken();
-      const res = await fetch("/api/shell/stream", {
-        method: "POST",
-        credentials: "include",
-        signal: controller.signal,
-        headers: {
-          "Content-Type": "application/json",
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
-        },
-        body: JSON.stringify({ command: q, cwd: tab.cwd }),
-      });
-
-      if (!res.ok || !res.body) {
-        throw new Error(`HTTP ${res.status}`);
-      }
-
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder();
-
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        const chunk = decoder.decode(value, { stream: true });
-
-        const cwdMatch = chunk.match(/\n?__HOREKI_CWD__:([^\n]+)\n?/);
-        const cleanChunk = cwdMatch ? chunk.replace(cwdMatch[0], "") : chunk;
-        const nextCwd = cwdMatch ? cwdMatch[1].trim() : null;
-
-        updateTab(tab.id, (prev) => {
-          const updatedCwd = nextCwd || prev.cwd;
-          const shortDir = updatedCwd === "/root" ? "~" : updatedCwd;
-          return {
-            ...prev,
-            cwd: updatedCwd,
-            prompt: `root@horaki:${shortDir}#`,
-            logs: prev.logs.map((entry) =>
-              entry.id === entryId ? { ...entry, out: entry.out + cleanChunk } : entry
-            ),
-          };
-        });
-      }
-    } catch (err) {
-      const isAbort = err instanceof DOMException && err.name === "AbortError";
-      const msg = isAbort ? "^C" : err instanceof Error ? err.message : "Execution failed";
-      updateTab(tab.id, (prev) => ({
-        ...prev,
-        logs: prev.logs.map((entry) =>
-          entry.id === entryId
-            ? { ...entry, out: entry.out + (entry.out ? "\n" : "") + msg, ok: isAbort }
-            : entry
-        ),
-      }));
-    } finally {
-      delete abortMapRef.current[tab.id];
-      updateTab(tab.id, (prev) => ({ ...prev, busy: false }));
-      window.setTimeout(() => inputRef.current?.focus(), 10);
-    }
-  };
-
-  const copySelection = async () => {
-    const sel = window.getSelection()?.toString() ?? "";
-    const text = sel.trim()
-      ? sel
-      : activeTab.logs.map((e) => `${e.prompt} ${e.cmd}\n${e.out}`).join("\n");
-    try {
-      await navigator.clipboard.writeText(text);
-      p.toast("Copied", "Terminal content copied to clipboard", "ok");
-    } catch {
-      p.toast("Copy failed", "Clipboard is not available", "warn");
-    }
-  };
-
-  const pasteClipboard = async () => {
-    if (activeTab.busy) return;
-    try {
-      const text = await navigator.clipboard.readText();
-      updateTab(activeTab.id, (prev) => ({ ...prev, cmd: prev.cmd + text }));
-      inputRef.current?.focus();
-    } catch {
-      p.toast("Paste failed", "Clipboard is not available", "warn");
-    }
-  };
-
-  const selectAll = () => {
-    const el = terminalRef.current;
-    if (!el) return;
-    const range = document.createRange();
-    range.selectNodeContents(el);
-    const sel = window.getSelection();
-    sel?.removeAllRanges();
-    sel?.addRange(range);
+    disconnectTab(tabId);
+    connectTab(tabId);
   };
 
   const commitRename = () => {
@@ -337,13 +293,73 @@ export function TerminalPage() {
     setRenameTabId(null);
   };
 
+  const copySelectionOrOutput = async () => {
+    const sel = window.getSelection()?.toString() ?? "";
+    const text = sel.trim() ? sel : activeTab.output.replace(/\r/g, "");
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.style.position = "fixed";
+        ta.style.left = "-9999px";
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand("copy");
+        document.body.removeChild(ta);
+      }
+      p.toast("Copied", "Terminal content copied to clipboard", "ok");
+    } catch {
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.style.position = "fixed";
+        ta.style.left = "-9999px";
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand("copy");
+        document.body.removeChild(ta);
+        p.toast("Copied", "Terminal content copied to clipboard", "ok");
+      } catch {
+        p.toast("Copy failed", "Clipboard is not available", "warn");
+      }
+    }
+  };
+
+  const tryPaste = async () => {
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        const text = await navigator.clipboard.readText();
+        if (text) {
+          sendInput(activeTab.id, text);
+          p.toast("Pasted", "Clipboard content sent to terminal", "ok");
+          return;
+        }
+      }
+    } catch {
+      /* fall through to modal */
+    }
+    setPasteValue("");
+    setPasteOpen(true);
+  };
+
+  const submitPasteModal = () => {
+    if (pasteValue) {
+      sendInput(activeTab.id, pasteValue);
+      p.toast("Pasted", "Text sent to terminal", "ok");
+    }
+    setPasteOpen(false);
+    setPasteValue("");
+    inputRef.current?.focus();
+  };
+
   const openCtx = (e: React.MouseEvent, kind: "terminal" | "tab", tabId: string) => {
     e.preventDefault();
     e.stopPropagation();
     setCtx({ x: e.clientX, y: e.clientY, kind, tabId });
   };
 
-  // keyboard shortcuts
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
       if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "t") {
@@ -356,18 +372,19 @@ export function TerminalPage() {
       }
       if (e.ctrlKey && (e.key === "l" || e.key === "L")) {
         e.preventDefault();
-        updateTab(activeId, (t) => ({ ...t, logs: [] }));
+        updateTab(activeId, (t) => ({ ...t, output: "" }));
       }
       if (e.key === "Escape") {
         if (ctx) setCtx(null);
         if (searchOpen) setSearchOpen(false);
+        if (pasteOpen) setPasteOpen(false);
         if (fullscreen) setFullscreen(false);
       }
     };
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeId, ctx, searchOpen, fullscreen, tabs.length]);
+  }, [activeId, ctx, searchOpen, pasteOpen, fullscreen, tabs.length]);
 
   if (!activeTab) return null;
 
@@ -381,13 +398,21 @@ export function TerminalPage() {
       ctxItems.push({ label: "New tab", icon: Plus, onClick: addTab });
       ctxItems.push({ divider: true, label: "", onClick: () => {} });
       ctxItems.push({ label: "Close tab", icon: X, onClick: () => closeTab(ctx.tabId), danger: true });
-      ctxItems.push({ label: "Close other tabs", icon: Square, onClick: () => closeOtherTabs(ctx.tabId) });
+      ctxItems.push({ label: "Close other tabs", icon: CheckSquare, onClick: () => closeOtherTabs(ctx.tabId) });
     } else {
-      ctxItems.push({ label: "Copy", icon: Copy, onClick: copySelection });
-      ctxItems.push({ label: "Paste", icon: ClipboardPaste, onClick: pasteClipboard });
-      ctxItems.push({ label: "Select all", icon: CheckSquare, onClick: selectAll });
+      ctxItems.push({ label: "Copy", icon: Copy, onClick: copySelectionOrOutput });
+      ctxItems.push({ label: "Paste", icon: ClipboardPaste, onClick: tryPaste });
+      ctxItems.push({ label: "Select all", icon: CheckSquare, onClick: () => {
+        const el = terminalRef.current;
+        if (!el) return;
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        const sel = window.getSelection();
+        sel?.removeAllRanges();
+        sel?.addRange(range);
+      } });
       ctxItems.push({ divider: true, label: "", onClick: () => {} });
-      ctxItems.push({ label: "Clear", icon: Trash2, onClick: () => updateTab(activeTab.id, (t) => ({ ...t, logs: [] })) });
+      ctxItems.push({ label: "Clear", icon: Trash2, onClick: () => updateTab(activeTab.id, (t) => ({ ...t, output: "" })) });
       ctxItems.push({ label: "Reset", icon: RotateCcw, onClick: () => resetTab(activeTab.id) });
       ctxItems.push({ divider: true, label: "", onClick: () => {} });
       ctxItems.push({ label: "New tab", icon: Plus, onClick: addTab });
@@ -422,6 +447,62 @@ export function TerminalPage() {
     fullscreen ? "w-full max-w-6xl h-full" : "w-full"
   }`;
 
+  const onKeyDownInput = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.ctrlKey && e.key.toLowerCase() === "c") {
+      e.preventDefault();
+      sendInput(activeTab.id, "\x03");
+      return;
+    }
+    if (e.ctrlKey && e.key.toLowerCase() === "d") {
+      e.preventDefault();
+      sendInput(activeTab.id, "\x04");
+      return;
+    }
+    if (e.ctrlKey && e.key.toLowerCase() === "l") {
+      e.preventDefault();
+      sendInput(activeTab.id, "\x0c");
+      return;
+    }
+    if (e.key === "Enter") {
+      e.preventDefault();
+      const cmd = activeTab.cmd;
+      updateTab(activeTab.id, (t) => ({ ...t, cmd: "", history: [cmd, ...t.history.slice(0, 49)], histIdx: -1 }));
+      sendInput(activeTab.id, cmd + "\n");
+      return;
+    }
+    if (e.key === "ArrowUp") {
+      e.preventDefault();
+      const nextIdx = Math.min(activeTab.history.length - 1, activeTab.histIdx + 1);
+      if (nextIdx >= 0) {
+        updateTab(activeTab.id, (prev) => ({
+          ...prev,
+          histIdx: nextIdx,
+          cmd: prev.history[nextIdx] ?? "",
+        }));
+      }
+      return;
+    }
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      const nextIdx = activeTab.histIdx - 1;
+      if (nextIdx < 0) {
+        updateTab(activeTab.id, (prev) => ({ ...prev, histIdx: -1, cmd: "" }));
+      } else {
+        updateTab(activeTab.id, (prev) => ({
+          ...prev,
+          histIdx: nextIdx,
+          cmd: prev.history[nextIdx] ?? "",
+        }));
+      }
+      return;
+    }
+    if (e.key === "Tab") {
+      e.preventDefault();
+      sendInput(activeTab.id, "\t");
+      return;
+    }
+  };
+
   return (
     <div className={wrapperClass}>
       <div className={windowClass}>
@@ -449,7 +530,7 @@ export function TerminalPage() {
           </div>
 
           <div className="text-xs font-mono text-zinc-300 truncate text-center flex-1">
-            {activeTab.title} — {activeTab.cwd}
+            {activeTab.title} — {activeTab.connected ? "connected" : "disconnected"}
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
@@ -464,7 +545,7 @@ export function TerminalPage() {
             </button>
             <button
               type="button"
-              onClick={() => updateTab(activeTab.id, (prev) => ({ ...prev, logs: [] }))}
+              onClick={() => updateTab(activeTab.id, (t) => ({ ...t, output: "" }))}
               title="Clear active tab"
               className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-mono text-zinc-300 hover:bg-white/10 transition"
             >
@@ -503,7 +584,7 @@ export function TerminalPage() {
                   setRenameValue(t.title);
                 }}
               >
-                <span className={`h-2 w-2 rounded-full ${t.busy ? "bg-amber-400 animate-pulse" : "bg-emerald-400"}`} />
+                <span className={`h-2 w-2 rounded-full ${t.connected ? "bg-emerald-400" : "bg-zinc-500"}`} />
                 {isRenaming ? (
                   <input
                     ref={renameInputRef}
@@ -518,7 +599,7 @@ export function TerminalPage() {
                   />
                 ) : (
                   <span className="whitespace-nowrap">
-                    {index + 1}: {t.cwd === "/root" ? "~" : t.cwd.split("/").pop() || t.cwd}
+                    {index + 1}: {t.title}
                   </span>
                 )}
                 <button
@@ -577,7 +658,7 @@ export function TerminalPage() {
           </div>
         )}
 
-        {/* Terminal Viewport with Inline Cursor Inside */}
+        {/* Terminal Viewport */}
         <div
           ref={terminalRef}
           onContextMenu={(e) => openCtx(e, "terminal", activeTab.id)}
@@ -588,107 +669,58 @@ export function TerminalPage() {
           className="relative flex-1 min-h-[440px] bg-[#0d0f14] p-4 sm:p-5 font-mono overflow-y-auto cursor-text"
           style={{ fontSize }}
         >
-          <div className="space-y-3">
-            {activeTab.logs.map((entry) => (
-              <div key={entry.id}>
-                <div className="flex flex-wrap items-baseline gap-2">
-                  <span className="text-emerald-400 font-semibold select-none">{entry.prompt}</span>
-                  <span className="text-white break-all">{entry.cmd}</span>
-                </div>
-                {entry.out && (
-                  <pre
-                    className={`mt-1 whitespace-pre-wrap break-words ${
-                      entry.ok ? "text-zinc-300" : "text-rose-400"
-                    }`}
-                  >
-                    {entry.out}
-                  </pre>
-                )}
-              </div>
-            ))}
+          <pre className="whitespace-pre-wrap break-words text-zinc-300 m-0">{activeTab.output}</pre>
 
-            {/* Active Prompt + Inline Cursor */}
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                void runCommand(activeTab, activeTab.cmd);
-              }}
-              className="flex items-center gap-2 pt-0.5"
-            >
-              <span className="text-emerald-400 font-semibold select-none shrink-0">{activeTab.prompt}</span>
+          {/* Active Prompt + Inline Cursor */}
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              const cmd = activeTab.cmd;
+              updateTab(activeTab.id, (t) => ({ ...t, cmd: "", history: [cmd, ...t.history.slice(0, 49)], histIdx: -1 }));
+              sendInput(activeTab.id, cmd + "\n");
+            }}
+            className="flex items-center gap-2 pt-0.5"
+          >
+            <span className="text-emerald-400 font-semibold select-none shrink-0">{activeTab.prompt}</span>
 
-              <div className="relative flex-1 min-w-0 flex items-center">
-                <span className="whitespace-pre-wrap break-all text-white">
-                  {activeTab.busy ? "" : activeTab.cmd}
-                </span>
-                <span
-                  aria-hidden="true"
-                  className={`inline-block h-4 w-2 ml-0.5 bg-emerald-400 align-middle ${
-                    focused && !activeTab.busy ? "animate-pulse" : "opacity-35"
-                  }`}
-                />
+            <div className="relative flex-1 min-w-0 flex items-center">
+              <span className="whitespace-pre-wrap break-all text-white">{activeTab.cmd}</span>
+              <span
+                aria-hidden="true"
+                className={`inline-block h-4 w-2 ml-0.5 bg-emerald-400 align-middle ${
+                  focused && activeTab.connected ? "animate-pulse" : "opacity-35"
+                }`}
+              />
 
-                <input
-                  ref={inputRef}
-                  type="text"
-                  value={activeTab.cmd}
-                  onFocus={() => setFocused(true)}
-                  onBlur={() => setFocused(false)}
-                  onChange={(e) => {
-                    if (activeTab.busy) return;
-                    const val = e.target.value;
-                    updateTab(activeTab.id, (prev) => ({ ...prev, cmd: val }));
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.ctrlKey && e.key.toLowerCase() === "c" && activeTab.busy) {
-                      e.preventDefault();
-                      abortMapRef.current[activeTab.id]?.abort();
-                      return;
-                    }
-                    if (activeTab.busy) return;
-                    if (e.key === "ArrowUp") {
-                      e.preventDefault();
-                      const nextIdx = Math.min(activeTab.history.length - 1, activeTab.histIdx + 1);
-                      if (nextIdx >= 0) {
-                        updateTab(activeTab.id, (prev) => ({
-                          ...prev,
-                          histIdx: nextIdx,
-                          cmd: prev.history[nextIdx] ?? "",
-                        }));
-                      }
-                    } else if (e.key === "ArrowDown") {
-                      e.preventDefault();
-                      const nextIdx = activeTab.histIdx - 1;
-                      if (nextIdx < 0) {
-                        updateTab(activeTab.id, (prev) => ({ ...prev, histIdx: -1, cmd: "" }));
-                      } else {
-                        updateTab(activeTab.id, (prev) => ({
-                          ...prev,
-                          histIdx: nextIdx,
-                          cmd: prev.history[nextIdx] ?? "",
-                        }));
-                      }
-                    }
-                  }}
-                  autoCapitalize="off"
-                  autoComplete="off"
-                  autoCorrect="off"
-                  spellCheck={false}
-                  aria-label="Terminal command input"
-                  className="sr-only"
-                />
-              </div>
-            </form>
+              <input
+                ref={inputRef}
+                type="text"
+                value={activeTab.cmd}
+                onFocus={() => setFocused(true)}
+                onBlur={() => setFocused(false)}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  updateTab(activeTab.id, (prev) => ({ ...prev, cmd: val }));
+                }}
+                onKeyDown={onKeyDownInput}
+                autoCapitalize="off"
+                autoComplete="off"
+                autoCorrect="off"
+                spellCheck={false}
+                aria-label="Terminal command input"
+                className="sr-only"
+              />
+            </div>
+          </form>
 
-            <div ref={bottomRef} />
-          </div>
+          <div ref={bottomRef} />
         </div>
 
         {/* Status bar */}
         <div className="flex items-center justify-between px-4 h-8 bg-[#16181f] border-t border-white/10 text-[11px] font-mono text-zinc-400 select-none">
-          <span>{activeTab.busy ? "Running…" : "Ready"}</span>
+          <span>{activeTab.connected ? "Connected (PTY)" : "Disconnected"}</span>
           <span>
-            {activeTab.cwd} · {tabs.length} tab{tabs.length === 1 ? "" : "s"} · font {fontSize}px
+            {activeTab.connected ? "real shell" : "offline"} · {tabs.length} tab{tabs.length === 1 ? "" : "s"} · font {fontSize}px
           </span>
         </div>
       </div>
@@ -724,6 +756,56 @@ export function TerminalPage() {
               </button>
             );
           })}
+        </div>
+      )}
+
+      {/* Paste fallback modal */}
+      {pasteOpen && (
+        <div className="fixed inset-0 z-[260] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4">
+          <div className="w-full max-w-lg rounded-2xl border border-white/10 bg-[#1b1d24] p-4 shadow-2xl">
+            <div className="flex items-center justify-between mb-3">
+              <p className="text-sm font-mono text-zinc-200">Paste into terminal</p>
+              <button type="button" onClick={() => setPasteOpen(false)} className="text-zinc-400 hover:text-white">
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <p className="text-xs text-zinc-400 mb-2">
+              Browser blocked programmatic clipboard read. Paste here (Ctrl+V / Cmd+V) or type, then press Send.
+            </p>
+            <textarea
+              ref={pasteInputRef}
+              value={pasteValue}
+              onChange={(e) => setPasteValue(e.target.value)}
+              onPaste={(e) => {
+                const text = e.clipboardData?.getData("text") ?? "";
+                if (text) {
+                  e.preventDefault();
+                  setPasteValue(text);
+                }
+              }}
+              rows={6}
+              className="w-full rounded-xl border border-white/10 bg-[#0d0f14] p-3 text-xs font-mono text-zinc-200 outline-none focus:border-blue-500"
+            />
+            <div className="mt-3 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setPasteOpen(false);
+                  setPasteValue("");
+                }}
+                className="rounded-lg px-3 py-1.5 text-xs font-mono text-zinc-300 hover:bg-white/10"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={submitPasteModal}
+                className="rounded-lg px-3 py-1.5 text-xs font-mono text-white bg-blue-600 hover:bg-blue-500"
+              >
+                Send
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>
