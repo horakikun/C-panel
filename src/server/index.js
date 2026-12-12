@@ -5,8 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { execSync, spawn } from 'node:child_process';
-import http from 'node:http';
-import { WebSocketServer } from 'ws';
+import { collectMetrics, collectProcesses, collectServices, getLogSources, readLogs } from './monitoring.js';
 
 const app = express();
 const PORT = process.env.HOREKI_API_PORT || 8091;
@@ -148,16 +147,6 @@ function requireAuth(req, res, next) {
   next();
 }
 
-function isAuthedToken(token) {
-  if (!token) return false;
-  try {
-    const state = loadState();
-    return !!state.sessions[token];
-  } catch {
-    return false;
-  }
-}
-
 // --- Public Health & Auth ---
 app.get('/api/health', (_req, res) => {
   res.json({ ok: true, hostname: os.hostname(), uptime: os.uptime(), ips: getServerIps() });
@@ -186,122 +175,153 @@ app.post('/api/auth/logout', requireAuth, (req, res) => {
 });
 
 // --- Real Live System Stats + Real IPs ---
-app.get('/api/stats', requireAuth, (_req, res) => {
-  const totalMem = os.totalmem();
-  const freeMem = os.freemem();
-  const usedMem = totalMem - freeMem;
-  const cpus = os.cpus();
-
-  res.json({
-    hostname: os.hostname(),
-    platform: `${os.type()} ${os.release()} (${os.arch()})`,
-    uptimeSeconds: Math.floor(os.uptime()),
-    ips: getServerIps(),
-    cpu: {
-      model: cpus[0]?.model || 'vCPU',
-      cores: cpus.length,
-      usagePercent: getCpuPercent(),
-      loadAvg: os.loadavg().map((n) => Number(n.toFixed(2)))
-    },
-    memory: {
-      totalBytes: totalMem,
-      usedBytes: usedMem,
-      freeBytes: freeMem,
-      percent: Number(((usedMem / totalMem) * 100).toFixed(1))
-    },
-    disk: getDiskStats(),
-    network: getNetworkStats(),
-    timestamp: Date.now()
-  });
+app.get('/api/stats', requireAuth, async (_req, res) => {
+  try {
+    const m = await collectMetrics();
+    const primaryDisk = m.disks.find((d) => d.mount === '/') || m.disks[0];
+    const rxTotal = m.network.interfaces.filter((i) => i.name !== 'lo').reduce((a, i) => a + i.rxBytes, 0);
+    const txTotal = m.network.interfaces.filter((i) => i.name !== 'lo').reduce((a, i) => a + i.txBytes, 0);
+    res.json({
+      hostname: m.hostname,
+      platform: m.platform,
+      uptimeSeconds: m.uptimeSeconds,
+      ips: getServerIps(),
+      cpu: {
+        model: m.cpu.model || 'Unknown CPU',
+        cores: m.cpu.logicalCores,
+        usagePercent: m.cpu.usagePercent ?? 0,
+        loadAvg: m.cpu.loadAvg,
+        perCore: m.cpu.perCore,
+        breakdown: { user: m.cpu.user, system: m.cpu.system, iowait: m.cpu.iowait, idle: m.cpu.idle },
+        physicalCores: m.cpu.physicalCores,
+        freqGHz: m.cpu.freqGHz,
+        load1m: m.cpu.loadAvg[0],
+      },
+      memory: {
+        totalBytes: m.memory.totalBytes,
+        usedBytes: m.memory.usedBytes,
+        freeBytes: m.memory.freeBytes,
+        percent: m.memory.usedPercent,
+        breakdown: m.memory,
+      },
+      disk: primaryDisk
+        ? { totalBytes: primaryDisk.totalBytes, usedBytes: primaryDisk.usedBytes, freeBytes: primaryDisk.availableBytes, percent: primaryDisk.usedPercent }
+        : { totalBytes: 0, usedBytes: 0, freeBytes: 0, percent: 0 },
+      network: { rxBytes: rxTotal, txBytes: txTotal, rxBps: m.network.rxBps, txBps: m.network.txBps, selectedInterface: m.network.selectedInterface },
+      timestamp: m.timestamp,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
-// --- Persistent Bash Web Terminal ---
-const shellSessions = new Map();
+// --- Real Linux / LXC Monitoring (ZERO synthetic data — /proc + /sys only) ---
+app.get('/api/monitoring/metrics', requireAuth, async (req, res) => {
+  try {
+    res.json(await collectMetrics(req.query.iface || undefined));
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
 
-function getOrCreateShell(sessionKey) {
-  let entry = shellSessions.get(sessionKey);
-  if (entry) return entry;
+app.get('/api/monitoring/processes', requireAuth, async (req, res) => {
+  try {
+    const [proc, services] = await Promise.all([
+      Promise.resolve(collectProcesses(Number(req.query.limit || 25))),
+      collectServices().catch(() => []),
+    ]);
+    res.json({ ...proc, services });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
 
-  const proc = spawn('/bin/bash', ['--noprofile', '--norc', '-i'], {
-    cwd: '/root',
-    env: { ...process.env, TERM: 'xterm-256color', PS1: `${os.userInfo().username || 'root'}@${os.hostname()}:\\w# ` }
-  });
+app.get('/api/monitoring/logs/sources', requireAuth, async (_req, res) => {
+  try {
+    res.json(await getLogSources());
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
 
-  entry = { proc, cwd: '/root', lastActive: Date.now() };
-  proc.on('exit', () => shellSessions.delete(sessionKey));
-  shellSessions.set(sessionKey, entry);
-  return entry;
+app.get('/api/monitoring/logs', requireAuth, async (req, res) => {
+  try {
+    const data = await readLogs({
+      source: String(req.query.source || 'access'),
+      vhost: String(req.query.vhost || ''),
+      lines: Number(req.query.lines || 200),
+      level: String(req.query.level || 'all'),
+      statusClass: String(req.query.status || ''),
+      q: String(req.query.q || ''),
+    });
+    res.json(data);
+  } catch (err) {
+    res.status(err.status || 500).json({ error: err.message });
+  }
+});
+
+// SSE live stream (1s). EventSource cannot set Authorization headers,
+// so the panel token is also accepted via ?token=.
+app.get('/api/monitoring/stream', (req, res) => {
+  const token = (req.headers.authorization || '').replace('Bearer ', '').trim() || String(req.query.token || '');
+  const state = loadState();
+  if (!token || !state.sessions[token]) {
+    return res.status(401).json({ error: 'Unauthorized' });
+  }
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders?.();
+  const send = async () => {
+    try {
+      const m = await collectMetrics(req.query.iface || undefined);
+      res.write(`data: ${JSON.stringify(m)}\n\n`);
+    } catch (e) {
+      res.write(`event: error\ndata: ${JSON.stringify({ error: String(e?.message || e) })}\n\n`);
+    }
+  };
+  send();
+  const timer = setInterval(send, 1000);
+  req.on('close', () => clearInterval(timer));
+});
+
+// --- Real Persistent Bash Web Terminal Sessions per Tab ---
+const persistentShells = new Map(); // tabId -> { id, proc, cwd, lastActive, cols, rows }
+
+function getOrCreatePersistentShell(tabId, initialCwd) {
+  const id = String(tabId || 'default');
+  let session = persistentShells.get(id);
+  const workDir = typeof initialCwd === 'string' && initialCwd.startsWith('/') && fs.existsSync(initialCwd) ? initialCwd : (os.homedir() || '/root');
+
+  if (!session || session.proc.exitCode !== null || session.proc.signalCode !== null) {
+    if (session && session.proc) {
+      try {
+        if (session.proc.pid) {
+          try { execSync(`pkill -KILL -P ${session.proc.pid}`); } catch {}
+        }
+        session.proc.kill('SIGKILL');
+      } catch {}
+    }
+    const proc = spawn('/bin/bash', ['--norc', '--noprofile'], {
+      cwd: workDir,
+      env: {
+        ...process.env,
+        TERM: 'xterm-256color',
+        FORCE_COLOR: '0',
+        PS1: ''
+      }
+    });
+    session = { id, proc, cwd: workDir, lastActive: Date.now(), cols: 80, rows: 24 };
+    proc.on('exit', () => {
+      persistentShells.delete(id);
+    });
+    persistentShells.set(id, session);
+  }
+  return session;
 }
 
-app.post('/api/shell/exec', requireAuth, (req, res) => {
-  const token = (req.headers.authorization || '').replace('Bearer ', '').trim() || 'default';
-  const { command } = req.body || {};
-  const cmd = String(command || '').trim();
-  if (!cmd) return res.status(400).json({ error: 'Empty command' });
-
-  const session = getOrCreateShell(token);
-  session.lastActive = Date.now();
-
-  const marker = `__HOREKI_END_${Date.now()}_${Math.random().toString(36).slice(2)}__`;
-  let stdout = '';
-  let stderr = '';
-  let finished = false;
-
-  const cleanupAndRespond = () => {
-    if (finished) return;
-    finished = true;
-    clearTimeout(timer);
-    session.proc.stdout.off('data', onData);
-    session.proc.stderr.off('data', onErr);
-
-    const cleaned = stdout
-      .split(marker)[0]
-      .replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '')
-      .split('\n')
-      .filter((line) => !line.includes(marker) && !line.includes('pwd;echo __HOREKI_END_'))
-      .join('\n')
-      .trim();
-
-    const lines = cleaned.split('\n');
-    const lastLine = (lines[lines.length - 1] || '').trim();
-    if (lastLine.startsWith('/')) {
-      session.cwd = lastLine;
-      lines.pop();
-    }
-
-    const userName = os.userInfo().username || 'root';
-    const hostName = os.hostname();
-    const shortDir = session.cwd === '/root' ? '~' : session.cwd;
-    const finalOut = (lines.join('\n').trim() + (stderr.trim() ? `\n${stderr.trim()}` : '')).trim();
-
-    res.json({
-      ok: !stderr.trim(),
-      output: finalOut || '(ok)',
-      cwd: session.cwd,
-      prompt: `${userName}@${hostName}:${shortDir}#`
-    });
-  };
-
-  const onData = (chunk) => {
-    stdout += chunk.toString('utf8');
-    if (stdout.includes(marker)) {
-      cleanupAndRespond();
-    }
-  };
-
-  const onErr = (chunk) => {
-    stderr += chunk.toString('utf8');
-  };
-
-  const timer = setTimeout(cleanupAndRespond, 12000);
-  session.proc.stdout.on('data', onData);
-  session.proc.stderr.on('data', onErr);
-  session.proc.stdin.write(`${cmd}; pwd; echo ${marker}\n`);
-});
-
-// --- Lightweight Live-Streaming Terminal Endpoint ---
 app.post('/api/shell/stream', requireAuth, (req, res) => {
-  const { command, cwd } = req.body || {};
+  const { tabId, command, cwd } = req.body || {};
   const cmd = String(command || '').trim();
   if (!cmd) return res.status(400).end('Empty command');
 
@@ -310,38 +330,194 @@ app.post('/api/shell/stream', requireAuth, (req, res) => {
   res.setHeader('X-Accel-Buffering', 'no');
   res.flushHeaders?.();
 
-  const workDir = typeof cwd === 'string' && cwd.startsWith('/') && fs.existsSync(cwd) ? cwd : '/root';
-  const wrapped = `${cmd}\n__HOREKI_RC__=$?\nprintf "\\n__HOREKI_CWD__:%s\\n" "$PWD"\nexit $__HOREKI_RC__`;
+  const session = getOrCreatePersistentShell(tabId, cwd);
+  session.lastActive = Date.now();
 
-  const child = spawn('/bin/bash', ['-c', wrapped], {
-    cwd: workDir,
-    env: { ...process.env, TERM: 'xterm-256color', FORCE_COLOR: '0' }
-  });
+  const marker = `__HOREKI_DONE_${Date.now()}_${Math.random().toString(36).slice(2)}__`;
+  let accumulated = '';
+  let finished = false;
 
-  const sendChunk = (chunk) => {
+  const cleanup = () => {
+    if (finished) return;
+    finished = true;
+    session.proc.stdout.off('data', onData);
+    session.proc.stderr.off('data', onData);
+    session.proc.off('exit', onExit);
+  };
+
+  const onExit = (code) => {
+    cleanup();
     if (!res.writableEnded) {
-      const clean = chunk.toString('utf8').replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '');
-      res.write(clean);
+      res.write(`\nProcess exited (${code})\n`);
+      res.end();
     }
   };
 
-  child.stdout.on('data', sendChunk);
-  child.stderr.on('data', sendChunk);
+  const onData = (chunk) => {
+    accumulated += chunk.toString('utf8');
+    const markerIdx = accumulated.indexOf(marker);
 
-  child.on('close', () => {
-    if (!res.writableEnded) res.end();
-  });
+    if (markerIdx !== -1) {
+      cleanup();
+      const output = accumulated.slice(0, markerIdx);
+      const meta = accumulated.slice(markerIdx + marker.length);
 
-  child.on('error', (err) => {
-    if (!res.writableEnded) {
-      res.write(`\nError: ${err.message}\n`);
-      res.end();
+      const metaMatch = meta.match(/^:([0-9-]+):([^\n]+)/);
+      const exitCode = metaMatch ? parseInt(metaMatch[1], 10) : 0;
+      const newCwd = metaMatch ? metaMatch[2].trim() : '';
+
+      if (newCwd && fs.existsSync(newCwd)) {
+        session.cwd = newCwd;
+      }
+
+      const cleanOutput = output.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '');
+      if (!res.writableEnded) {
+        if (cleanOutput) {
+          res.write(cleanOutput);
+        }
+        res.write(`\n__HOREKI_META__:${exitCode}:${session.cwd}\n`);
+        res.end();
+      }
+    } else {
+      const safeLen = Math.max(0, accumulated.length - marker.length);
+      if (safeLen > 0) {
+        const toEmit = accumulated.slice(0, safeLen);
+        accumulated = accumulated.slice(safeLen);
+        const clean = toEmit.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '');
+        if (!res.writableEnded && clean) {
+          res.write(clean);
+        }
+      }
     }
-  });
+  };
+
+  session.proc.stdout.on('data', onData);
+  session.proc.stderr.on('data', onData);
+  session.proc.once('exit', onExit);
+
+  session.proc.stdin.write(`${cmd}\n__HOREKI_RC=$?\nprintf "${marker}:%s:%s\\n" "$__HOREKI_RC" "$PWD"\n`);
 
   req.on('close', () => {
-    if (!child.killed) child.kill('SIGTERM');
+    cleanup();
+    if (session && session.proc && session.proc.pid) {
+      try { execSync(`pkill -INT -P ${session.proc.pid}`); } catch {}
+    }
   });
+});
+
+app.post('/api/shell/exec', requireAuth, (req, res) => {
+  const token = (req.headers.authorization || '').replace('Bearer ', '').trim() || 'default';
+  const { command, tabId } = req.body || {};
+  const cmd = String(command || '').trim();
+  if (!cmd) return res.status(400).json({ error: 'Empty command' });
+
+  const session = getOrCreatePersistentShell(tabId || token);
+  session.lastActive = Date.now();
+
+  const marker = `__HOREKI_DONE_${Date.now()}_${Math.random().toString(36).slice(2)}__`;
+  let accumulated = '';
+  let finished = false;
+
+  const cleanup = () => {
+    if (finished) return;
+    finished = true;
+    clearTimeout(timer);
+    session.proc.stdout.off('data', onData);
+    session.proc.stderr.off('data', onData);
+  };
+
+  const onData = (chunk) => {
+    accumulated += chunk.toString('utf8');
+    const markerIdx = accumulated.indexOf(marker);
+
+    if (markerIdx !== -1) {
+      cleanup();
+      const output = accumulated.slice(0, markerIdx);
+      const meta = accumulated.slice(markerIdx + marker.length);
+
+      const metaMatch = meta.match(/^:([0-9-]+):([^\n]+)/);
+      const exitCode = metaMatch ? parseInt(metaMatch[1], 10) : 0;
+      const newCwd = metaMatch ? metaMatch[2].trim() : '';
+
+      if (newCwd && fs.existsSync(newCwd)) {
+        session.cwd = newCwd;
+      }
+
+      const userName = os.userInfo().username || 'root';
+      const hostName = os.hostname();
+      const shortDir = session.cwd === '/root' ? '~' : session.cwd;
+      const cleanOutput = output.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '').trim();
+
+      res.json({
+        ok: exitCode === 0,
+        output: cleanOutput || '',
+        cwd: session.cwd,
+        prompt: `${userName}@${hostName}:${shortDir}#`
+      });
+    }
+  };
+
+  const timer = setTimeout(() => {
+    cleanup();
+    if (!res.headersSent) {
+      res.json({
+        ok: false,
+        output: accumulated.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '').trim(),
+        cwd: session.cwd,
+        prompt: `root@horaki:~#`
+      });
+    }
+  }, 15000);
+
+  session.proc.stdout.on('data', onData);
+  session.proc.stderr.on('data', onData);
+
+  session.proc.stdin.write(`${cmd}\n__HOREKI_RC=$?\nprintf "${marker}:%s:%s\\n" "$__HOREKI_RC" "$PWD"\n`);
+});
+
+app.post('/api/shell/cancel', requireAuth, (req, res) => {
+  const { tabId } = req.body || {};
+  const session = persistentShells.get(String(tabId || 'default'));
+  if (session && session.proc && session.proc.pid) {
+    try {
+      execSync(`pkill -INT -P ${session.proc.pid}`);
+    } catch {}
+    try {
+      session.proc.stdin.write('\x03\n');
+    } catch {}
+  }
+  res.json({ ok: true });
+});
+
+app.post('/api/shell/resize', requireAuth, (req, res) => {
+  const { tabId, cols, rows } = req.body || {};
+  const session = persistentShells.get(String(tabId || 'default'));
+  if (session) {
+    session.cols = Number(cols) || 80;
+    session.rows = Number(rows) || 24;
+    if (session.proc && session.proc.stdin) {
+      try {
+        session.proc.stdin.write(`stty cols ${session.cols} rows ${session.rows} 2>/dev/null || true\n`);
+      } catch {}
+    }
+  }
+  res.json({ ok: true, cols: session?.cols, rows: session?.rows });
+});
+
+app.post('/api/shell/close', requireAuth, (req, res) => {
+  const { tabId } = req.body || {};
+  const id = String(tabId || 'default');
+  const session = persistentShells.get(id);
+  if (session && session.proc) {
+    try {
+      if (session.proc.pid) {
+        try { execSync(`pkill -KILL -P ${session.proc.pid}`); } catch {}
+      }
+      session.proc.kill('SIGKILL');
+    } catch {}
+    persistentShells.delete(id);
+  }
+  res.json({ ok: true });
 });
 
 // --- Real Domain & Nginx Management ---
@@ -645,132 +821,6 @@ app.delete('/api/ftp/users/:username', requireAuth, (req, res) => {
   }
 });
 
-// --- WebSocket PTY Shell ---
-const server = http.createServer(app);
-const wss = new WebSocketServer({ noServer: true });
-
-server.on('upgrade', (req, socket, head) => {
-  let url;
-  try {
-    url = new URL(req.url, 'http://localhost');
-  } catch {
-    socket.destroy();
-    return;
-  }
-  if (url.pathname !== '/api/shell/ws') {
-    socket.destroy();
-    return;
-  }
-  const token = url.searchParams.get('token') || String(req.headers.authorization || '').replace('Bearer ', '').trim();
-  if (!isAuthedToken(token)) {
-    socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
-    socket.destroy();
-    return;
-  }
-  wss.handleUpgrade(req, socket, head, (ws) => {
-    wss.emit('connection', ws, req, token);
-  });
-});
-
-wss.on('connection', (ws) => {
-  void handleShellWs(ws);
-});
-
-async function handleShellWs(ws) {
-  const cols = 80;
-  const rows = 24;
-  let ptyProcess = null;
-
-  const send = (obj) => {
-    if (ws.readyState === 1) {
-      try {
-        ws.send(JSON.stringify(obj));
-      } catch {
-        /* ignore */
-      }
-    }
-  };
-
-  try {
-    const nodePty = await import('node-pty');
-    const pty = nodePty.spawn('/bin/bash', [], {
-      name: 'xterm-256color',
-      cols,
-      rows,
-      cwd: '/root',
-      env: { ...process.env, TERM: 'xterm-256color', COLORTERM: 'truecolor', PS1: '' }
-    });
-    ptyProcess = pty;
-    pty.onData((data) => send({ type: 'output', data }));
-    pty.onExit(({ exitCode }) => send({ type: 'exit', code: exitCode ?? 0 }));
-  } catch (err) {
-    const child = spawn('/bin/bash', [], {
-      cwd: '/root',
-      env: { ...process.env, TERM: 'xterm-256color', PS1: '' },
-      stdio: ['pipe', 'pipe', 'pipe']
-    });
-    child.stdout.on('data', (d) => send({ type: 'output', data: d.toString('utf8') }));
-    child.stderr.on('data', (d) => send({ type: 'output', data: d.toString('utf8') }));
-    child.on('exit', (code) => send({ type: 'exit', code: code ?? 0 }));
-    ptyProcess = {
-      write: (d) => {
-        try {
-          child.stdin.write(d);
-        } catch {
-          /* ignore */
-        }
-      },
-      resize: () => {},
-      kill: () => {
-        try {
-          child.kill();
-        } catch {
-          /* ignore */
-        }
-      }
-    };
-  }
-
-  send({ type: 'ready' });
-
-  ws.on('message', (raw) => {
-    let msg = null;
-    try {
-      msg = JSON.parse(String(raw));
-    } catch {
-      msg = { type: 'input', data: String(raw) };
-    }
-    if (!msg || typeof msg !== 'object') return;
-    if (msg.type === 'input') {
-      try {
-        ptyProcess?.write(String(msg.data ?? ''));
-      } catch {
-        /* ignore */
-      }
-    } else if (msg.type === 'resize') {
-      const c = Number(msg.cols) || cols;
-      const r = Number(msg.rows) || rows;
-      try {
-        ptyProcess?.resize?.(c, r);
-      } catch {
-        /* ignore */
-      }
-    } else if (msg.type === 'ping') {
-      send({ type: 'pong' });
-    }
-  });
-
-  const cleanup = () => {
-    try {
-      ptyProcess?.kill?.();
-    } catch {
-      /* ignore */
-    }
-  };
-  ws.on('close', cleanup);
-  ws.on('error', cleanup);
-}
-
-server.listen(PORT, '127.0.0.1', () => {
+app.listen(PORT, '127.0.0.1', () => {
   console.log(`Horeki Backend Agent listening on 127.0.0.1:${PORT}`);
 });

@@ -16,18 +16,28 @@ import {
   Maximize2,
   Minimize2,
   CheckSquare,
+  Square,
   Terminal as TerminalIcon,
 } from "lucide-react";
+
+interface LogEntry {
+  id: number;
+  prompt: string;
+  cmd: string;
+  out: string;
+  ok: boolean;
+}
 
 interface TermTab {
   id: string;
   title: string;
   prompt: string;
+  cwd: string;
   cmd: string;
+  busy: boolean;
   history: string[];
   histIdx: number;
-  output: string;
-  connected: boolean;
+  logs: LogEntry[];
 }
 
 function makeTab(index: number): TermTab {
@@ -35,11 +45,20 @@ function makeTab(index: number): TermTab {
     id: `tab-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
     title: `bash ${index}`,
     prompt: "root@horaki:~#",
+    cwd: "/root",
     cmd: "",
+    busy: false,
     history: [],
     histIdx: -1,
-    output: "Connecting to real PTY shell…\r\n",
-    connected: false,
+    logs: [
+      {
+        id: Date.now() + index,
+        prompt: "root@horaki:~#",
+        cmd: "ready",
+        out: "Live streaming session ready. Click anywhere inside to type (Ctrl+C to stop running command). Right-click for options.",
+        ok: true,
+      },
+    ],
   };
 }
 
@@ -70,118 +89,59 @@ export function TerminalPage() {
   const [searchQuery, setSearchQuery] = useState<string>("");
   const [renameTabId, setRenameTabId] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState<string>("");
-  const [pasteOpen, setPasteOpen] = useState<boolean>(false);
-  const [pasteValue, setPasteValue] = useState<string>("");
+  const [pasteModalOpen, setPasteModalOpen] = useState<boolean>(false);
+  const [pasteInputValue, setPasteInputValue] = useState<string>("");
 
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const pasteInputRef = useRef<HTMLTextAreaElement | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const terminalRef = useRef<HTMLDivElement | null>(null);
   const renameInputRef = useRef<HTMLInputElement | null>(null);
-  const pasteInputRef = useRef<HTMLTextAreaElement | null>(null);
-  const wsMapRef = useRef<Record<string, WebSocket>>({});
+  const abortMapRef = useRef<Record<string, AbortController>>({});
+  const selectedTextRef = useRef<string>("");
 
   const activeTab = tabs.find((t) => t.id === activeId) || tabs[0];
 
-  const updateTab = (tabId: string, updater: (prev: TermTab) => TermTab) => {
-    setTabs((prev) => prev.map((t) => (t.id === tabId ? updater(t) : t)));
+  const handleSelection = () => {
+    const sel = window.getSelection()?.toString() || "";
+    if (sel.trim()) {
+      selectedTextRef.current = sel;
+    }
   };
 
-  const wsUrl = () => {
+  const sendResize = (cols: number, rows: number) => {
     const token = getAuthToken();
-    const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-    return `${protocol}//${window.location.host}/api/shell/ws?token=${encodeURIComponent(token)}`;
-  };
-
-  const connectTab = (tabId: string) => {
-    const existing = wsMapRef.current[tabId];
-    if (existing && (existing.readyState === WebSocket.OPEN || existing.readyState === WebSocket.CONNECTING)) {
-      return;
-    }
-    let ws: WebSocket;
-    try {
-      ws = new WebSocket(wsUrl());
-    } catch {
-      updateTab(tabId, (t) => ({ ...t, output: t.output + "\r\n[failed to create WebSocket]\r\n" }));
-      return;
-    }
-    wsMapRef.current[tabId] = ws;
-
-    ws.onopen = () => {
-      updateTab(tabId, (t) => ({ ...t, connected: true }));
-    };
-    ws.onmessage = (ev) => {
-      let msg: any = null;
-      try {
-        msg = JSON.parse(String(ev.data));
-      } catch {
-        msg = { type: "output", data: String(ev.data) };
-      }
-      if (msg?.type === "output") {
-        updateTab(tabId, (t) => ({ ...t, output: t.output + String(msg.data ?? "") }));
-      } else if (msg?.type === "exit") {
-        updateTab(tabId, (t) => ({
-          ...t,
-          connected: false,
-          output: t.output + `\r\n[process exited ${msg.code ?? 0}]\r\n`,
-        }));
-      } else if (msg?.type === "ready") {
-        updateTab(tabId, (t) => ({ ...t, connected: true }));
-      } else if (msg?.type === "error") {
-        updateTab(tabId, (t) => ({ ...t, output: t.output + `\r\n[error: ${msg.message ?? "unknown"}]\r\n` }));
-      }
-    };
-    ws.onclose = () => {
-      updateTab(tabId, (t) => ({
-        ...t,
-        connected: false,
-        output: t.output + "\r\n[disconnected]\r\n",
-      }));
-      delete wsMapRef.current[tabId];
-    };
-    ws.onerror = () => {
-      updateTab(tabId, (t) => ({ ...t, output: t.output + "\r\n[connection error]\r\n" }));
-    };
-  };
-
-  const disconnectTab = (tabId: string) => {
-    const ws = wsMapRef.current[tabId];
-    if (ws) {
-      try {
-        ws.close();
-      } catch {
-        /* ignore */
-      }
-      delete wsMapRef.current[tabId];
-    }
-  };
-
-  const sendInput = (tabId: string, data: string) => {
-    const ws = wsMapRef.current[tabId];
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ type: "input", data }));
-    }
-  };
-
-  const sendResize = (tabId: string, cols: number, rows: number) => {
-    const ws = wsMapRef.current[tabId];
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ type: "resize", cols, rows }));
-    }
+    fetch("/api/shell/resize", {
+      method: "POST",
+      credentials: "include",
+      headers: {
+        "Content-Type": "application/json",
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify({ tabId: activeId, cols, rows }),
+    }).catch(() => {
+      /* ignore */
+    });
   };
 
   useEffect(() => {
-    connectTab(activeId);
+    const updateSize = () => {
+      const el = terminalRef.current;
+      if (!el) return;
+      const charWidth = fontSize * 0.6;
+      const charHeight = fontSize * 1.5;
+      const cols = Math.max(20, Math.floor((el.clientWidth - 32) / charWidth));
+      const rows = Math.max(5, Math.floor((el.clientHeight - 32) / charHeight));
+      sendResize(cols, rows);
+    };
+    updateSize();
+    window.addEventListener("resize", updateSize);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeId]);
-
-  useEffect(() => {
-    tabs.forEach((t) => connectTab(t.id));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [activeId, fontSize, fullscreen]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "auto" });
-  }, [activeTab?.output]);
+  }, [activeTab?.logs, activeTab?.id]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => inputRef.current?.focus(), 20);
@@ -196,11 +156,11 @@ export function TerminalPage() {
   }, [renameTabId]);
 
   useEffect(() => {
-    if (pasteOpen) {
-      const t = window.setTimeout(() => pasteInputRef.current?.focus(), 20);
+    if (pasteModalOpen) {
+      const t = window.setTimeout(() => pasteInputRef.current?.focus(), 50);
       return () => window.clearTimeout(t);
     }
-  }, [pasteOpen]);
+  }, [pasteModalOpen]);
 
   useEffect(() => {
     if (!ctx) return;
@@ -219,19 +179,9 @@ export function TerminalPage() {
     };
   }, [ctx]);
 
-  // Resize observer -> PTY resize
-  useEffect(() => {
-    const el = terminalRef.current;
-    if (!el) return;
-    const ro = new ResizeObserver(() => {
-      const cols = Math.max(20, Math.floor(el.clientWidth / (fontSize * 0.6)));
-      const rows = Math.max(5, Math.floor(el.clientHeight / (fontSize * 1.4)));
-      sendResize(activeId, cols, rows);
-    });
-    ro.observe(el);
-    return () => ro.disconnect();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeId, fontSize]);
+  const updateTab = (tabId: string, updater: (prev: TermTab) => TermTab) => {
+    setTabs((prev) => prev.map((t) => (t.id === tabId ? updater(t) : t)));
+  };
 
   const addTab = () => {
     const next = makeTab(tabs.length + 1);
@@ -240,7 +190,20 @@ export function TerminalPage() {
   };
 
   const closeTab = (tabId: string) => {
-    disconnectTab(tabId);
+    abortMapRef.current[tabId]?.abort();
+    delete abortMapRef.current[tabId];
+
+    const token = getAuthToken();
+    fetch("/api/shell/close", {
+      method: "POST",
+      credentials: "include",
+      headers: {
+        "Content-Type": "application/json",
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify({ tabId }),
+    }).catch(() => {});
+
     if (tabs.length === 1) {
       const fresh = makeTab(1);
       setTabs([fresh]);
@@ -257,8 +220,11 @@ export function TerminalPage() {
   };
 
   const closeOtherTabs = (keepId: string) => {
-    tabs.forEach((t) => {
-      if (t.id !== keepId) disconnectTab(t.id);
+    Object.keys(abortMapRef.current).forEach((id) => {
+      if (id !== keepId) {
+        abortMapRef.current[id]?.abort();
+        delete abortMapRef.current[id];
+      }
     });
     setTabs((prev) => prev.filter((t) => t.id === keepId));
     setActiveId(keepId);
@@ -269,6 +235,8 @@ export function TerminalPage() {
     if (!src) return;
     const next = makeTab(tabs.length + 1);
     next.title = `${src.title} (copy)`;
+    next.cwd = src.cwd;
+    next.prompt = src.prompt;
     setTabs((prev) => [...prev, next]);
     setActiveId(next.id);
   };
@@ -276,13 +244,193 @@ export function TerminalPage() {
   const resetTab = (tabId: string) => {
     updateTab(tabId, (prev) => ({
       ...prev,
+      cwd: "/root",
+      prompt: "root@horaki:~#",
       cmd: "",
+      busy: false,
       history: [],
       histIdx: -1,
-      output: "Terminal reset.\r\n",
+      logs: [
+        {
+          id: Date.now(),
+          prompt: "root@horaki:~#",
+          cmd: "reset",
+          out: "Terminal reset.",
+          ok: true,
+        },
+      ],
     }));
-    disconnectTab(tabId);
-    connectTab(tabId);
+  };
+
+  const runCommand = async (tab: TermTab, rawCmd: string) => {
+    const q = String(rawCmd || "").trim();
+    if (!q || tab.busy) return;
+
+    if (q === "clear") {
+      updateTab(tab.id, (prev) => ({ ...prev, cmd: "", logs: [] }));
+      return;
+    }
+
+    const currentPrompt = tab.prompt;
+    const entryId = Date.now();
+    const controller = new AbortController();
+    abortMapRef.current[tab.id] = controller;
+
+    updateTab(tab.id, (prev) => ({
+      ...prev,
+      cmd: "",
+      busy: true,
+      histIdx: -1,
+      history: [q, ...prev.history.slice(0, 49)],
+      logs: [
+        ...prev.logs,
+        {
+          id: entryId,
+          prompt: currentPrompt,
+          cmd: q,
+          out: "",
+          ok: true,
+        },
+      ],
+    }));
+
+    try {
+      const token = getAuthToken();
+      const res = await fetch("/api/shell/stream", {
+        method: "POST",
+        credentials: "include",
+        signal: controller.signal,
+        headers: {
+          "Content-Type": "application/json",
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({ tabId: tab.id, command: q, cwd: tab.cwd }),
+      });
+
+      if (!res.ok || !res.body) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let streamBuffer = "";
+      let nextCwd: string | null = null;
+      let isOk = true;
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const chunk = decoder.decode(value, { stream: true });
+        streamBuffer += chunk;
+
+        const metaMatch = streamBuffer.match(/\n?__HOREKI_META__:([0-9-]+):([^\n]+)\n?/);
+        let displayText = streamBuffer;
+
+        if (metaMatch) {
+          const code = parseInt(metaMatch[1], 10);
+          isOk = code === 0;
+          nextCwd = metaMatch[2].trim();
+          displayText = streamBuffer.replace(metaMatch[0], "");
+        }
+
+        updateTab(tab.id, (prev) => {
+          const updatedCwd = nextCwd || prev.cwd;
+          const shortDir = updatedCwd === "/root" ? "~" : (updatedCwd.length > 20 ? "..." + updatedCwd.slice(-17) : updatedCwd);
+          return {
+            ...prev,
+            cwd: updatedCwd,
+            prompt: `root@horaki:${shortDir}#`,
+            logs: prev.logs.map((entry) =>
+              entry.id === entryId ? { ...entry, out: displayText, ok: isOk } : entry
+            ),
+          };
+        });
+      }
+    } catch (err) {
+      const isAbort = err instanceof DOMException && err.name === "AbortError";
+      const msg = isAbort ? "^C" : err instanceof Error ? err.message : "Execution failed";
+      updateTab(tab.id, (prev) => ({
+        ...prev,
+        logs: prev.logs.map((entry) =>
+          entry.id === entryId
+            ? { ...entry, out: entry.out ? `${entry.out}\n${msg}` : msg, ok: isAbort }
+            : entry
+        ),
+      }));
+    } finally {
+      delete abortMapRef.current[tab.id];
+      updateTab(tab.id, (prev) => ({ ...prev, busy: false }));
+      window.setTimeout(() => inputRef.current?.focus(), 10);
+    }
+  };
+
+  const copySelection = async () => {
+    const sel = window.getSelection()?.toString() ?? "";
+    const text = (sel.trim() ? sel : selectedTextRef.current.trim())
+      || activeTab.logs.map((e) => `${e.prompt} ${e.cmd}${e.out ? "\n" + e.out : ""}`).join("\n");
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      p.toast("Copied", "Terminal content copied to clipboard", "ok");
+    } catch {
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.style.position = "fixed";
+        ta.style.left = "-9999px";
+        ta.style.top = "-9999px";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        const success = document.execCommand("copy");
+        document.body.removeChild(ta);
+        if (success) {
+          p.toast("Copied", "Terminal content copied to clipboard", "ok");
+          return;
+        }
+      } catch {
+        /* ignore */
+      }
+      p.toast("Copy failed", "Clipboard is not available", "warn");
+    }
+  };
+
+  const pasteClipboard = async () => {
+    if (activeTab.busy) return;
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.readText === "function") {
+        const text = await navigator.clipboard.readText();
+        if (text) {
+          updateTab(activeTab.id, (prev) => ({ ...prev, cmd: prev.cmd + text }));
+          inputRef.current?.focus();
+          p.toast("Pasted", "Clipboard text inserted", "ok");
+          return;
+        }
+      }
+      setPasteInputValue("");
+      setPasteModalOpen(true);
+    } catch {
+      setPasteInputValue("");
+      setPasteModalOpen(true);
+    }
+  };
+
+  const openCtx = (e: React.MouseEvent, kind: "terminal" | "tab", tabId: string) => {
+    e.preventDefault();
+    e.stopPropagation();
+    handleSelection();
+    setCtx({ x: e.clientX, y: e.clientY, kind, tabId });
+  };
+
+  const selectAll = () => {
+    const el = terminalRef.current;
+    if (!el) return;
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    const sel = window.getSelection();
+    sel?.removeAllRanges();
+    sel?.addRange(range);
   };
 
   const commitRename = () => {
@@ -293,73 +441,8 @@ export function TerminalPage() {
     setRenameTabId(null);
   };
 
-  const copySelectionOrOutput = async () => {
-    const sel = window.getSelection()?.toString() ?? "";
-    const text = sel.trim() ? sel : activeTab.output.replace(/\r/g, "");
-    try {
-      if (navigator.clipboard && window.isSecureContext) {
-        await navigator.clipboard.writeText(text);
-      } else {
-        const ta = document.createElement("textarea");
-        ta.value = text;
-        ta.style.position = "fixed";
-        ta.style.left = "-9999px";
-        document.body.appendChild(ta);
-        ta.select();
-        document.execCommand("copy");
-        document.body.removeChild(ta);
-      }
-      p.toast("Copied", "Terminal content copied to clipboard", "ok");
-    } catch {
-      try {
-        const ta = document.createElement("textarea");
-        ta.value = text;
-        ta.style.position = "fixed";
-        ta.style.left = "-9999px";
-        document.body.appendChild(ta);
-        ta.select();
-        document.execCommand("copy");
-        document.body.removeChild(ta);
-        p.toast("Copied", "Terminal content copied to clipboard", "ok");
-      } catch {
-        p.toast("Copy failed", "Clipboard is not available", "warn");
-      }
-    }
-  };
 
-  const tryPaste = async () => {
-    try {
-      if (navigator.clipboard && window.isSecureContext) {
-        const text = await navigator.clipboard.readText();
-        if (text) {
-          sendInput(activeTab.id, text);
-          p.toast("Pasted", "Clipboard content sent to terminal", "ok");
-          return;
-        }
-      }
-    } catch {
-      /* fall through to modal */
-    }
-    setPasteValue("");
-    setPasteOpen(true);
-  };
-
-  const submitPasteModal = () => {
-    if (pasteValue) {
-      sendInput(activeTab.id, pasteValue);
-      p.toast("Pasted", "Text sent to terminal", "ok");
-    }
-    setPasteOpen(false);
-    setPasteValue("");
-    inputRef.current?.focus();
-  };
-
-  const openCtx = (e: React.MouseEvent, kind: "terminal" | "tab", tabId: string) => {
-    e.preventDefault();
-    e.stopPropagation();
-    setCtx({ x: e.clientX, y: e.clientY, kind, tabId });
-  };
-
+  // keyboard shortcuts
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
       if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "t") {
@@ -372,65 +455,22 @@ export function TerminalPage() {
       }
       if (e.ctrlKey && (e.key === "l" || e.key === "L")) {
         e.preventDefault();
-        updateTab(activeId, (t) => ({ ...t, output: "" }));
+        updateTab(activeId, (t) => ({ ...t, logs: [] }));
       }
       if (e.key === "Escape") {
         if (ctx) setCtx(null);
         if (searchOpen) setSearchOpen(false);
-        if (pasteOpen) setPasteOpen(false);
         if (fullscreen) setFullscreen(false);
       }
     };
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeId, ctx, searchOpen, pasteOpen, fullscreen, tabs.length]);
+  }, [activeId, ctx, searchOpen, fullscreen, tabs.length]);
 
   if (!activeTab) return null;
 
-  const ctxItems: { label: string; icon?: any; onClick: () => void; danger?: boolean; divider?: boolean }[] = [];
-  if (ctx) {
-    const targetTab = tabs.find((t) => t.id === ctx.tabId) || activeTab;
-    if (ctx.kind === "tab") {
-      ctxItems.push({ label: "Activate", icon: TerminalIcon, onClick: () => setActiveId(ctx.tabId) });
-      ctxItems.push({ label: "Rename", icon: Pencil, onClick: () => { setRenameTabId(ctx.tabId); setRenameValue(targetTab.title); } });
-      ctxItems.push({ label: "Duplicate", icon: CopyPlus, onClick: () => duplicateTab(ctx.tabId) });
-      ctxItems.push({ label: "New tab", icon: Plus, onClick: addTab });
-      ctxItems.push({ divider: true, label: "", onClick: () => {} });
-      ctxItems.push({ label: "Close tab", icon: X, onClick: () => closeTab(ctx.tabId), danger: true });
-      ctxItems.push({ label: "Close other tabs", icon: CheckSquare, onClick: () => closeOtherTabs(ctx.tabId) });
-    } else {
-      ctxItems.push({ label: "Copy", icon: Copy, onClick: copySelectionOrOutput });
-      ctxItems.push({ label: "Paste", icon: ClipboardPaste, onClick: tryPaste });
-      ctxItems.push({ label: "Select all", icon: CheckSquare, onClick: () => {
-        const el = terminalRef.current;
-        if (!el) return;
-        const range = document.createRange();
-        range.selectNodeContents(el);
-        const sel = window.getSelection();
-        sel?.removeAllRanges();
-        sel?.addRange(range);
-      } });
-      ctxItems.push({ divider: true, label: "", onClick: () => {} });
-      ctxItems.push({ label: "Clear", icon: Trash2, onClick: () => updateTab(activeTab.id, (t) => ({ ...t, output: "" })) });
-      ctxItems.push({ label: "Reset", icon: RotateCcw, onClick: () => resetTab(activeTab.id) });
-      ctxItems.push({ divider: true, label: "", onClick: () => {} });
-      ctxItems.push({ label: "New tab", icon: Plus, onClick: addTab });
-      ctxItems.push({ label: "Duplicate tab", icon: CopyPlus, onClick: () => duplicateTab(activeTab.id) });
-      ctxItems.push({ label: "Close tab", icon: X, onClick: () => closeTab(activeTab.id), danger: true });
-      ctxItems.push({ divider: true, label: "", onClick: () => {} });
-      ctxItems.push({ label: "Find", icon: SearchIcon, onClick: () => setSearchOpen(true) });
-      ctxItems.push({ label: "Increase font size", icon: ZoomIn, onClick: () => setFontSize((s) => Math.min(24, s + 1)) });
-      ctxItems.push({ label: "Decrease font size", icon: ZoomOut, onClick: () => setFontSize((s) => Math.max(10, s - 1)) });
-      ctxItems.push({ label: "Reset font size", icon: RotateCcw, onClick: () => setFontSize(13) });
-      ctxItems.push({ divider: true, label: "", onClick: () => {} });
-      ctxItems.push({
-        label: fullscreen ? "Exit fullscreen" : "Fullscreen",
-        icon: fullscreen ? Minimize2 : Maximize2,
-        onClick: () => setFullscreen((f) => !f),
-      });
-    }
-  }
+  // Context menu actions rendered directly in JSX
 
   const menuStyle: React.CSSProperties = ctx
     ? {
@@ -446,62 +486,6 @@ export function TerminalPage() {
   const windowClass = `rounded-2xl overflow-hidden border border-white/15 bg-[#121318] shadow-2xl flex flex-col ${
     fullscreen ? "w-full max-w-6xl h-full" : "w-full"
   }`;
-
-  const onKeyDownInput = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.ctrlKey && e.key.toLowerCase() === "c") {
-      e.preventDefault();
-      sendInput(activeTab.id, "\x03");
-      return;
-    }
-    if (e.ctrlKey && e.key.toLowerCase() === "d") {
-      e.preventDefault();
-      sendInput(activeTab.id, "\x04");
-      return;
-    }
-    if (e.ctrlKey && e.key.toLowerCase() === "l") {
-      e.preventDefault();
-      sendInput(activeTab.id, "\x0c");
-      return;
-    }
-    if (e.key === "Enter") {
-      e.preventDefault();
-      const cmd = activeTab.cmd;
-      updateTab(activeTab.id, (t) => ({ ...t, cmd: "", history: [cmd, ...t.history.slice(0, 49)], histIdx: -1 }));
-      sendInput(activeTab.id, cmd + "\n");
-      return;
-    }
-    if (e.key === "ArrowUp") {
-      e.preventDefault();
-      const nextIdx = Math.min(activeTab.history.length - 1, activeTab.histIdx + 1);
-      if (nextIdx >= 0) {
-        updateTab(activeTab.id, (prev) => ({
-          ...prev,
-          histIdx: nextIdx,
-          cmd: prev.history[nextIdx] ?? "",
-        }));
-      }
-      return;
-    }
-    if (e.key === "ArrowDown") {
-      e.preventDefault();
-      const nextIdx = activeTab.histIdx - 1;
-      if (nextIdx < 0) {
-        updateTab(activeTab.id, (prev) => ({ ...prev, histIdx: -1, cmd: "" }));
-      } else {
-        updateTab(activeTab.id, (prev) => ({
-          ...prev,
-          histIdx: nextIdx,
-          cmd: prev.history[nextIdx] ?? "",
-        }));
-      }
-      return;
-    }
-    if (e.key === "Tab") {
-      e.preventDefault();
-      sendInput(activeTab.id, "\t");
-      return;
-    }
-  };
 
   return (
     <div className={wrapperClass}>
@@ -530,7 +514,7 @@ export function TerminalPage() {
           </div>
 
           <div className="text-xs font-mono text-zinc-300 truncate text-center flex-1">
-            {activeTab.title} — {activeTab.connected ? "connected" : "disconnected"}
+            {activeTab.title} — {activeTab.cwd}
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
@@ -545,7 +529,7 @@ export function TerminalPage() {
             </button>
             <button
               type="button"
-              onClick={() => updateTab(activeTab.id, (t) => ({ ...t, output: "" }))}
+              onClick={() => updateTab(activeTab.id, (prev) => ({ ...prev, logs: [] }))}
               title="Clear active tab"
               className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-mono text-zinc-300 hover:bg-white/10 transition"
             >
@@ -584,7 +568,7 @@ export function TerminalPage() {
                   setRenameValue(t.title);
                 }}
               >
-                <span className={`h-2 w-2 rounded-full ${t.connected ? "bg-emerald-400" : "bg-zinc-500"}`} />
+                <span className={`h-2 w-2 rounded-full ${t.busy ? "bg-amber-400 animate-pulse" : "bg-emerald-400"}`} />
                 {isRenaming ? (
                   <input
                     ref={renameInputRef}
@@ -599,7 +583,7 @@ export function TerminalPage() {
                   />
                 ) : (
                   <span className="whitespace-nowrap">
-                    {index + 1}: {t.title}
+                    {index + 1}: {t.cwd === "/root" ? "~" : t.cwd.split("/").pop() || t.cwd}
                   </span>
                 )}
                 <button
@@ -636,11 +620,15 @@ export function TerminalPage() {
               onChange={(e) => {
                 const q = e.target.value;
                 setSearchQuery(q);
-                if (q) (window as any).find(q, false, false, true);
+                if (q && typeof (window as unknown as { find?: (...args: unknown[]) => boolean }).find === "function") {
+                  (window as unknown as { find: (...args: unknown[]) => boolean }).find(q, false, false, true);
+                }
               }}
               onKeyDown={(e) => {
                 if (e.key === "Enter") {
-                  if (searchQuery) (window as any).find(searchQuery, false, false, true);
+                  if (searchQuery && typeof (window as unknown as { find?: (...args: unknown[]) => boolean }).find === "function") {
+                    (window as unknown as { find: (...args: unknown[]) => boolean }).find(searchQuery, false, false, true);
+                  }
                 }
                 if (e.key === "Escape") setSearchOpen(false);
               }}
@@ -658,9 +646,10 @@ export function TerminalPage() {
           </div>
         )}
 
-        {/* Terminal Viewport */}
+        {/* Terminal Viewport with Inline Cursor Inside */}
         <div
           ref={terminalRef}
+          onMouseUp={handleSelection}
           onContextMenu={(e) => openCtx(e, "terminal", activeTab.id)}
           onClick={() => {
             inputRef.current?.focus();
@@ -669,58 +658,117 @@ export function TerminalPage() {
           className="relative flex-1 min-h-[440px] bg-[#0d0f14] p-4 sm:p-5 font-mono overflow-y-auto cursor-text"
           style={{ fontSize }}
         >
-          <pre className="whitespace-pre-wrap break-words text-zinc-300 m-0">{activeTab.output}</pre>
+          <div className="space-y-3">
+            {activeTab.logs.map((entry) => (
+              <div key={entry.id}>
+                <div className="flex flex-wrap items-baseline gap-2">
+                  <span className="text-emerald-400 font-semibold select-none">{entry.prompt}</span>
+                  <span className="text-white break-all">{entry.cmd}</span>
+                </div>
+                {entry.out && (
+                  <pre
+                    className={`mt-1 whitespace-pre-wrap break-words ${
+                      entry.ok ? "text-zinc-300" : "text-rose-400"
+                    }`}
+                  >
+                    {entry.out}
+                  </pre>
+                )}
+              </div>
+            ))}
 
-          {/* Active Prompt + Inline Cursor */}
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              const cmd = activeTab.cmd;
-              updateTab(activeTab.id, (t) => ({ ...t, cmd: "", history: [cmd, ...t.history.slice(0, 49)], histIdx: -1 }));
-              sendInput(activeTab.id, cmd + "\n");
-            }}
-            className="flex items-center gap-2 pt-0.5"
-          >
-            <span className="text-emerald-400 font-semibold select-none shrink-0">{activeTab.prompt}</span>
+            {/* Active Prompt + Inline Cursor */}
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                void runCommand(activeTab, activeTab.cmd);
+              }}
+              className="flex items-center gap-2 pt-0.5"
+            >
+              <span className="text-emerald-400 font-semibold select-none shrink-0">{activeTab.prompt}</span>
 
-            <div className="relative flex-1 min-w-0 flex items-center">
-              <span className="whitespace-pre-wrap break-all text-white">{activeTab.cmd}</span>
-              <span
-                aria-hidden="true"
-                className={`inline-block h-4 w-2 ml-0.5 bg-emerald-400 align-middle ${
-                  focused && activeTab.connected ? "animate-pulse" : "opacity-35"
-                }`}
-              />
+              <div className="relative flex-1 min-w-0 flex items-center">
+                <span className="whitespace-pre-wrap break-all text-white">
+                  {activeTab.busy ? "" : activeTab.cmd}
+                </span>
+                <span
+                  aria-hidden="true"
+                  className={`inline-block h-4 w-2 ml-0.5 bg-emerald-400 align-middle ${
+                    focused && !activeTab.busy ? "animate-pulse" : "opacity-35"
+                  }`}
+                />
 
-              <input
-                ref={inputRef}
-                type="text"
-                value={activeTab.cmd}
-                onFocus={() => setFocused(true)}
-                onBlur={() => setFocused(false)}
-                onChange={(e) => {
-                  const val = e.target.value;
-                  updateTab(activeTab.id, (prev) => ({ ...prev, cmd: val }));
-                }}
-                onKeyDown={onKeyDownInput}
-                autoCapitalize="off"
-                autoComplete="off"
-                autoCorrect="off"
-                spellCheck={false}
-                aria-label="Terminal command input"
-                className="sr-only"
-              />
-            </div>
-          </form>
+                <input
+                  ref={inputRef}
+                  type="text"
+                  value={activeTab.cmd}
+                  onFocus={() => setFocused(true)}
+                  onBlur={() => setFocused(false)}
+                  onChange={(e) => {
+                    if (activeTab.busy) return;
+                    const val = e.target.value;
+                    updateTab(activeTab.id, (prev) => ({ ...prev, cmd: val }));
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.ctrlKey && e.key.toLowerCase() === "c" && activeTab.busy) {
+                      e.preventDefault();
+                      abortMapRef.current[activeTab.id]?.abort();
+                      const token = getAuthToken();
+                      fetch("/api/shell/cancel", {
+                        method: "POST",
+                        credentials: "include",
+                        headers: {
+                          "Content-Type": "application/json",
+                          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+                        },
+                        body: JSON.stringify({ tabId: activeTab.id }),
+                      }).catch(() => {});
+                      return;
+                    }
+                    if (activeTab.busy) return;
+                    if (e.key === "ArrowUp") {
+                      e.preventDefault();
+                      const nextIdx = Math.min(activeTab.history.length - 1, activeTab.histIdx + 1);
+                      if (nextIdx >= 0) {
+                        updateTab(activeTab.id, (prev) => ({
+                          ...prev,
+                          histIdx: nextIdx,
+                          cmd: prev.history[nextIdx] ?? "",
+                        }));
+                      }
+                    } else if (e.key === "ArrowDown") {
+                      e.preventDefault();
+                      const nextIdx = activeTab.histIdx - 1;
+                      if (nextIdx < 0) {
+                        updateTab(activeTab.id, (prev) => ({ ...prev, histIdx: -1, cmd: "" }));
+                      } else {
+                        updateTab(activeTab.id, (prev) => ({
+                          ...prev,
+                          histIdx: nextIdx,
+                          cmd: prev.history[nextIdx] ?? "",
+                        }));
+                      }
+                    }
+                  }}
+                  autoCapitalize="off"
+                  autoComplete="off"
+                  autoCorrect="off"
+                  spellCheck={false}
+                  aria-label="Terminal command input"
+                  className="sr-only"
+                />
+              </div>
+            </form>
 
-          <div ref={bottomRef} />
+            <div ref={bottomRef} />
+          </div>
         </div>
 
         {/* Status bar */}
         <div className="flex items-center justify-between px-4 h-8 bg-[#16181f] border-t border-white/10 text-[11px] font-mono text-zinc-400 select-none">
-          <span>{activeTab.connected ? "Connected (PTY)" : "Disconnected"}</span>
+          <span>{activeTab.busy ? "Running…" : "Ready"}</span>
           <span>
-            {activeTab.connected ? "real shell" : "offline"} · {tabs.length} tab{tabs.length === 1 ? "" : "s"} · font {fontSize}px
+            {activeTab.cwd} · {tabs.length} tab{tabs.length === 1 ? "" : "s"} · font {fontSize}px
           </span>
         </div>
       </div>
@@ -732,77 +780,237 @@ export function TerminalPage() {
           className="fixed z-[250] min-w-[200px] rounded-xl border border-white/10 bg-[#1b1d24]/95 backdrop-blur shadow-2xl py-1.5 text-sm font-mono"
           style={menuStyle}
         >
-          {ctxItems.map((item, i) => {
-            if (item.divider) {
-              return <div key={`d-${i}`} className="my-1 h-px bg-white/10" />;
-            }
-            const Icon = item.icon;
-            return (
+          {ctx.kind === "tab" ? (
+            <>
               <button
-                key={`${item.label}-${i}`}
+                type="button"
+                onClick={() => { setActiveId(ctx.tabId); setCtx(null); }}
+                className="flex w-full items-center gap-2.5 px-3 py-1.5 text-left text-zinc-200 hover:bg-white/10 transition"
+              >
+                <TerminalIcon className="h-3.5 w-3.5 shrink-0" />
+                <span>Activate</span>
+              </button>
+              <button
                 type="button"
                 onClick={() => {
-                  item.onClick();
+                  const targetTab = tabs.find((t) => t.id === ctx.tabId) || activeTab;
+                  setRenameTabId(ctx.tabId);
+                  setRenameValue(targetTab.title);
                   setCtx(null);
                 }}
-                className={`flex w-full items-center gap-2.5 px-3 py-1.5 text-left transition ${
-                  item.danger
-                    ? "text-rose-400 hover:bg-rose-500/10"
-                    : "text-zinc-200 hover:bg-white/10"
-                }`}
+                className="flex w-full items-center gap-2.5 px-3 py-1.5 text-left text-zinc-200 hover:bg-white/10 transition"
               >
-                {Icon && <Icon className="h-3.5 w-3.5 shrink-0" />}
-                <span>{item.label}</span>
+                <Pencil className="h-3.5 w-3.5 shrink-0" />
+                <span>Rename</span>
               </button>
-            );
-          })}
+              <button
+                type="button"
+                onClick={() => { duplicateTab(ctx.tabId); setCtx(null); }}
+                className="flex w-full items-center gap-2.5 px-3 py-1.5 text-left text-zinc-200 hover:bg-white/10 transition"
+              >
+                <CopyPlus className="h-3.5 w-3.5 shrink-0" />
+                <span>Duplicate</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => { addTab(); setCtx(null); }}
+                className="flex w-full items-center gap-2.5 px-3 py-1.5 text-left text-zinc-200 hover:bg-white/10 transition"
+              >
+                <Plus className="h-3.5 w-3.5 shrink-0" />
+                <span>New tab</span>
+              </button>
+              <div className="my-1 h-px bg-white/10" />
+              <button
+                type="button"
+                onClick={() => { closeTab(ctx.tabId); setCtx(null); }}
+                className="flex w-full items-center gap-2.5 px-3 py-1.5 text-left text-rose-400 hover:bg-rose-500/10 transition"
+              >
+                <X className="h-3.5 w-3.5 shrink-0" />
+                <span>Close tab</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => { closeOtherTabs(ctx.tabId); setCtx(null); }}
+                className="flex w-full items-center gap-2.5 px-3 py-1.5 text-left text-zinc-200 hover:bg-white/10 transition"
+              >
+                <Square className="h-3.5 w-3.5 shrink-0" />
+                <span>Close other tabs</span>
+              </button>
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                onClick={() => { copySelection(); setCtx(null); }}
+                className="flex w-full items-center gap-2.5 px-3 py-1.5 text-left text-zinc-200 hover:bg-white/10 transition"
+              >
+                <Copy className="h-3.5 w-3.5 shrink-0" />
+                <span>Copy</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => { pasteClipboard(); setCtx(null); }}
+                className="flex w-full items-center gap-2.5 px-3 py-1.5 text-left text-zinc-200 hover:bg-white/10 transition"
+              >
+                <ClipboardPaste className="h-3.5 w-3.5 shrink-0" />
+                <span>Paste</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => { selectAll(); setCtx(null); }}
+                className="flex w-full items-center gap-2.5 px-3 py-1.5 text-left text-zinc-200 hover:bg-white/10 transition"
+              >
+                <CheckSquare className="h-3.5 w-3.5 shrink-0" />
+                <span>Select all</span>
+              </button>
+              <div className="my-1 h-px bg-white/10" />
+              <button
+                type="button"
+                onClick={() => { updateTab(activeTab.id, (t) => ({ ...t, logs: [] })); setCtx(null); }}
+                className="flex w-full items-center gap-2.5 px-3 py-1.5 text-left text-zinc-200 hover:bg-white/10 transition"
+              >
+                <Trash2 className="h-3.5 w-3.5 shrink-0" />
+                <span>Clear</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => { resetTab(activeTab.id); setCtx(null); }}
+                className="flex w-full items-center gap-2.5 px-3 py-1.5 text-left text-zinc-200 hover:bg-white/10 transition"
+              >
+                <RotateCcw className="h-3.5 w-3.5 shrink-0" />
+                <span>Reset</span>
+              </button>
+              <div className="my-1 h-px bg-white/10" />
+              <button
+                type="button"
+                onClick={() => { addTab(); setCtx(null); }}
+                className="flex w-full items-center gap-2.5 px-3 py-1.5 text-left text-zinc-200 hover:bg-white/10 transition"
+              >
+                <Plus className="h-3.5 w-3.5 shrink-0" />
+                <span>New tab</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => { duplicateTab(activeTab.id); setCtx(null); }}
+                className="flex w-full items-center gap-2.5 px-3 py-1.5 text-left text-zinc-200 hover:bg-white/10 transition"
+              >
+                <CopyPlus className="h-3.5 w-3.5 shrink-0" />
+                <span>Duplicate tab</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => { closeTab(activeTab.id); setCtx(null); }}
+                className="flex w-full items-center gap-2.5 px-3 py-1.5 text-left text-rose-400 hover:bg-rose-500/10 transition"
+              >
+                <X className="h-3.5 w-3.5 shrink-0" />
+                <span>Close tab</span>
+              </button>
+              <div className="my-1 h-px bg-white/10" />
+              <button
+                type="button"
+                onClick={() => { setSearchOpen(true); setCtx(null); }}
+                className="flex w-full items-center gap-2.5 px-3 py-1.5 text-left text-zinc-200 hover:bg-white/10 transition"
+              >
+                <SearchIcon className="h-3.5 w-3.5 shrink-0" />
+                <span>Find</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => { setFontSize((s) => Math.min(24, s + 1)); setCtx(null); }}
+                className="flex w-full items-center gap-2.5 px-3 py-1.5 text-left text-zinc-200 hover:bg-white/10 transition"
+              >
+                <ZoomIn className="h-3.5 w-3.5 shrink-0" />
+                <span>Increase font size</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => { setFontSize((s) => Math.max(10, s - 1)); setCtx(null); }}
+                className="flex w-full items-center gap-2.5 px-3 py-1.5 text-left text-zinc-200 hover:bg-white/10 transition"
+              >
+                <ZoomOut className="h-3.5 w-3.5 shrink-0" />
+                <span>Decrease font size</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => { setFontSize(13); setCtx(null); }}
+                className="flex w-full items-center gap-2.5 px-3 py-1.5 text-left text-zinc-200 hover:bg-white/10 transition"
+              >
+                <RotateCcw className="h-3.5 w-3.5 shrink-0" />
+                <span>Reset font size</span>
+              </button>
+              <div className="my-1 h-px bg-white/10" />
+              <button
+                type="button"
+                onClick={() => { setFullscreen((f) => !f); setCtx(null); }}
+                className="flex w-full items-center gap-2.5 px-3 py-1.5 text-left text-zinc-200 hover:bg-white/10 transition"
+              >
+                {fullscreen ? <Minimize2 className="h-3.5 w-3.5 shrink-0" /> : <Maximize2 className="h-3.5 w-3.5 shrink-0" />}
+                <span>{fullscreen ? "Exit fullscreen" : "Fullscreen"}</span>
+              </button>
+            </>
+          )}
         </div>
       )}
 
-      {/* Paste fallback modal */}
-      {pasteOpen && (
-        <div className="fixed inset-0 z-[260] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4">
-          <div className="w-full max-w-lg rounded-2xl border border-white/10 bg-[#1b1d24] p-4 shadow-2xl">
-            <div className="flex items-center justify-between mb-3">
-              <p className="text-sm font-mono text-zinc-200">Paste into terminal</p>
-              <button type="button" onClick={() => setPasteOpen(false)} className="text-zinc-400 hover:text-white">
+      {/* Paste Modal Fallback */}
+      {pasteModalOpen && (
+        <div className="fixed inset-0 z-[300] bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-[#1b1d24] border border-white/15 rounded-2xl p-6 max-w-md w-full shadow-2xl space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-semibold text-white font-mono flex items-center gap-2">
+                <ClipboardPaste className="h-4 w-4 text-accent" />
+                Paste into Terminal
+              </h3>
+              <button onClick={() => setPasteModalOpen(false)} className="text-zinc-400 hover:text-white">
                 <X className="h-4 w-4" />
               </button>
             </div>
-            <p className="text-xs text-zinc-400 mb-2">
-              Browser blocked programmatic clipboard read. Paste here (Ctrl+V / Cmd+V) or type, then press Send.
+            <p className="text-xs text-zinc-400">
+              Browser clipboard access is restricted. Paste your text below (Ctrl+V) and click Insert:
             </p>
             <textarea
               ref={pasteInputRef}
-              value={pasteValue}
-              onChange={(e) => setPasteValue(e.target.value)}
-              onPaste={(e) => {
-                const text = e.clipboardData?.getData("text") ?? "";
-                if (text) {
+              autoFocus
+              value={pasteInputValue}
+              onChange={(e) => setPasteInputValue(e.target.value)}
+              placeholder="Paste text here..."
+              rows={4}
+              className="w-full bg-[#0d0f14] border border-white/15 rounded-xl p-3 text-xs font-mono text-white outline-none focus:border-accent"
+              onKeyDown={(e) => {
+                if ((e.key === "Enter" && !e.shiftKey) || (e.key === "Enter" && (e.ctrlKey || e.metaKey))) {
                   e.preventDefault();
-                  setPasteValue(text);
+                  if (pasteInputValue) {
+                    updateTab(activeTab.id, (prev) => ({ ...prev, cmd: prev.cmd + pasteInputValue }));
+                  }
+                  setPasteModalOpen(false);
+                  inputRef.current?.focus();
+                } else if (e.key === "Escape") {
+                  e.preventDefault();
+                  setPasteModalOpen(false);
+                  inputRef.current?.focus();
                 }
               }}
-              rows={6}
-              className="w-full rounded-xl border border-white/10 bg-[#0d0f14] p-3 text-xs font-mono text-zinc-200 outline-none focus:border-blue-500"
             />
-            <div className="mt-3 flex justify-end gap-2">
+            <div className="flex justify-end gap-2">
               <button
                 type="button"
-                onClick={() => {
-                  setPasteOpen(false);
-                  setPasteValue("");
-                }}
-                className="rounded-lg px-3 py-1.5 text-xs font-mono text-zinc-300 hover:bg-white/10"
+                onClick={() => setPasteModalOpen(false)}
+                className="px-3 py-1.5 rounded-lg text-xs font-mono text-zinc-400 hover:bg-white/10"
               >
                 Cancel
               </button>
               <button
                 type="button"
-                onClick={submitPasteModal}
-                className="rounded-lg px-3 py-1.5 text-xs font-mono text-white bg-blue-600 hover:bg-blue-500"
+                onClick={() => {
+                  if (pasteInputValue) {
+                    updateTab(activeTab.id, (prev) => ({ ...prev, cmd: prev.cmd + pasteInputValue }));
+                  }
+                  setPasteModalOpen(false);
+                  inputRef.current?.focus();
+                }}
+                className="px-4 py-1.5 rounded-lg text-xs font-mono bg-accent text-white hover:brightness-110"
               >
-                Send
+                Insert
               </button>
             </div>
           </div>

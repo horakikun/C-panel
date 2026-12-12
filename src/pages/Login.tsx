@@ -181,7 +181,8 @@ export function Login() {
                   </>
                 )}
               </Button>
-            </form>
+            <p className="mt-3 text-center text-[11px] text-fg-3">Preview demo account (Supabase Auth): <span className="font-mono text-fg-2">admin@horeki.local</span> · <span className="font-mono text-fg-2">password123</span><br/>On your Ubuntu server, use the horeki-api admin you configured.</p>
+          </form>
 
             <div className="divider-text my-6">default credentials</div>
             <button

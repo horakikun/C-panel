@@ -53,15 +53,6 @@ export function Overview() {
 
   const labels = useMemo(() => m.cpu.map((_, i) => fmtShortClock(Date.now() - (m.cpu.length - 1 - i) * 2000)), [m.cpu]);
 
-  const hourly = useMemo(
-    () =>
-      Array.from({ length: 12 }, (_, idx) => ({
-        label: `${idx * 2}h`,
-        values: [Math.max(5, Math.round(cpu * 0.8 + (idx % 4) * 3)), Math.max(3, Math.round(mem * 0.4 + (idx % 3) * 2))],
-      })),
-    [cpu, mem]
-  );
-
   const ai = p.assistants[0];
 
   return (

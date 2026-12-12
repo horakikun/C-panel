@@ -1,20 +1,25 @@
-# dependencies
-node_modules/
-
-# build output (built on the server / in CI — never commit)
-dist/
-dist.new/
-dist.prev/
-
-# secrets & local files
-.env
-.env.*
-!.env.example
-*.local
-
-# logs & OS junk
+# Logs
+logs
 *.log
 npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+node_modules
+dist
+dist-ssr
+*.local
+
+# Editor directories and files
+.vscode/*
+!.vscode/extensions.json
+.idea
 .DS_Store
-Thumbs.db
-.vite/
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+.vite-source-tags.js

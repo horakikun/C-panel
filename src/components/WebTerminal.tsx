@@ -1,9 +1,12 @@
-import { useState, useRef, useEffect } from "react";
+import { useState, useRef, useEffect, type FormEvent, type KeyboardEvent } from "react";
 import { Terminal, Play, Trash2, Maximize2, Minimize2 } from "lucide-react";
 import { apiFetch } from "../utils/api";
 import { Badge, Button, Card, CardHeader } from "./ui";
 
 const QUICK_CMDS = ["pwd && ls -la", "df -h", "free -m", "nginx -t", "systemctl status horeki-api --no-pager"];
+
+interface TermLog { id: number; prompt: string; cmd: string; out: string; ok: boolean }
+interface ExecResult { cwd?: string; prompt?: string; output?: string; ok?: boolean }
 
 export function WebTerminal() {
   const [cmd, setCmd] = useState("");
@@ -11,9 +14,9 @@ export function WebTerminal() {
   const [cwd, setCwd] = useState("/root");
   const [busy, setBusy] = useState(false);
   const [expanded, setExpanded] = useState(false);
-  const [cmdHistory, setCmdHistory] = useState([]);
+  const [cmdHistory, setCmdHistory] = useState<string[]>([]);
   const [histIdx, setHistIdx] = useState(-1);
-  const [logs, setLogs] = useState([
+  const [logs, setLogs] = useState<TermLog[]>([
     {
       id: 1,
       prompt: "root@horaki:~#",
@@ -23,14 +26,14 @@ export function WebTerminal() {
     },
   ]);
 
-  const bottomRef = useRef(null);
-  const inputRef = useRef(null);
+  const bottomRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [logs]);
 
-  const runCommand = async (rawCmd) => {
+  const runCommand = async (rawCmd: string) => {
     const q = String(rawCmd || "").trim();
     if (!q || busy) return;
 
@@ -40,7 +43,7 @@ export function WebTerminal() {
     setBusy(true);
 
     try {
-      const res = await apiFetch("/api/shell/exec", {
+      const res = await apiFetch<ExecResult>("/api/shell/exec", {
         method: "POST",
         body: JSON.stringify({ command: q }),
       });
@@ -48,12 +51,12 @@ export function WebTerminal() {
       if (res.prompt) setPrompt(res.prompt);
       setLogs((prev) => [
         ...prev,
-        { id: Date.now(), prompt, cmd: q, out: res.output, ok: res.ok },
+        { id: Date.now(), prompt, cmd: q, out: res.output ?? "(no output)", ok: res.ok ?? true },
       ]);
     } catch (err) {
       setLogs((prev) => [
         ...prev,
-        { id: Date.now(), prompt, cmd: q, out: err.message || "Execution failed", ok: false },
+        { id: Date.now(), prompt, cmd: q, out: err instanceof Error ? err.message : "Execution failed", ok: false },
       ]);
     } finally {
       setBusy(false);
@@ -61,12 +64,12 @@ export function WebTerminal() {
     }
   };
 
-  const onSubmit = (e) => {
+  const onSubmit = (e: FormEvent) => {
     e.preventDefault();
     runCommand(cmd);
   };
 
-  const onKeyDown = (e) => {
+  const onKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
     if (e.key === "ArrowUp") {
       e.preventDefault();
       const next = Math.min(cmdHistory.length - 1, histIdx + 1);
@@ -162,7 +165,7 @@ export function WebTerminal() {
             onChange={(e) => setCmd(e.target.value)}
             onKeyDown={onKeyDown}
             disabled={busy}
-            placeholder="Type command (use ↑/↓ for history)..."
+            placeholder="Type command (use \u2191/\u2193 for history)..."
             className="flex-1 h-10 rounded-xl border border-line bg-field px-3.5 font-mono text-xs text-fg outline-none focus:border-accent"
           />
           <Button type="submit" size="sm" icon={Play} loading={busy}>
