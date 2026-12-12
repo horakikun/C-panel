@@ -538,8 +538,8 @@ export function KV({ k, v, mono, className }: { k: ReactNode; v: ReactNode; mono
 export function Th({ children, className }: { children?: ReactNode; className?: string }) {
   return <th className={cn("text-left text-[11px] font-semibold uppercase tracking-wider text-fg-3 px-4 py-2.5 border-b border-line whitespace-nowrap", className)}>{children}</th>;
 }
-export function Td({ children, className }: { children?: ReactNode; className?: string }) {
-  return <td className={cn("px-4 py-3 text-sm text-fg-2 border-b border-line align-middle", className)}>{children}</td>;
+export function Td({ children, className, colSpan }: { children?: ReactNode; className?: string; colSpan?: number }) {
+  return <td colSpan={colSpan} className={cn("px-4 py-3 text-sm text-fg-2 border-b border-line align-middle", className)}>{children}</td>;
 }
 
 export function EmptyState({ icon: Icon, title, description, action, className, compact }: { icon?: IconType; title: string; description?: string; action?: ReactNode; className?: string; compact?: boolean }) {

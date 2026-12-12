@@ -22,8 +22,6 @@ export function Login() {
   const [loading, setLoading] = useState(false);
   const [done, setDone] = useState(false);
   const [resetOpen, setResetOpen] = useState(false);
-  const [resetUser, setResetUser] = useState("");
-  const [resetSent, setResetSent] = useState(false);
   const [serverHost, setServerHost] = useState("horaki");
   const [apiOnline, setApiOnline] = useState(false);
 
@@ -224,7 +222,6 @@ export function Login() {
         open={resetOpen}
         onClose={() => {
           setResetOpen(false);
-          setResetSent(false);
         }}
         title="Reset admin password"
         description="Reset directly on your server via SSH/LXC."

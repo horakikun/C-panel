@@ -6,14 +6,14 @@ import { Badge, Button, Card, CardHeader } from "./ui";
 const QUICK_CMDS = ["pwd && ls -la", "df -h", "free -m", "nginx -t", "systemctl status horeki-api --no-pager"];
 
 export function WebTerminal() {
-  const [cmd, setCmd] = useState("");
-  const [prompt, setPrompt] = useState("root@horaki:~#");
-  const [cwd, setCwd] = useState("/root");
-  const [busy, setBusy] = useState(false);
-  const [expanded, setExpanded] = useState(false);
-  const [cmdHistory, setCmdHistory] = useState([]);
-  const [histIdx, setHistIdx] = useState(-1);
-  const [logs, setLogs] = useState([
+  const [cmd, setCmd] = useState<string>("");
+  const [prompt, setPrompt] = useState<string>("root@horaki:~#");
+  const [cwd, setCwd] = useState<string>("/root");
+  const [busy, setBusy] = useState<boolean>(false);
+  const [expanded, setExpanded] = useState<boolean>(false);
+  const [cmdHistory, setCmdHistory] = useState<string[]>([]);
+  const [histIdx, setHistIdx] = useState<number>(-1);
+  const [logs, setLogs] = useState<any>([
     {
       id: 1,
       prompt: "root@horaki:~#",
@@ -23,19 +23,19 @@ export function WebTerminal() {
     },
   ]);
 
-  const bottomRef = useRef(null);
-  const inputRef = useRef(null);
+  const bottomRef = useRef<any>(null);
+  const inputRef = useRef<any>(null);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [logs]);
 
-  const runCommand = async (rawCmd) => {
+  const runCommand = async (rawCmd: any) => {
     const q = String(rawCmd || "").trim();
     if (!q || busy) return;
 
     setCmd("");
-    setCmdHistory((prev) => [q, ...prev.slice(0, 49)]);
+    setCmdHistory((prev: any) => [q, ...prev.slice(0, 49)]);
     setHistIdx(-1);
     setBusy(true);
 
@@ -46,12 +46,12 @@ export function WebTerminal() {
       });
       if (res.cwd) setCwd(res.cwd);
       if (res.prompt) setPrompt(res.prompt);
-      setLogs((prev) => [
+      setLogs((prev: any) => [
         ...prev,
         { id: Date.now(), prompt, cmd: q, out: res.output, ok: res.ok },
       ]);
-    } catch (err) {
-      setLogs((prev) => [
+    } catch (err: any) {
+      setLogs((prev: any) => [
         ...prev,
         { id: Date.now(), prompt, cmd: q, out: err.message || "Execution failed", ok: false },
       ]);
@@ -61,12 +61,12 @@ export function WebTerminal() {
     }
   };
 
-  const onSubmit = (e) => {
+  const onSubmit = (e: any) => {
     e.preventDefault();
     runCommand(cmd);
   };
 
-  const onKeyDown = (e) => {
+  const onKeyDown = (e: any) => {
     if (e.key === "ArrowUp") {
       e.preventDefault();
       const next = Math.min(cmdHistory.length - 1, histIdx + 1);
@@ -134,7 +134,7 @@ export function WebTerminal() {
             expanded ? "h-[520px]" : "h-72"
           }`}
         >
-          {logs.map((entry) => (
+          {logs.map((entry: any) => (
             <div key={entry.id}>
               <div className="flex items-center gap-2">
                 <span className="text-emerald-400 font-semibold">{entry.prompt}</span>

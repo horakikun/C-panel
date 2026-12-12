@@ -251,7 +251,7 @@ export function PanelProvider({ children }: { children: ReactNode }) {
             name: d.domain,
             root: d.root,
             php: d.phpVersion || "8.3",
-            server: "nginx",
+            server: "Nginx",
             app: "Static / PHP",
             status: d.status === "active" ? "active" : "suspended",
             ssl: d.ssl,
