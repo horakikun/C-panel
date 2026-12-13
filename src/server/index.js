@@ -1,244 +1,201 @@
 import express from 'express';
-import cors from 'cors';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { execSync, execFileSync, spawn, spawnSync } from 'node:child_process';
-import {
-  EXPIRING_THRESHOLD_DAYS,
-  certificateRecord,
-  describeNat,
-  isSelfSignedIssuer,
-  normalizeMode,
-  parseOpensslX509,
-  referencesCertificate,
-  serverBlockMatchesDomain,
-  renderSelfSignedVhost,
-  renderVhost,
-  stripSslFromConfig,
-  validateDomain,
-  validateEmail,
-  buildCertbotDeleteArgs,
-  buildCertbotIssueArgs,
-  buildCertbotRenewArgs,
-  buildCertbotRevokeArgs,
-  buildSelfSignedArgs
-} from './ssl.js';
-import {
-  CF_API_BASE,
-  CF_TIMEOUT_MS,
-  CF_TOKEN_FILE,
-  DNS_TYPES,
-  PROXYABLE_TYPES,
-  TOKEN_SCOPES,
-  buildDnsRecord,
-  buildProxyPatch,
-  buildTunnelRunArgs,
-  canToggleProxy,
-  cloudflaredInstallHint,
-  credentialsFromToken,
-  describeApiErrors,
-  describeProxyState,
-  explainHttpStatus,
-  hostnamesInZone,
-  isTunnelRecord,
-  maskToken,
-  mergeLocalState,
-  normalizeAccount,
-  normalizeDnsRecord,
-  normalizeTunnel,
-  normalizeZone,
-  isTunnelId,
-  parseCloudflaredVersion,
-  pickZone,
-  renderTunnelConfig,
-  renderTunnelUnit,
-  sortDnsRecords,
-  sortZones,
-  tunnelDnsRecord,
-  tunnelPaths,
-  validateApiToken,
-  validateHostname,
-  validateLocalService,
-  validateTunnelRequest
-} from './cloudflare.js';
-import {
-  SERVICE_ACTIONS,
-  SERVICE_KEYS,
-  buildServiceCommand,
-  describeUnitState,
-  isServiceKey,
-  parseUnitList,
-  pickUnit,
-  unitsFor
-} from './services.js';
-import {
-  COMMUNITY_CATALOG,
-  findCommunityApp,
-  groupCatalog,
-  planInstall,
-  publicCommunityEntry,
-  summarizeCatalog
-} from './community.js';
-import {
-  hashPassword,
-  needsRehash,
-  validateNewPassword,
-  verifyPassword
-} from './auth.js';
-import { classifyAddresses, normalizeAddresses } from './dns.js';
-import {
-  DEFAULT_ALLOWED_ROOTS,
-  resolveRuntimePaths,
-  PERMISSION_MODES,
-  buildConnectionInfo,
-  checkRealPathContained,
-  decorateFtpUsers,
-  describePermissionMode,
-  normalizePermissionMode,
-  permissionProfile,
-  sanitizeSftpPath,
-  validatePassword,
-  validateUsername
-} from './sftp.js';
+import { execFileSync, execSync, spawn, spawnSync } from 'node:child_process';
+import { collectMetrics, collectProcesses, collectServices, getLogSources, readLogs } from './monitoring.js';
 
-const app = express();
-const PORT = Number(process.env.HOREKI_API_PORT) || 8091;
-// Resolved in sftp.js so the API, the `horeki` CLI and the installers agree.
-const PATHS = resolveRuntimePaths();
-const DATA_DIR = PATHS.dataDir;
-const STATE_FILE = PATHS.stateFile;
-/**
- * Temporary password for a brand-new installation, when the operator did not
- * supply one. It is generated per install, never committed, and only used while
- * `admin.mustChangePassword` is true. See ensureSeedAdmin().
- */
-const SEED_PASSWORD = String(process.env.HOREKI_ADMIN_PASSWORD || '').trim();
-
-/**
- * Where SFTP accounts may be rooted. Comma separated, overridable per server:
- *   HOREKI_SFTP_ALLOWED_ROOTS=/var/www,/srv,/home/storage
- * Anything outside these roots is rejected by sanitizeSftpPath().
- */
-const SFTP_ROOTS = String(process.env.HOREKI_SFTP_ALLOWED_ROOTS || '')
-  .split(',')
-  .map((entry) => entry.trim())
-  .filter(Boolean);
-const SFTP_ALLOWED_ROOTS = SFTP_ROOTS.length ? SFTP_ROOTS : DEFAULT_ALLOWED_ROOTS;
-
-/** Group used for the writable-permission profile (nginx/PHP must be able to read). */
-const WEB_GROUP = process.env.HOREKI_WEB_GROUP || 'www-data';
-/** Shell for SFTP-only accounts: no login shell, SFTP served by OpenSSH internal-sftp. */
-const SFTP_NOLOGIN_SHELL = '/usr/sbin/nologin';
-
-app.use(cors());
-app.use(express.json({ limit: '50mb' }));
-
-/**
- * While the admin is still on the generated first-boot password, every API call
- * except login/health/logout/change-password is refused. This is what makes
- * shipping "no default password" usable: you cannot skip the change step.
- */
-const PASSWORD_GATE_ALLOWLIST = new Set([
-  '/api/health',
-  '/api/auth/login',
-  '/api/auth/logout',
-  '/api/auth/change-password'
-]);
-app.use((req, res, next) => {
-  if (PASSWORD_GATE_ALLOWLIST.has(req.path)) return next();
-  return requirePasswordChanged(req, res, next);
-});
+const PORT = Number(process.env.HOREKI_API_PORT || 8091);
+const DATA_DIR = process.env.HOREKI_DATA_DIR || '/opt/horeki/data';
+const STATE_FILE = path.join(DATA_DIR, 'state.json');
+const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+const STREAM_TICKET_TTL_MS = 60 * 1000;
+const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+const LOGIN_MAX_FAILS = 10;
+const APPROVED_FILE_ROOTS = ['/var/www', '/opt/horeki/apps'];
+const APPS_BASE_DIR = '/opt/horeki/apps';
 
 if (!fs.existsSync(DATA_DIR)) {
-  fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o750 });
+  fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
 }
 
-/**
- * First-boot admin account.
- *
- * There is deliberately no default password in the repository. On a fresh
- * install the password is either HOREKI_ADMIN_PASSWORD (set by the installer)
- * or a random one written to <data>/initial-admin-password (0600) and printed
- * once to the journal. Either way the account starts in
- * `mustChangePassword` state and the panel blocks everything else until it is
- * changed.
- */
-function ensureSeedAdmin() {
-  const seededPassword = SEED_PASSWORD || crypto.randomBytes(18).toString('base64url');
-  const admin = {
-    username: 'admin',
-    email: 'admin@horeki.local',
-    passwordHash: hashPassword(seededPassword),
-    googleClientId: '',
-    mustChangePassword: true
-  };
-  if (!SEED_PASSWORD) {
-    const file = `${DATA_DIR}/initial-admin-password`;
+// --- Password Hashing (scrypt + per-user salt, with seamless SHA-256 migration) ---
+function hashPasswordScrypt(password) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(String(password), salt, 64).toString('hex');
+  return `scrypt$${salt}$${derived}`;
+}
+
+function verifyPassword(password, storedHash) {
+  const pw = String(password || '');
+  const stored = String(storedHash || '');
+  if (!pw || !stored) return { ok: false, needsMigration: false };
+
+  if (stored.startsWith('scrypt$')) {
+    const parts = stored.split('$');
+    if (parts.length !== 3) return { ok: false, needsMigration: false };
+    const [, salt, hashHex] = parts;
+    if (!salt || !/^[a-f0-9]+$/i.test(hashHex)) return { ok: false, needsMigration: false };
     try {
-      fs.writeFileSync(file, `${seededPassword}\n`, { encoding: 'utf8', mode: 0o600 });
-      fs.chmodSync(file, 0o600);
-      console.log(
-        `Horeki: generated an initial admin password (user "admin").\n` +
-          `        It is stored in ${file} (0600) and must be changed after the first sign-in.\n` +
-          `        Read it with:  sudo cat ${file}`
-      );
-    } catch (err) {
-      console.error(`Horeki: could not write ${file}: ${err.message}`);
-      console.log(`Horeki: initial admin password: ${seededPassword}`);
+      const expectedBuf = Buffer.from(hashHex, 'hex');
+      const derivedBuf = crypto.scryptSync(pw, salt, expectedBuf.length);
+      if (derivedBuf.length !== expectedBuf.length) return { ok: false, needsMigration: false };
+      return { ok: crypto.timingSafeEqual(derivedBuf, expectedBuf), needsMigration: false };
+    } catch {
+      return { ok: false, needsMigration: false };
     }
   }
-  return admin;
+
+  // Legacy unsalted SHA-256 verification (one-time migration on successful login)
+  if (/^[a-f0-9]{64}$/i.test(stored)) {
+    const expectedBuf = Buffer.from(stored, 'hex');
+    const actualBuf = crypto.createHash('sha256').update(pw).digest();
+    const ok = actualBuf.length === expectedBuf.length && crypto.timingSafeEqual(actualBuf, expectedBuf);
+    return { ok, needsMigration: ok };
+  }
+
+  return { ok: false, needsMigration: false };
 }
 
 function loadState() {
   if (!fs.existsSync(STATE_FILE)) {
+    const initialPassword = process.env.HOREKI_ADMIN_PASSWORD || 'horeki1234';
     const initial = {
-      admin: ensureSeedAdmin(),
+      admin: {
+        username: 'admin',
+        email: 'admin@horeki.local',
+        passwordHash: hashPasswordScrypt(initialPassword),
+        googleClientId: ''
+      },
       sessions: {},
       domains: [],
       databases: [],
       emails: [],
       backups: [],
       ftpUsers: [],
-      sftp: {},
-      ssl: { trackedDomains: [], lastRenewAt: null, lastIssueAt: null },
-      cloudflare: { configuredAt: null, account: null, lastVerifiedAt: null, lastError: null, tunnels: [] },
-      community: {}
+      cloudflare: { token: '', tunnels: [] }
     };
-    fs.writeFileSync(STATE_FILE, JSON.stringify(initial, null, 2));
+    fs.writeFileSync(STATE_FILE, JSON.stringify(initial, null, 2), { mode: 0o600 });
     return initial;
   }
   const parsed = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
+  if (!parsed.sessions) parsed.sessions = {};
   if (!parsed.emails) parsed.emails = [];
   if (!parsed.domains) parsed.domains = [];
   if (!parsed.databases) parsed.databases = [];
   if (!parsed.backups) parsed.backups = [];
   if (!parsed.ftpUsers) parsed.ftpUsers = [];
-  if (!parsed.sftp) parsed.sftp = {};
-  if (!parsed.ssl) parsed.ssl = { trackedDomains: [] };
-  if (!parsed.cloudflare) parsed.cloudflare = { tunnels: [] };
-  if (!Array.isArray(parsed.cloudflare.tunnels)) parsed.cloudflare.tunnels = [];
-  if (!parsed.community) parsed.community = {};
-  if (!parsed.admin) parsed.admin = ensureSeedAdmin();
-  if (typeof parsed.admin.mustChangePassword !== 'boolean') parsed.admin.mustChangePassword = false;
-  if (!Array.isArray(parsed.ssl.trackedDomains)) parsed.ssl.trackedDomains = [];
-  // Accounts created before permission levels existed were effectively read-write.
-  parsed.ftpUsers = parsed.ftpUsers.map((u) => ({
-    ...u,
-    permission: normalizePermissionMode(u.permission) ?? 'read-write',
-    protocol: 'SFTP',
-    shell: u.shell || SFTP_NOLOGIN_SHELL
-  }));
+  if (!parsed.cloudflare) parsed.cloudflare = { token: '', tunnels: [] };
   return parsed;
 }
 
 function saveState(state) {
-  fs.writeFileSync(STATE_FILE, JSON.stringify(state, null, 2));
+  const tmpFile = `${STATE_FILE}.tmp.${process.pid}`;
+  fs.writeFileSync(tmpFile, JSON.stringify(state, null, 2), { mode: 0o600 });
+  fs.renameSync(tmpFile, STATE_FILE);
 }
 
-// --- Real Server IPv4 Detection (Cached) ---
+function pruneExpiredSessions(state) {
+  if (!state.sessions || typeof state.sessions !== 'object') {
+    state.sessions = {};
+    return false;
+  }
+  const now = Date.now();
+  let changed = false;
+  for (const [tok, sess] of Object.entries(state.sessions)) {
+    const expiresAt = sess?.expiresAt ?? ((sess?.createdAt || 0) + SESSION_TTL_MS);
+    if (!sess || !sess.createdAt || now > expiresAt) {
+      delete state.sessions[tok];
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+// --- Safe CLI Password Reset (--reset-password) ---
+const resetArgIdx = process.argv.indexOf('--reset-password');
+if (resetArgIdx !== -1) {
+  const nextPw = process.argv[resetArgIdx + 1] || process.env.HOREKI_NEW_PASSWORD || '';
+  if (!nextPw || nextPw.length < 8) {
+    console.error('Usage: node src/server/index.js --reset-password <new-password-min-8-chars>');
+    process.exit(1);
+  }
+  const state = loadState();
+  state.admin.passwordHash = hashPasswordScrypt(nextPw);
+  state.sessions = {};
+  saveState(state);
+  console.log(`Password updated for admin user '${state.admin.username}'. All existing sessions cleared.`);
+  process.exit(0);
+}
+
+const app = express();
+app.disable('x-powered-by');
+
+// --- Security Headers Middleware ---
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader(
+    'Content-Security-Policy',
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' https://api.github.com; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+  );
+  next();
+});
+
+// --- Restricted Same-Origin / Configured Origin CORS ---
+const configuredOrigins = new Set(
+  String(process.env.HOREKI_ALLOWED_ORIGIN || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+);
+
+app.use((req, res, next) => {
+  const origin = req.headers.origin;
+  if (origin) {
+    const host = req.headers.host || '';
+    const sameOriginHttp = host ? `http://${host}` : '';
+    const sameOriginHttps = host ? `https://${host}` : '';
+    const allowed =
+      configuredOrigins.has(origin) ||
+      (host && (origin === sameOriginHttp || origin === sameOriginHttps));
+
+    if (!allowed) {
+      if (req.method === 'OPTIONS') return res.status(403).end();
+      return res.status(403).json({ error: 'CORS origin denied' });
+    }
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  }
+  if (req.method === 'OPTIONS') return res.status(204).end();
+  next();
+});
+
+// --- Tightened JSON Body Limits (2MB default, 50MB only for /api/files/upload) ---
+const defaultJsonParser = express.json({ limit: '2mb' });
+const uploadJsonParser = express.json({ limit: '50mb' });
+app.use((req, res, next) => {
+  if (req.path === '/api/files/upload') {
+    return uploadJsonParser(req, res, next);
+  }
+  return defaultJsonParser(req, res, next);
+});
+
+// Periodic session pruning
+setInterval(() => {
+  try {
+    const state = loadState();
+    if (pruneExpiredSessions(state)) saveState(state);
+  } catch {
+    // ignore
+  }
+}, 15 * 60 * 1000).unref();
+
+// --- Real Server IPv4 Detection (Cached, no shell interpolation) ---
 let cachedIps = null;
 let lastIpCheck = 0;
 function getServerIps() {
@@ -247,23 +204,30 @@ function getServerIps() {
 
   let localIpv4 = '127.0.0.1';
   const nets = os.networkInterfaces();
-  for (const name of Object.keys(nets)) {
+  outer: for (const name of Object.keys(nets)) {
     for (const net of nets[name] || []) {
       if (net.family === 'IPv4' && !net.internal) {
         localIpv4 = net.address;
-        break;
+        break outer;
       }
     }
   }
 
   let publicIpv4 = localIpv4;
-  try {
-    const out = execSync('curl -4 -s --max-time 2 https://api.ipify.org || curl -4 -s --max-time 2 https://ifconfig.me').toString().trim();
-    if (/^\d{1,3}(\.\d{1,3}){3}$/.test(out)) {
-      publicIpv4 = out;
+  for (const url of ['https://api.ipify.org', 'https://ifconfig.me']) {
+    try {
+      const out = execFileSync('curl', ['-4', '-s', '--max-time', '2', url], {
+        stdio: ['ignore', 'pipe', 'ignore'],
+        encoding: 'utf8',
+        timeout: 3000
+      }).trim();
+      if (/^\d{1,3}(\.\d{1,3}){3}$/.test(out)) {
+        publicIpv4 = out;
+        break;
+      }
+    } catch {
+      // try next
     }
-  } catch {
-    // Fallback to localIpv4 if offline/NAT without outbound
   }
 
   cachedIps = { publicIpv4, localIpv4 };
@@ -271,335 +235,816 @@ function getServerIps() {
   return cachedIps;
 }
 
-// --- Real Linux System Telemetry ---
-let prevCpu = null;
-function getCpuPercent() {
-  const cpus = os.cpus();
-  let idle = 0;
-  let total = 0;
-  for (const cpu of cpus) {
-    for (const type in cpu.times) total += cpu.times[type];
-    idle += cpu.times.idle;
-  }
-  if (!prevCpu) {
-    prevCpu = { idle, total };
-    return Number(((os.loadavg()[0] * 100) / Math.max(cpus.length, 1)).toFixed(1));
-  }
-  const idleDiff = idle - prevCpu.idle;
-  const totalDiff = total - prevCpu.total;
-  prevCpu = { idle, total };
-  return totalDiff > 0 ? Number(((1 - idleDiff / totalDiff) * 100).toFixed(1)) : 0;
+// --- Auth Helpers, Rate Limiter & Stream Tickets ---
+const loginFailures = new Map(); // ip -> { count, resetAt }
+const streamTickets = new Map(); // ticket -> { user, token, expiresAt }
+
+function getClientIp(req) {
+  const fwd = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+  return fwd || req.ip || req.socket?.remoteAddress || 'unknown';
 }
 
-function getDiskStats() {
-  try {
-    const out = execSync("df -B1 / | tail -1 | awk '{print $2,$3,$4}'").toString().trim();
-    const [total, used, free] = out.split(/\s+/).map(Number);
-    return {
-      totalBytes: total || 0,
-      usedBytes: used || 0,
-      freeBytes: free || 0,
-      percent: total ? Number(((used / total) * 100).toFixed(1)) : 0
-    };
-  } catch {
-    return { totalBytes: 0, usedBytes: 0, freeBytes: 0, percent: 0 };
-  }
+function getBearerToken(req) {
+  const auth = String(req.headers.authorization || '');
+  if (!auth.toLowerCase().startsWith('bearer ')) return '';
+  return auth.slice(7).trim();
 }
 
-function getNetworkStats() {
-  try {
-    const raw = fs.readFileSync('/proc/net/dev', 'utf8').split('\n').slice(2);
-    let rx = 0;
-    let tx = 0;
-    for (const line of raw) {
-      const trimmed = line.trim();
-      if (!trimmed || trimmed.startsWith('lo:')) continue;
-      const parts = trimmed.split(/[:\s]+/);
-      rx += Number(parts[1] || 0);
-      tx += Number(parts[9] || 0);
-    }
-    return { rxBytes: rx, txBytes: tx };
-  } catch {
-    return { rxBytes: 0, txBytes: 0 };
-  }
+function isAuthedToken(token) {
+  if (!token) return false;
+  const state = loadState();
+  const pruned = pruneExpiredSessions(state);
+  const valid = Boolean(state.sessions && state.sessions[token]);
+  if (pruned) saveState(state);
+  return valid;
 }
 
 function requireAuth(req, res, next) {
-  const token = (req.headers.authorization || '').replace('Bearer ', '').trim();
+  const token = getBearerToken(req);
   const state = loadState();
+  const pruned = pruneExpiredSessions(state);
   if (!token || !state.sessions[token]) {
+    if (pruned) saveState(state);
     return res.status(401).json({ error: 'Unauthorized' });
   }
+  if (pruned) saveState(state);
   req.user = state.sessions[token];
+  req.authToken = token;
   next();
 }
 
-// --- Public Health & Auth ---
+function pruneStreamTickets() {
+  const now = Date.now();
+  for (const [k, v] of streamTickets.entries()) {
+    if (now > v.expiresAt) streamTickets.delete(k);
+  }
+}
+
+function requireStreamAuth(req, res) {
+  pruneStreamTickets();
+  const bearer = getBearerToken(req);
+  if (bearer && isAuthedToken(bearer)) {
+    return true;
+  }
+  const ticket = String(req.query.ticket || '').trim();
+  if (ticket && streamTickets.has(ticket)) {
+    const entry = streamTickets.get(ticket);
+    streamTickets.delete(ticket); // one-time use
+    if (Date.now() <= entry.expiresAt && isAuthedToken(entry.token)) {
+      return true;
+    }
+  }
+  res.status(401).json({ error: 'Unauthorized' });
+  return false;
+}
+
+// --- Public Health (minimized) & Auth ---
 app.get('/api/health', (_req, res) => {
-  res.json({ ok: true, hostname: os.hostname(), uptime: os.uptime(), ips: getServerIps() });
-});
-
-/**
- * What a DNS A record for this hostname should point at — a real resolver
- * lookup, classified by dns.js, instead of the old simulated check.
- */
-app.get('/api/dns/hostname', requireAuth, async (req, res) => {
-  const raw = String(req.query.hostname || req.query.name || '').trim().toLowerCase();
-  if (!raw) return res.status(400).json({ error: 'A hostname is required', field: 'hostname' });
-  const hostCheck = validateHostname(raw);
-  if (!hostCheck.ok) return res.status(400).json({ error: hostCheck.error, field: 'hostname' });
-
-  const ips = getServerIps();
-  const expected = normalizeAddresses([ips.publicIpv4, ips.localIpv4]);
-
-  const lookup = (command) =>
-    new Promise((resolve) => {
-      const child = spawn('getent', [command, hostCheck.hostname], { stdio: ['ignore', 'pipe', 'pipe'] });
-      let out = '';
-      let done = false;
-      const finish = (payload) => {
-        if (done) return;
-        done = true;
-        clearTimeout(timer);
-        resolve(payload);
-      };
-      const timer = setTimeout(() => {
-        child.kill('SIGKILL');
-        finish({ ok: false, answered: false, addresses: [], error: 'the lookup timed out' });
-      }, 6000);
-      child.stdout.on('data', (chunk) => {
-        out += chunk;
-      });
-      child.on('error', (err) =>
-        finish({
-          ok: false,
-          answered: false,
-          addresses: [],
-          error: err.code === 'ENOENT' ? 'getent is not available on this server' : err.message
-        })
-      );
-      child.on('close', (code) => {
-        const addresses = out
-          .split('\n')
-          .map((line) => line.split(/\s+/)[0])
-          .filter((value) => value && /^[0-9a-f.:]+$/i.test(value));
-        // getent exits 2 when the answer is "no such name" — the resolver did
-        // reply, which is different from a resolver that could not be reached.
-        finish({ ok: code === 0 && addresses.length > 0, answered: code === 0 || code === 2, addresses, exitCode: code, error: null });
-      });
-    });
-
-  const [a, aaaa] = await Promise.all([lookup('ahosts'), lookup('ahosts6')]);
-  const answered = a.answered || aaaa.answered;
-  const verdict = classifyAddresses({
-    hostname: hostCheck.hostname,
-    addresses: [...a.addresses, ...aaaa.addresses],
-    expected,
-    lookupOk: answered
-  });
-
-  res.json({
-    hostname: hostCheck.hostname,
-    status: verdict.status,
-    message: verdict.message,
-    matched: verdict.matched,
-    addresses: normalizeAddresses([...a.addresses, ...aaaa.addresses]),
-    expected,
-    lookupOk: answered,
-    error: answered ? null : a.error || aaaa.error || null,
-    checkedAt: new Date().toISOString()
-  });
+  res.json({ ok: true });
 });
 
 app.post('/api/auth/login', (req, res) => {
+  const ip = getClientIp(req);
+  const now = Date.now();
+  let failRec = loginFailures.get(ip);
+  if (failRec && now > failRec.resetAt) {
+    loginFailures.delete(ip);
+    failRec = undefined;
+  }
+  if (failRec && failRec.count >= LOGIN_MAX_FAILS) {
+    const retryAfter = Math.max(1, Math.ceil((failRec.resetAt - now) / 1000));
+    res.setHeader('Retry-After', String(retryAfter));
+    return res.status(429).json({ error: 'Too many failed login attempts. Try again in 15 minutes.' });
+  }
+
   const { username, password } = req.body || {};
   const state = loadState();
-  const admin = state.admin || {};
+  pruneExpiredSessions(state);
 
-  if ((username === admin.username || username === admin.email) && verifyPassword(password, admin.passwordHash)) {
-    // Upgrading from the old unsalted-SHA-256 install: re-hash on next login.
-    if (needsRehash(admin.passwordHash)) admin.passwordHash = hashPassword(password);
-    const token = crypto.randomBytes(24).toString('hex');
-    state.sessions[token] = { username: admin.username, email: admin.email, createdAt: Date.now() };
+  const userMatch = username === state.admin.username || username === state.admin.email;
+  const pwCheck = verifyPassword(password, state.admin.passwordHash);
+
+  if (userMatch && pwCheck.ok) {
+    loginFailures.delete(ip);
+    if (pwCheck.needsMigration) {
+      state.admin.passwordHash = hashPasswordScrypt(String(password));
+    }
+    const token = crypto.randomBytes(32).toString('hex');
+    const createdAt = Date.now();
+    state.sessions[token] = {
+      username: state.admin.username,
+      email: state.admin.email,
+      createdAt,
+      expiresAt: createdAt + SESSION_TTL_MS,
+      ip
+    };
     saveState(state);
     return res.json({
       token,
-      user: state.sessions[token],
-      mustChangePassword: admin.mustChangePassword === true
+      user: { username: state.admin.username, email: state.admin.email, createdAt, expiresAt: createdAt + SESSION_TTL_MS }
     });
+  }
+
+  const nextCount = (failRec?.count || 0) + 1;
+  const resetAt = failRec?.resetAt || (now + LOGIN_WINDOW_MS);
+  loginFailures.set(ip, { count: nextCount, resetAt });
+  if (nextCount >= LOGIN_MAX_FAILS) {
+    const retryAfter = Math.max(1, Math.ceil((resetAt - now) / 1000));
+    res.setHeader('Retry-After', String(retryAfter));
+    return res.status(429).json({ error: 'Too many failed login attempts. Try again in 15 minutes.' });
   }
   return res.status(401).json({ error: 'Invalid credentials' });
 });
 
-/** Everything except this route is refused while the seed password is in use. */
-function requirePasswordChanged(req, res, next) {
-  const state = loadState();
-  if (state.admin?.mustChangePassword === true) {
-    return res.status(403).json({
-      error: 'Set a new admin password before using the panel',
-      code: 'PASSWORD_CHANGE_REQUIRED'
-    });
-  }
-  next();
-}
-
-app.post('/api/auth/change-password', requireAuth, (req, res) => {
-  const { currentPassword, newPassword } = req.body || {};
-  const state = loadState();
-  if (!verifyPassword(currentPassword, state.admin.passwordHash)) {
-    return res.status(401).json({ error: 'Current password is incorrect', field: 'currentPassword' });
-  }
-  const check = validateNewPassword(newPassword, currentPassword);
-  if (!check.ok) {
-    return res.status(400).json({ error: check.error, field: check.field });
-  }
-
-  state.admin.passwordHash = hashPassword(newPassword);
-  state.admin.mustChangePassword = false;
-  state.admin.passwordChangedAt = new Date().toISOString();
-  // Sign every other session out; keep the caller's token so the UI stays logged in.
-  const keep = (req.headers.authorization || '').replace('Bearer ', '').trim();
-  for (const token of Object.keys(state.sessions || {})) {
-    if (token !== keep) delete state.sessions[token];
-  }
-  saveState(state);
-
-  // The generated password file has served its purpose.
-  const seedFile = `${DATA_DIR}/initial-admin-password`;
-  if (fs.existsSync(seedFile)) {
-    try {
-      fs.unlinkSync(seedFile);
-    } catch {
-      /* best effort */
-    }
-  }
-
-  res.json({ ok: true, mustChangePassword: false, passwordChangedAt: state.admin.passwordChangedAt });
-});
-
 app.post('/api/auth/logout', requireAuth, (req, res) => {
-  const token = (req.headers.authorization || '').replace('Bearer ', '').trim();
   const state = loadState();
-  delete state.sessions[token];
+  delete state.sessions[req.authToken];
   saveState(state);
   res.json({ ok: true });
 });
 
-// --- Real Live System Stats + Real IPs ---
-app.get('/api/stats', requireAuth, (_req, res) => {
-  const totalMem = os.totalmem();
-  const freeMem = os.freemem();
-  const usedMem = totalMem - freeMem;
-  const cpus = os.cpus();
-
-  res.json({
-    hostname: os.hostname(),
-    platform: `${os.type()} ${os.release()} (${os.arch()})`,
-    uptimeSeconds: Math.floor(os.uptime()),
-    ips: getServerIps(),
-    cpu: {
-      model: cpus[0]?.model || 'vCPU',
-      cores: cpus.length,
-      usagePercent: getCpuPercent(),
-      loadAvg: os.loadavg().map((n) => Number(n.toFixed(2)))
-    },
-    memory: {
-      totalBytes: totalMem,
-      usedBytes: usedMem,
-      freeBytes: freeMem,
-      percent: Number(((usedMem / totalMem) * 100).toFixed(1))
-    },
-    disk: getDiskStats(),
-    network: getNetworkStats(),
-    timestamp: Date.now()
+app.post('/api/auth/stream-ticket', requireAuth, (req, res) => {
+  pruneStreamTickets();
+  const ticket = crypto.randomBytes(24).toString('hex');
+  streamTickets.set(ticket, {
+    user: req.user,
+    token: req.authToken,
+    expiresAt: Date.now() + STREAM_TICKET_TTL_MS
   });
+  res.json({ ticket, expiresIn: Math.floor(STREAM_TICKET_TTL_MS / 1000) });
 });
 
-// --- Persistent Bash Web Terminal ---
-const shellSessions = new Map();
+app.get('/api/auth/sessions', requireAuth, (req, res) => {
+  const state = loadState();
+  const pruned = pruneExpiredSessions(state);
+  if (pruned) saveState(state);
+  const sessions = Object.entries(state.sessions).map(([tok, s]) => ({
+    id: tok.slice(0, 8),
+    ip: s.ip || 'unknown',
+    createdAt: s.createdAt,
+    expiresAt: s.expiresAt || (s.createdAt + SESSION_TTL_MS),
+    current: tok === req.authToken
+  }));
+  res.json({ sessions });
+});
 
-function getOrCreateShell(sessionKey) {
-  let entry = shellSessions.get(sessionKey);
-  if (entry) return entry;
+app.post('/api/auth/change-password', requireAuth, (req, res) => {
+  const { currentPassword, newPassword } = req.body || {};
+  if (!currentPassword || !newPassword || String(newPassword).length < 8) {
+    return res.status(400).json({ error: 'Current password and new password (min 8 characters) required' });
+  }
+  const state = loadState();
+  const check = verifyPassword(currentPassword, state.admin.passwordHash);
+  if (!check.ok) {
+    return res.status(400).json({ error: 'Current password is incorrect' });
+  }
+  state.admin.passwordHash = hashPasswordScrypt(String(newPassword));
+  let revokedCount = 0;
+  for (const tok of Object.keys(state.sessions)) {
+    if (tok !== req.authToken) {
+      delete state.sessions[tok];
+      revokedCount++;
+    }
+  }
+  saveState(state);
+  res.json({ ok: true, revokedCount });
+});
 
-  const proc = spawn('/bin/bash', ['--noprofile', '--norc', '-i'], {
-    cwd: '/root',
-    env: { ...process.env, TERM: 'xterm-256color', PS1: `${os.userInfo().username || 'root'}@${os.hostname()}:\\w# ` }
-  });
+app.post('/api/auth/revoke-others', requireAuth, (req, res) => {
+  const state = loadState();
+  let revokedCount = 0;
+  for (const tok of Object.keys(state.sessions)) {
+    if (tok !== req.authToken) {
+      delete state.sessions[tok];
+      revokedCount++;
+    }
+  }
+  saveState(state);
+  res.json({ ok: true, revokedCount });
+});
 
-  entry = { proc, cwd: '/root', lastActive: Date.now() };
-  proc.on('exit', () => shellSessions.delete(sessionKey));
-  shellSessions.set(sessionKey, entry);
-  return entry;
+// --- Real Live System Stats + Real IPs ---
+app.get('/api/stats', requireAuth, async (_req, res) => {
+  try {
+    const m = await collectMetrics();
+    const primaryDisk = m.disks.find((d) => d.mount === '/') || m.disks[0];
+    const rxTotal = m.network.interfaces.filter((i) => i.name !== 'lo').reduce((a, i) => a + i.rxBytes, 0);
+    const txTotal = m.network.interfaces.filter((i) => i.name !== 'lo').reduce((a, i) => a + i.txBytes, 0);
+    res.json({
+      hostname: m.hostname,
+      platform: m.platform,
+      uptimeSeconds: m.uptimeSeconds,
+      ips: getServerIps(),
+      cpu: {
+        model: m.cpu.model || 'Unknown CPU',
+        cores: m.cpu.logicalCores,
+        usagePercent: m.cpu.usagePercent ?? 0,
+        loadAvg: m.cpu.loadAvg,
+        perCore: m.cpu.perCore,
+        breakdown: { user: m.cpu.user, system: m.cpu.system, iowait: m.cpu.iowait, idle: m.cpu.idle },
+        physicalCores: m.cpu.physicalCores,
+        freqGHz: m.cpu.freqGHz,
+        load1m: m.cpu.loadAvg[0],
+      },
+      memory: {
+        totalBytes: m.memory.totalBytes,
+        usedBytes: m.memory.usedBytes,
+        freeBytes: m.memory.freeBytes,
+        percent: m.memory.usedPercent,
+        breakdown: m.memory,
+      },
+      disk: primaryDisk
+        ? { totalBytes: primaryDisk.totalBytes, usedBytes: primaryDisk.usedBytes, freeBytes: primaryDisk.availableBytes, percent: primaryDisk.usedPercent }
+        : { totalBytes: 0, usedBytes: 0, freeBytes: 0, percent: 0 },
+      network: { rxBytes: rxTotal, txBytes: txTotal, rxBps: m.network.rxBps, txBps: m.network.txBps, selectedInterface: m.network.selectedInterface },
+      timestamp: m.timestamp,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// --- Real Linux / LXC Monitoring (ZERO synthetic data — /proc + /sys only) ---
+app.get('/api/monitoring/metrics', requireAuth, async (req, res) => {
+  try {
+    res.json(await collectMetrics(req.query.iface || undefined));
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/monitoring/processes', requireAuth, async (req, res) => {
+  try {
+    const [proc, services] = await Promise.all([
+      Promise.resolve(collectProcesses(Number(req.query.limit || 25))),
+      collectServices().catch(() => []),
+    ]);
+    res.json({ ...proc, services });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/monitoring/logs/sources', requireAuth, async (_req, res) => {
+  try {
+    res.json(await getLogSources());
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/monitoring/logs', requireAuth, async (req, res) => {
+  try {
+    const data = await readLogs({
+      source: String(req.query.source || 'access'),
+      vhost: String(req.query.vhost || ''),
+      lines: Number(req.query.lines || 200),
+      level: String(req.query.level || 'all'),
+      statusClass: String(req.query.status || ''),
+      q: String(req.query.q || ''),
+    });
+    res.json(data);
+  } catch (err) {
+    res.status(err.status || 500).json({ error: err.message });
+  }
+});
+
+// SSE live stream (1s) — authenticated via one-time stream ticket or Bearer header.
+app.get('/api/monitoring/stream', (req, res) => {
+  if (!requireStreamAuth(req, res)) return;
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+  const send = async () => {
+    try {
+      const m = await collectMetrics(req.query.iface || undefined);
+      res.write(`data: ${JSON.stringify(m)}\n\n`);
+    } catch (e) {
+      res.write(`event: error\ndata: ${JSON.stringify({ error: String(e?.message || e) })}\n\n`);
+    }
+  };
+  send();
+  const timer = setInterval(send, 1000);
+  req.on('close', () => clearInterval(timer));
+});
+
+// --- Real Persistent PTY Shell over SSE + HTTP (Zero External Dependencies) ---
+const ptySessions = new Map();
+
+const PYTHON_PTY_BRIDGE = [
+  'import errno, fcntl, os, pty, select, signal, struct, sys, termios',
+  'ESC = chr(27)',
+  'BS = chr(92)',
+  'NL = chr(10)',
+  'BNL = bytes([10])',
+  'cols = max(20, min(500, int(sys.argv[1]))) if len(sys.argv) > 1 else 100',
+  'rows = max(5, min(200, int(sys.argv[2]))) if len(sys.argv) > 2 else 30',
+  'start_cwd = sys.argv[3] if len(sys.argv) > 3 and os.path.isdir(sys.argv[3]) else "/root"',
+  'if not os.path.isdir(start_cwd):',
+  '    start_cwd = os.path.expanduser("~")',
+  'pid, fd = pty.fork()',
+  'if pid == 0:',
+  '    try:',
+  '        os.chdir(start_cwd)',
+  '    except Exception:',
+  '        os.chdir("/")',
+  '    env = os.environ.copy()',
+  '    env.setdefault("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")',
+  '    env.setdefault("HOME", start_cwd if os.path.isdir(start_cwd) else "/root")',
+  '    env["TERM"] = "xterm-256color"',
+  '    env["COLORTERM"] = "truecolor"',
+  '    env["HISTCONTROL"] = "ignoreboth"',
+  '    env["PS1"] = f"{BS}[{ESC}[1;32m{BS}]{BS}u@{BS}h:{BS}w{BS}[{ESC}[0m{BS}]{BS}$ "',
+  '    os.execvpe("/bin/bash", ["/bin/bash", "--norc", "--noprofile", "-i"], env)',
+  'try:',
+  '    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))',
+  'except Exception:',
+  '    pass',
+  'sys.stderr.write(f"__PID__:{pid}{NL}")',
+  'sys.stderr.flush()',
+  'def write_all(target_fd, payload):',
+  '    mv = memoryview(payload)',
+  '    while mv:',
+  '        n = os.write(target_fd, mv)',
+  '        mv = mv[n:]',
+  'def cleanup(*_args):',
+  '    try:',
+  '        os.killpg(pid, signal.SIGHUP)',
+  '    except Exception:',
+  '        pass',
+  '    try:',
+  '        os.kill(pid, signal.SIGTERM)',
+  '    except Exception:',
+  '        pass',
+  '    os._exit(0)',
+  'signal.signal(signal.SIGTERM, cleanup)',
+  'signal.signal(signal.SIGINT, cleanup)',
+  'ctrl_fd = 3',
+  'ctrl_buf = b""',
+  'watch = [fd, 0, ctrl_fd]',
+  'try:',
+  '    while True:',
+  '        try:',
+  '            r, _, _ = select.select(watch, [], [], 0.25)',
+  '        except InterruptedError:',
+  '            continue',
+  '        except ValueError:',
+  '            break',
+  '        if fd in r:',
+  '            try:',
+  '                chunk = os.read(fd, 4096)',
+  '                if not chunk:',
+  '                    break',
+  '                write_all(1, chunk)',
+  '            except OSError as e:',
+  '                if e.errno == errno.EIO:',
+  '                    break',
+  '                raise',
+  '        if 0 in r:',
+  '            try:',
+  '                chunk = os.read(0, 4096)',
+  '                if not chunk:',
+  '                    break',
+  '                write_all(fd, chunk)',
+  '            except OSError:',
+  '                break',
+  '        if ctrl_fd in r:',
+  '            try:',
+  '                cchunk = os.read(ctrl_fd, 1024)',
+  '                if not cchunk:',
+  '                    watch.remove(ctrl_fd)',
+  '                else:',
+  '                    ctrl_buf += cchunk',
+  '                    while BNL in ctrl_buf:',
+  '                        line, ctrl_buf = ctrl_buf.split(BNL, 1)',
+  '                        parts = line.decode("utf-8", "ignore").strip().split()',
+  '                        if len(parts) == 3 and parts[0] == "RESIZE":',
+  '                            try:',
+  '                                c = max(20, min(500, int(parts[1])))',
+  '                                rw = max(5, min(200, int(parts[2])))',
+  '                                fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rw, c, 0, 0))',
+  '                                os.killpg(pid, signal.SIGWINCH)',
+  '                            except Exception:',
+  '                                pass',
+  '            except OSError:',
+  '                if ctrl_fd in watch:',
+  '                    watch.remove(ctrl_fd)',
+  '        wpid, _status = os.waitpid(pid, os.WNOHANG)',
+  '        if wpid == pid:',
+  '            while True:',
+  '                try:',
+  '                    r2, _, _ = select.select([fd], [], [], 0.05)',
+  '                    if not r2:',
+  '                        break',
+  '                    rem = os.read(fd, 4096)',
+  '                    if not rem:',
+  '                        break',
+  '                    write_all(1, rem)',
+  '                except OSError:',
+  '                    break',
+  '            break',
+  'finally:',
+  '    try:',
+  '        os.close(fd)',
+  '    except Exception:',
+  '        pass',
+  '    try:',
+  '        os.killpg(pid, signal.SIGHUP)',
+  '    except Exception:',
+  '        pass'
+].join('\n');
+
+let hasPython3 = null;
+function checkPython3() {
+  if (hasPython3 !== null) return hasPython3;
+  try {
+    execFileSync('python3', ['-c', 'import pty'], { stdio: 'ignore' });
+    hasPython3 = true;
+  } catch {
+    hasPython3 = false;
+  }
+  return hasPython3;
 }
 
-app.post('/api/shell/exec', requireAuth, (req, res) => {
-  const token = (req.headers.authorization || '').replace('Bearer ', '').trim() || 'default';
-  const { command } = req.body || {};
-  const cmd = String(command || '').trim();
-  if (!cmd) return res.status(400).json({ error: 'Empty command' });
+function readProcessCwd(pid, fallback) {
+  if (!pid) return fallback;
+  try {
+    return fs.readlinkSync(`/proc/${pid}/cwd`) || fallback;
+  } catch {
+    return fallback;
+  }
+}
 
-  const session = getOrCreateShell(token);
-  session.lastActive = Date.now();
+function sseSend(res, payload) {
+  if (!res || res.writableEnded) return;
+  try {
+    res.write(`data: ${JSON.stringify(payload)}\n\n`);
+  } catch {
+    // Ignore closed socket writes
+  }
+}
 
-  const marker = `__HOREKI_END_${Date.now()}_${Math.random().toString(36).slice(2)}__`;
-  let stdout = '';
-  let stderr = '';
-  let finished = false;
+function destroyPtySession(sessionId) {
+  const session = ptySessions.get(sessionId);
+  if (!session) return;
+  ptySessions.delete(sessionId);
+  if (session.orphanTimer) clearTimeout(session.orphanTimer);
+  if (session.heartbeatTimer) clearInterval(session.heartbeatTimer);
+  if (session.cwdTimer) clearInterval(session.cwdTimer);
+  try {
+    if (session.ctrlPipe && !session.ctrlPipe.destroyed) session.ctrlPipe.end();
+  } catch {
+    // ignore
+  }
+  try {
+    if (session.shellPid) process.kill(-session.shellPid, 'SIGHUP');
+  } catch {
+    // ignore
+  }
+  try {
+    if (session.proc && !session.proc.killed) session.proc.kill('SIGTERM');
+  } catch {
+    // ignore
+  }
+  try {
+    if (session.res && !session.res.writableEnded) session.res.end();
+  } catch {
+    // ignore
+  }
+}
 
-  const cleanupAndRespond = () => {
-    if (finished) return;
-    finished = true;
-    clearTimeout(timer);
-    session.proc.stdout.off('data', onData);
-    session.proc.stderr.off('data', onErr);
+function createPtySession({ cols = 100, rows = 30, cwd = '/root' }) {
+  const id = crypto.randomBytes(12).toString('hex');
+  const startCwd = typeof cwd === 'string' && cwd.startsWith('/') && fs.existsSync(cwd)
+    ? cwd
+    : (fs.existsSync('/root') ? '/root' : os.homedir());
 
-    const cleaned = stdout
-      .split(marker)[0]
-      .replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '')
-      .split('\n')
-      .filter((line) => !line.includes(marker) && !line.includes('pwd;echo __HOREKI_END_'))
-      .join('\n')
-      .trim();
+  const usePty = checkPython3();
+  const safeCols = Math.max(20, Math.min(500, Number(cols) || 100));
+  const safeRows = Math.max(5, Math.min(200, Number(rows) || 30));
 
-    const lines = cleaned.split('\n');
-    const lastLine = (lines[lines.length - 1] || '').trim();
-    if (lastLine.startsWith('/')) {
-      session.cwd = lastLine;
-      lines.pop();
-    }
-
-    const userName = os.userInfo().username || 'root';
-    const hostName = os.hostname();
-    const shortDir = session.cwd === '/root' ? '~' : session.cwd;
-    const finalOut = (lines.join('\n').trim() + (stderr.trim() ? `\n${stderr.trim()}` : '')).trim();
-
-    res.json({
-      ok: !stderr.trim(),
-      output: finalOut || '(ok)',
-      cwd: session.cwd,
-      prompt: `${userName}@${hostName}:${shortDir}#`
+  let proc;
+  let ctrlPipe = null;
+  if (usePty) {
+    proc = spawn('python3', ['-u', '-c', PYTHON_PTY_BRIDGE, String(safeCols), String(safeRows), startCwd], {
+      cwd: startCwd,
+      env: { ...process.env, TERM: 'xterm-256color', COLORTERM: 'truecolor' },
+      stdio: ['pipe', 'pipe', 'pipe', 'pipe']
     });
+    ctrlPipe = proc.stdio[3];
+  } else {
+    proc = spawn('/bin/bash', ['--norc', '--noprofile', '-i'], {
+      cwd: startCwd,
+      env: { ...process.env, TERM: 'xterm-256color' },
+      stdio: ['pipe', 'pipe', 'pipe']
+    });
+  }
+
+  const session = {
+    id,
+    proc,
+    ctrlPipe,
+    usePty,
+    shellPid: usePty ? null : proc.pid,
+    cwd: startCwd,
+    backlog: '',
+    exited: false,
+    exitCode: null,
+    res: null,
+    orphanTimer: null,
+    heartbeatTimer: null,
+    cwdTimer: null,
+    lastActive: Date.now()
   };
 
-  const onData = (chunk) => {
-    stdout += chunk.toString('utf8');
-    if (stdout.includes(marker)) {
-      cleanupAndRespond();
+  const emitOutput = (chunkStr) => {
+    session.lastActive = Date.now();
+    if (session.res && !session.res.writableEnded) {
+      sseSend(session.res, { type: 'output', data: chunkStr });
+    } else {
+      session.backlog += chunkStr;
+      if (session.backlog.length > 65536) {
+        session.backlog = session.backlog.slice(-65536);
+      }
     }
   };
 
-  const onErr = (chunk) => {
-    stderr += chunk.toString('utf8');
-  };
+  proc.stdout.on('data', (buf) => {
+    emitOutput(buf.toString('utf8'));
+  });
 
-  const timer = setTimeout(cleanupAndRespond, 12000);
-  session.proc.stdout.on('data', onData);
-  session.proc.stderr.on('data', onErr);
-  session.proc.stdin.write(`${cmd}; pwd; echo ${marker}\n`);
+  proc.stderr.on('data', (buf) => {
+    const text = buf.toString('utf8');
+    if (usePty) {
+      const m = text.match(/__PID__:(\d+)/);
+      if (m) {
+        session.shellPid = Number(m[1]);
+        const rest = text.replace(/__PID__:\d+\r?\n?/, '');
+        if (rest) emitOutput(rest);
+        return;
+      }
+    }
+    emitOutput(text);
+  });
+
+  proc.on('exit', (code) => {
+    session.exited = true;
+    session.exitCode = code ?? 0;
+    if (session.res && !session.res.writableEnded) {
+      sseSend(session.res, { type: 'exit', code: session.exitCode });
+      session.res.end();
+    }
+    setTimeout(() => destroyPtySession(id), 5000);
+  });
+
+  proc.on('error', (err) => {
+    emitOutput(`\r\n[shell error: ${err.message}]\r\n`);
+    session.exited = true;
+    session.exitCode = 1;
+    if (session.res && !session.res.writableEnded) {
+      sseSend(session.res, { type: 'exit', code: 1 });
+      session.res.end();
+    }
+    setTimeout(() => destroyPtySession(id), 5000);
+  });
+
+  session.cwdTimer = setInterval(() => {
+    if (session.exited) return;
+    const nextCwd = readProcessCwd(session.shellPid, session.cwd);
+    if (nextCwd && nextCwd !== session.cwd) {
+      session.cwd = nextCwd;
+      if (session.res && !session.res.writableEnded) {
+        sseSend(session.res, { type: 'cwd', cwd: nextCwd });
+      }
+    }
+  }, 400);
+
+  session.orphanTimer = setTimeout(() => {
+    if (!session.res) destroyPtySession(id);
+  }, 30000);
+
+  ptySessions.set(id, session);
+  return session;
+}
+
+app.post('/api/shell/pty/create', requireAuth, (req, res) => {
+  const { cols, rows, cwd } = req.body || {};
+  try {
+    const session = createPtySession({ cols, rows, cwd });
+    res.json({
+      sessionId: session.id,
+      cwd: session.cwd,
+      pty: session.usePty,
+      hostname: os.hostname(),
+      user: os.userInfo().username || 'root'
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
-// --- Real Domain & Nginx Management ---
+app.get('/api/shell/pty/stream', (req, res) => {
+  if (!requireStreamAuth(req, res)) return;
+  const sessionId = String(req.query.sessionId || '').trim();
+  const session = ptySessions.get(sessionId);
+  if (!session) {
+    return res.status(404).json({ error: 'Terminal session not found' });
+  }
+
+  if (session.orphanTimer) {
+    clearTimeout(session.orphanTimer);
+    session.orphanTimer = null;
+  }
+  if (session.heartbeatTimer) {
+    clearInterval(session.heartbeatTimer);
+    session.heartbeatTimer = null;
+  }
+  if (session.res && !session.res.writableEnded) {
+    try {
+      session.res.end();
+    } catch {
+      // ignore
+    }
+  }
+
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+
+  session.res = res;
+  session.lastActive = Date.now();
+
+  sseSend(res, { type: 'ready', cwd: session.cwd, pty: session.usePty });
+  if (session.backlog) {
+    sseSend(res, { type: 'output', data: session.backlog });
+    session.backlog = '';
+  }
+  if (session.exited) {
+    sseSend(res, { type: 'exit', code: session.exitCode ?? 0 });
+    res.end();
+    return;
+  }
+
+  session.heartbeatTimer = setInterval(() => {
+    if (!res.writableEnded) {
+      try {
+        res.write(': ping\n\n');
+      } catch {
+        // ignore
+      }
+    }
+  }, 20000);
+
+  req.on('close', () => {
+    if (session.heartbeatTimer) {
+      clearInterval(session.heartbeatTimer);
+      session.heartbeatTimer = null;
+    }
+    if (session.res === res) {
+      session.res = null;
+      session.orphanTimer = setTimeout(() => {
+        if (!session.res) destroyPtySession(sessionId);
+      }, 25000);
+    }
+  });
+});
+
+app.post('/api/shell/pty/input', requireAuth, (req, res) => {
+  const { sessionId, data } = req.body || {};
+  const session = ptySessions.get(String(sessionId || ''));
+  if (!session || session.exited) {
+    return res.status(404).json({ error: 'Terminal session not active' });
+  }
+  const text = String(data ?? '');
+  if (!text) return res.json({ ok: true });
+
+  session.lastActive = Date.now();
+  try {
+    if (!session.usePty && text === '\x03') {
+      session.proc.kill('SIGINT');
+    } else if (session.proc.stdin && !session.proc.stdin.destroyed) {
+      session.proc.stdin.write(text);
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/shell/pty/resize', requireAuth, (req, res) => {
+  const { sessionId, cols, rows } = req.body || {};
+  const session = ptySessions.get(String(sessionId || ''));
+  if (!session || session.exited) {
+    return res.json({ ok: false });
+  }
+  const c = Math.max(20, Math.min(500, Number(cols) || 100));
+  const r = Math.max(5, Math.min(200, Number(rows) || 30));
+  try {
+    if (session.ctrlPipe && !session.ctrlPipe.destroyed) {
+      session.ctrlPipe.write(`RESIZE ${c} ${r}\n`);
+    }
+    res.json({ ok: true });
+  } catch {
+    res.json({ ok: false });
+  }
+});
+
+app.post('/api/shell/pty/close', requireAuth, (req, res) => {
+  const sessionId = String(req.body?.sessionId || req.query.sessionId || '').trim();
+  if (sessionId) destroyPtySession(sessionId);
+  res.json({ ok: true });
+});
+
+function cleanupAllPtys() {
+  for (const id of Array.from(ptySessions.keys())) {
+    destroyPtySession(id);
+  }
+}
+process.on('SIGTERM', () => {
+  cleanupAllPtys();
+  process.exit(0);
+});
+process.on('SIGINT', () => {
+  cleanupAllPtys();
+  process.exit(0);
+});
+
+// --- File Boundary & Symlink Validation ---
+function isWithinRoot(targetPath, root) {
+  return targetPath === root || targetPath.startsWith(`${root}/`);
+}
+
+function isWithinAllowedRoots(targetPath, roots = APPROVED_FILE_ROOTS) {
+  return roots.some((r) => isWithinRoot(targetPath, r));
+}
+
+function resolveRealAncestor(targetPath) {
+  let cur = targetPath;
+  while (cur && cur !== '/') {
+    if (fs.existsSync(cur)) {
+      return fs.realpathSync(cur);
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return '/';
+}
+
+function resolveSafePath(inputPath, fallback = '/var/www', allowedRoots = APPROVED_FILE_ROOTS) {
+  const raw = String(inputPath || '').trim() || fallback;
+  if (!raw || raw.includes('\0')) {
+    const err = new Error('Invalid path');
+    err.status = 400;
+    throw err;
+  }
+  const resolved = path.resolve(raw);
+  if (!isWithinAllowedRoots(resolved, allowedRoots)) {
+    const err = new Error(`Access denied: path must stay within ${allowedRoots.join(' or ')}`);
+    err.status = 403;
+    throw err;
+  }
+
+  const realRoots = allowedRoots.map((r) => {
+    try { return fs.existsSync(r) ? fs.realpathSync(r) : r; } catch { return r; }
+  });
+
+  // Symlink boundary check against existing target or nearest existing ancestor inside allowedRoots
+  if (fs.existsSync(resolved)) {
+    const real = fs.realpathSync(resolved);
+    if (!isWithinAllowedRoots(real, realRoots)) {
+      const err = new Error('Access denied: symlink resolves outside allowed directories');
+      err.status = 403;
+      throw err;
+    }
+  } else {
+    let cur = path.dirname(resolved);
+    while (cur && isWithinAllowedRoots(cur, allowedRoots)) {
+      if (fs.existsSync(cur)) {
+        const realAncestor = fs.realpathSync(cur);
+        if (!isWithinAllowedRoots(realAncestor, realRoots)) {
+          const err = new Error('Access denied: ancestor resolves outside allowed directories');
+          err.status = 403;
+          throw err;
+        }
+        break;
+      }
+      const parent = path.dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
+    }
+  }
+  return resolved;
+}
+
+// --- Real Domain & Nginx Management (Strict Validation + Atomic Writes with Rollback) ---
+const DOMAIN_REGEX = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
+const NGINX_INJECT_RE = /[;{}\r\n\0"$']/;
+
 app.get('/api/domains', requireAuth, (_req, res) => {
   const state = loadState();
   res.json({ domains: state.domains });
@@ -607,58 +1052,89 @@ app.get('/api/domains', requireAuth, (_req, res) => {
 
 app.post('/api/domains', requireAuth, (req, res) => {
   const { domain, root, phpVersion = '8.3', proxyPort } = req.body || {};
-  const cleanDomain = String(domain || '').trim().toLowerCase().replace(/[^a-z0-9.-]/g, '');
-  if (!cleanDomain || !cleanDomain.includes('.')) {
-    return res.status(400).json({ error: 'Valid domain required' });
+  const cleanDomain = String(domain || '').trim().toLowerCase();
+  if (!DOMAIN_REGEX.test(cleanDomain) || NGINX_INJECT_RE.test(cleanDomain)) {
+    return res.status(400).json({ error: 'Valid domain name required (e.g. example.com)' });
   }
 
-  const webRoot = root ? String(root).trim() : `/var/www/${cleanDomain}`;
-  const nginxAvail = path.join(NGINX_SITES, `${cleanDomain}.conf`);
-  const nginxEnabled = path.join(NGINX_ENABLED, `${cleanDomain}.conf`);
+  if (root !== undefined && NGINX_INJECT_RE.test(String(root))) {
+    return res.status(400).json({ error: 'Invalid characters in document root path' });
+  }
+
+  let webRoot;
+  try {
+    webRoot = resolveSafePath(root || `/var/www/${cleanDomain}`, `/var/www/${cleanDomain}`, ['/var/www']);
+  } catch (err) {
+    return res.status(err.status || 400).json({ error: err.message });
+  }
+
+  let portNum = null;
+  if (proxyPort !== undefined && proxyPort !== null && proxyPort !== '') {
+    portNum = Number(proxyPort);
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+      return res.status(400).json({ error: 'proxyPort must be an integer between 1 and 65535' });
+    }
+  }
+
+  const nginxAvail = `/etc/nginx/sites-available/${cleanDomain}.conf`;
+  const nginxEnabled = `/etc/nginx/sites-enabled/${cleanDomain}.conf`;
+  const tmpAvail = `${nginxAvail}.tmp.${Date.now()}`;
+
+  const hadPrevAvail = fs.existsSync(nginxAvail);
+  const prevAvailContent = hadPrevAvail ? fs.readFileSync(nginxAvail, 'utf8') : null;
+  const hadPrevEnabled = fs.existsSync(nginxEnabled);
 
   try {
     fs.mkdirSync(webRoot, { recursive: true });
-    fs.mkdirSync(NGINX_SITES, { recursive: true });
-    fs.mkdirSync(NGINX_ENABLED, { recursive: true });
-    const indexFile = `${webRoot}/index.html`;
+    const indexFile = path.join(webRoot, 'index.html');
     if (!fs.existsSync(indexFile)) {
       fs.writeFileSync(indexFile, `<h1>${cleanDomain} is live on Horeki c-Panel!</h1><p>Root: ${webRoot}</p>`);
     }
 
-    const vhost = renderVhost({ domain: cleanDomain, root: webRoot, proxyPort });
+    const vhost = portNum
+      ? `server {\n    listen 80;\n    server_name ${cleanDomain} www.${cleanDomain};\n    location / {\n        proxy_pass http://127.0.0.1:${portNum};\n        proxy_set_header Host $host;\n        proxy_set_header X-Real-IP $remote_addr;\n    }\n}\n`
+      : `server {\n    listen 80;\n    server_name ${cleanDomain} www.${cleanDomain};\n    root ${webRoot};\n    index index.html index.php;\n    location / {\n        try_files $uri $uri/ /index.html;\n    }\n}\n`;
 
-    fs.writeFileSync(nginxAvail, vhost);
-    if (!fs.existsSync(nginxEnabled)) {
+    fs.writeFileSync(tmpAvail, vhost, 'utf8');
+    fs.renameSync(tmpAvail, nginxAvail);
+    if (!hadPrevEnabled) {
       fs.symlinkSync(nginxAvail, nginxEnabled);
     }
-    // Write the vhost first, then validate: a broken config is reported instead
-    // of leaving the panel with a domain it thinks is live.
-    const reload = nginxTestAndReload();
-    if (!reload.ok) {
-      return res.status(500).json({
-        error: `nginx rejected the new vhost: ${reload.output.slice(0, 3).join(' ')}`,
-        domain: cleanDomain,
-        vhost: nginxAvail
-      });
-    }
+
+    execFileSync('nginx', ['-t'], { stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8' });
+    execFileSync('systemctl', ['reload', 'nginx'], { stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8' });
 
     const state = loadState();
     const record = {
       id: crypto.randomUUID(),
       domain: cleanDomain,
       root: webRoot,
-      phpVersion,
-      proxyPort: proxyPort || null,
+      phpVersion: String(phpVersion || '8.3').replace(/[^0-9.]/g, '') || '8.3',
+      proxyPort: portNum,
       ssl: false,
       status: 'active',
       createdAt: new Date().toISOString()
     };
     state.domains.push(record);
-    if (!state.ssl.trackedDomains.includes(cleanDomain)) state.ssl.trackedDomains.push(cleanDomain);
     saveState(state);
     res.json({ domain: record });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    // Rollback Nginx config and symlink on failure
+    try {
+      if (fs.existsSync(tmpAvail)) fs.unlinkSync(tmpAvail);
+      if (!hadPrevEnabled && fs.existsSync(nginxEnabled)) {
+        fs.unlinkSync(nginxEnabled);
+      }
+      if (hadPrevAvail && prevAvailContent !== null) {
+        fs.writeFileSync(nginxAvail, prevAvailContent, 'utf8');
+      } else if (!hadPrevAvail && fs.existsSync(nginxAvail)) {
+        fs.unlinkSync(nginxAvail);
+      }
+    } catch {
+      // ignore rollback errors
+    }
+    const detail = err.stderr?.toString?.() || err.message || 'Nginx configuration failed';
+    res.status(400).json({ error: detail });
   }
 });
 
@@ -668,799 +1144,20 @@ app.delete('/api/domains/:id', requireAuth, (req, res) => {
   if (idx === -1) return res.status(404).json({ error: 'Domain not found' });
 
   const [removed] = state.domains.splice(idx, 1);
-  try {
-    const avail = path.join(NGINX_SITES, `${removed.domain}.conf`);
-    const enabled = path.join(NGINX_ENABLED, `${removed.domain}.conf`);
-    if (fs.existsSync(enabled)) fs.unlinkSync(enabled);
-    if (fs.existsSync(avail)) fs.unlinkSync(avail);
-    nginxTestAndReload();
-  } catch {
-    // Ignore if already removed manually
+  if (DOMAIN_REGEX.test(removed.domain)) {
+    try {
+      const avail = `/etc/nginx/sites-available/${removed.domain}.conf`;
+      const enabled = `/etc/nginx/sites-enabled/${removed.domain}.conf`;
+      if (fs.existsSync(enabled)) fs.unlinkSync(enabled);
+      if (fs.existsSync(avail)) fs.unlinkSync(avail);
+      execFileSync('nginx', ['-t'], { stdio: 'ignore' });
+      execFileSync('systemctl', ['reload', 'nginx'], { stdio: 'ignore' });
+    } catch {
+      // Ignore if nginx not present or already removed
+    }
   }
   saveState(state);
   res.json({ ok: true });
-});
-
-// ════════════════════════════════════════════════════════════════════════════
-//  SSL / Certbot management
-//
-//  Certificates are real files on disk:
-//    Let's Encrypt / staging → /etc/letsencrypt/live/<domain>/{fullchain,privkey}.pem
-//    Local self-signed       → /etc/ssl/horeki/<domain>/{fullchain,privkey}.pem
-//
-//  Everything that reaches a shell goes through execFile with an argv array;
-//  the args are built by the tested helpers in ssl.js, and the domain always
-//  passes validateDomain() first, so no option or command can be injected.
-// ════════════════════════════════════════════════════════════════════════════
-
-// Overridable so the module can be exercised in a container/CI without root;
-// on a real install these are the standard absolute paths.
-const LE_LIVE_DIR = process.env.HOREKI_LE_LIVE_DIR || '/etc/letsencrypt/live';
-const SELF_SIGNED_DIR = process.env.HOREKI_SELF_SIGNED_DIR || '/etc/ssl/horeki';
-const NGINX_SITES = process.env.HOREKI_NGINX_SITES_DIR || '/etc/nginx/sites-available';
-const NGINX_ENABLED = process.env.HOREKI_NGINX_ENABLED_DIR || '/etc/nginx/sites-enabled';
-// Must match the first line of renderSelfSignedVhost() in ssl.js.
-const HOREKI_SSL_MARKER = '# Horeki c-Panel — self-signed HTTPS vhost';
-
-/** Run certbot/openssl and stream stdout+stderr into one log array. */
-function runLogged(cmd, args, { timeout = 120_000 } = {}) {
-  const result = { cmd: [cmd, ...args].join(' '), code: 0, ok: true, log: [] };
-  try {
-    const out = execFileSync(cmd, args, {
-      encoding: 'utf8',
-      timeout,
-      stdio: ['ignore', 'pipe', 'pipe'],
-      env: { ...process.env, LANG: 'C', LC_ALL: 'C' }
-    });
-    result.log = String(out || '').split('\n').filter(Boolean);
-  } catch (err) {
-    if (err.code === 'ENOENT') {
-      result.code = 127;
-      result.ok = false;
-      result.log = [`${cmd}: command not found`];
-      return result;
-    }
-    result.code = typeof err.status === 'number' ? err.status : 1;
-    result.ok = false;
-    const stdout = String(err.stdout || '').split('\n').filter(Boolean);
-    const stderr = String(err.stderr || '').split('\n').filter(Boolean);
-    result.log = [...stdout, ...stderr];
-    if (!result.log.length) result.log = [String(err.message || 'command failed')];
-  }
-  return result;
-}
-
-function sslTools() {
-  const certbot = tryRun('certbot', ['--version']).ok;
-  const openssl = tryRun('openssl', ['version']).ok;
-  const nginx = tryRun('nginx', ['-v']).ok;
-  const nginxActive = tryRun('systemctl', ['is-active', '--quiet', 'nginx']).ok;
-  const certbotVersion = certbot ? tryRun('certbot', ['--version']).out : null;
-  return { certbot, openssl, nginx, nginxActive, certbotVersion };
-}
-
-function lastRenewalLine(domain) {
-  // certbot writes one line per renewal attempt here.
-  const file = '/var/log/letsencrypt/letsencrypt.log';
-  try {
-    const lines = fs.readFileSync(file, 'utf8').split('\n').reverse();
-    const hit = lines.find((l) => l.includes(domain) && /renew/i.test(l));
-    return hit ? hit.trim().slice(0, 300) : null;
-  } catch {
-    return null;
-  }
-}
-
-/** Read issuer/dates/SANs straight from the certificate file. */
-function inspectCertificate(certPath) {
-  const base = tryRun('openssl', ['x509', '-in', certPath, '-noout', '-subject', '-issuer', '-startdate', '-enddate', '-serial']);
-  if (!base.ok) return null;
-  // Newer openssl prints "-noout -ext subjectAltName" as "subjectAltName=DNS:...";
-  // older builds / `-text` use the "X509v3 Subject Alternative Name:" block.
-  // Translate the flat form so one parser handles both.
-  const ext = tryRun('openssl', ['x509', '-in', certPath, '-noout', '-ext', 'subjectAltName']);
-  let sanText = '';
-  if (ext.ok && ext.out) {
-    sanText = ext.out
-      .split('\n')
-      .map((line) => {
-        const match = line.match(/^\s*subjectAltName\s*=\s*(.+)$/i);
-        return match ? `  X509v3 Subject Alternative Name:\n    ${match[1]}` : '';
-      })
-      .filter(Boolean)
-      .join('\n');
-  }
-  return parseOpensslX509(`${base.out}\n${sanText}`);
-}
-
-function keyTypeOf(privkeyPath) {
-  const res = tryRun('openssl', ['pkey', '-in', privkeyPath, '-text', '-noout']);
-  if (!res.ok) return null;
-  if (/prime256v1|id-ecPublicKey/i.test(res.out)) return 'ECDSA P-256';
-  const bits = res.out.match(/Private-Key:\s*\((\d+)\s*bit/);
-  return bits ? `RSA ${bits[1]}` : 'unknown';
-}
-
-/** Does /etc/letsencrypt/renewal/<domain>.conf ask certbot to keep renewing? */
-function autoRenewFor(domain) {
-  const renewal = `/etc/letsencrypt/renewal/${domain}.conf`;
-  try {
-    const text = fs.readFileSync(renewal, 'utf8');
-    return !/^\s*autorenew\s*=\s*false/im.test(text);
-  } catch {
-    return false;
-  }
-}
-
-function renewalConfigFor(domain) {
-  const renewal = `/etc/letsencrypt/renewal/${domain}.conf`;
-  try {
-    const text = fs.readFileSync(renewal, 'utf8');
-    return {
-      path: renewal,
-      authenticator: (text.match(/^\s*authenticator\s*=\s*(\S+)/m) || [])[1] || null,
-      server: (text.match(/^\s*server\s*=\s*(\S+)/m) || [])[1] || null
-    };
-  } catch {
-    return null;
-  }
-}
-
-/** Every certificate directory certbot knows about. */
-function readLetsEncryptCerts() {
-  if (!fs.existsSync(LE_LIVE_DIR)) return [];
-  let names = [];
-  try {
-    names = fs.readdirSync(LE_LIVE_DIR, { withFileTypes: true })
-      .filter((entry) => entry.isDirectory() || entry.isSymbolicLink())
-      .map((entry) => entry.name);
-  } catch {
-    return [];
-  }
-  return names
-    .filter((name) => validateDomain(name).ok) // never surface junk directories
-    .map((name) => {
-      const dir = path.join(LE_LIVE_DIR, name);
-      const certPath = path.join(dir, 'fullchain.pem');
-      const keyPath = path.join(dir, 'privkey.pem');
-      if (!fs.existsSync(certPath)) return null;
-      const info = inspectCertificate(certPath);
-      if (!info) return null;
-      const staging = /staging/i.test(String(info.issuer || ''));
-      return certificateRecord({
-        domain: name,
-        source: 'letsencrypt',
-        issuer: info.issuer,
-        notBefore: info.notBefore,
-        notAfter: info.notAfter,
-        serial: info.serial,
-        sans: info.sans,
-        keyType: fs.existsSync(keyPath) ? keyTypeOf(keyPath) : null,
-        autoRenew: autoRenewFor(name),
-        mode: staging ? 'staging' : 'production',
-        now: Date.now()
-      });
-    })
-    .filter(Boolean);
-}
-
-function readSelfSignedCerts() {
-  if (!fs.existsSync(SELF_SIGNED_DIR)) return [];
-  let names = [];
-  try {
-    names = fs.readdirSync(SELF_SIGNED_DIR, { withFileTypes: true })
-      .filter((entry) => entry.isDirectory())
-      .map((entry) => entry.name);
-  } catch {
-    return [];
-  }
-  return names
-    .filter((name) => validateDomain(name).ok)
-    .map((name) => {
-      const dir = path.join(SELF_SIGNED_DIR, name);
-      const certPath = path.join(dir, 'fullchain.pem');
-      if (!fs.existsSync(certPath)) return null;
-      const info = inspectCertificate(certPath);
-      if (!info) return null;
-      const selfSigned = isSelfSignedIssuer(info.issuer, info.subject);
-      return certificateRecord({
-        domain: name,
-        source: 'self-signed',
-        issuer: selfSigned ? 'Horeki self-signed' : info.issuer,
-        notBefore: info.notBefore,
-        notAfter: info.notAfter,
-        serial: info.serial,
-        sans: info.sans,
-        keyType: fs.existsSync(path.join(dir, 'privkey.pem')) ? keyTypeOf(path.join(dir, 'privkey.pem')) : null,
-        autoRenew: false, // self-signed certs are re-issued by hand / on demand
-        mode: 'self-signed',
-        now: Date.now()
-      });
-    })
-    .filter(Boolean);
-}
-
-/** Domains the panel knows about (from /api/domains) plus anything it issued. */
-function trackedDomains(state) {
-  const fromDomains = (state.domains || []).map((d) => d.domain).filter((d) => validateDomain(d).ok);
-  const tracked = (state.ssl?.trackedDomains || []).filter((d) => validateDomain(d).ok);
-  return [...new Set([...fromDomains, ...tracked])];
-}
-
-function findCertificate(domain) {
-  const name = String(domain || '').toLowerCase();
-  const le = path.join(LE_LIVE_DIR, name, 'fullchain.pem');
-  const self = path.join(SELF_SIGNED_DIR, name, 'fullchain.pem');
-  if (fs.existsSync(le)) return { source: 'letsencrypt', dir: path.join(LE_LIVE_DIR, name), cert: le };
-  if (fs.existsSync(self)) return { source: 'self-signed', dir: path.join(SELF_SIGNED_DIR, name), cert: self };
-  return null;
-}
-
-function nginxTestAndReload() {
-  const test = tryRun('nginx', ['-t']);
-  if (!test.ok && /ENOENT/.test(test.err || '')) {
-    // nginx is not installed at all — the config was written but cannot be loaded.
-    return { ok: true, skipped: true, step: 'nginx not installed — config written, nothing to reload', output: [] };
-  }
-  if (!test.ok) {
-    return { ok: false, step: 'nginx -t', output: (test.err || test.out || 'config test failed').split('\n') };
-  }
-  const reload = tryRun('systemctl', ['reload', 'nginx']);
-  if (!reload.ok) {
-    const sx = tryRun('nginx', ['-s', 'reload']);
-    if (!sx.ok) return { ok: false, step: 'reload nginx', output: (reload.err || sx.err || 'reload failed').split('\n') };
-  }
-  return { ok: true, skipped: false, step: 'nginx -t && reload', output: ['nginx: configuration file test is successful'] };
-}
-
-/** Write the self-signed HTTPS block for a domain, keeping the HTTP vhost. */
-function writeSelfSignedVhost(domain, root) {
-  const avail = path.join(NGINX_SITES, `${domain}.conf`);
-  const enabled = path.join(NGINX_ENABLED, `${domain}.conf`);
-  let existing = '';
-  try {
-    existing = fs.readFileSync(avail, 'utf8');
-  } catch {
-    existing = renderVhost({ domain, root: root || `/var/www/${domain}` });
-  }
-  if (existing.includes(HOREKI_SSL_MARKER)) return { path: avail, created: false };
-  const next = `${existing.trimEnd()}\n\n${renderSelfSignedVhost({
-    domain,
-    root: root || `/var/www/${domain}`,
-    certDir: path.join(SELF_SIGNED_DIR, domain)
-  })}`;
-  fs.writeFileSync(avail, next);
-  if (!fs.existsSync(enabled)) {
-    try {
-      fs.symlinkSync(avail, enabled);
-    } catch {
-      /* already enabled */
-    }
-  }
-  return { path: avail, created: true };
-}
-
-/** Remove Horeki's self-signed block from the vhost (and its credentials). */
-function removeSelfSignedVhost(domain) {
-  const avail = path.join(NGINX_SITES, `${domain}.conf`);
-  const enabled = path.join(NGINX_ENABLED, `${domain}.conf`);
-  let changed = [];
-  if (fs.existsSync(avail)) {
-    const text = fs.readFileSync(avail, 'utf8');
-    const idx = text.indexOf(HOREKI_SSL_MARKER);
-    if (idx >= 0) {
-      fs.writeFileSync(avail, text.slice(0, idx).trimEnd() + '\n');
-      changed.push(`removed self-signed HTTPS block from ${avail}`);
-    }
-  }
-  return { path: avail, enabled, changed };
-}
-
-/**
- * After a certificate is deleted, keep the vhost serving plain HTTP.
- *
- * Two triggers, because a vhost may point at the certificate from anywhere:
- *   1. the file references this domain's certificate path (the normal case), or
- *   2. the config has a server block for this domain *and* TLS directives
- *      (hand-edited / custom path) — then the TLS parts are commented out.
- */
-function stripCertificateFromVhost(domain, { selfSigned = false, certDir } = {}) {
-  const avail = path.join(NGINX_SITES, `${domain}.conf`);
-  const enabled = path.join(NGINX_ENABLED, `${domain}.conf`);
-  if (!fs.existsSync(avail)) return { changed: false, path: avail };
-  const text = fs.readFileSync(avail, 'utf8');
-  const byPath = referencesCertificate(text, domain, { selfSigned, certDir });
-  const byServerName = serverBlockMatchesDomain(text, domain);
-  if (!byPath && !byServerName) return { changed: false, path: avail };
-  const stripped = stripSslFromConfig(text);
-  if (!stripped.changed) return { changed: false, path: avail };
-  // Safety net: only rewrite if nginx still understands the result.
-  const backup = `${avail}.horeki-${Date.now()}.bak`;
-  fs.copyFileSync(avail, backup);
-  fs.writeFileSync(avail, stripped.text);
-  return { changed: true, path: avail, enabled, backup, removed: stripped.removed, reason: byPath ? 'certificate path' : 'server_name' };
-}
-
-/* ─────────────────────────────── GET /api/ssl ─────────────────────────────── */
-
-app.get('/api/ssl', requireAuth, (_req, res) => {
-  const state = loadState();
-  const tools = sslTools();
-  const ips = getServerIps();
-  const nat = describeNat({ publicIp: ips.publicIpv4, localIp: ips.localIpv4 });
-
-  const letsencrypt = readLetsEncryptCerts();
-  const selfSigned = readSelfSignedCerts();
-  const known = trackedDomains(state);
-  const covered = new Set([...letsencrypt, ...selfSigned].map((c) => c.domain));
-
-  // A tracked domain with no certificate still deserves a row (status: missing).
-  const missing = known
-    .filter((domain) => !covered.has(domain))
-    .map((domain) => ({
-      ...certificateRecord({ domain, source: 'missing', now: Date.now() }),
-      autoRenew: false
-    }));
-
-  const certificates = [...letsencrypt, ...selfSigned, ...missing].map((cert) => ({
-    ...cert,
-    renewal: cert.source === 'letsencrypt' ? renewalConfigFor(cert.domain) : null,
-    paths:
-      cert.source === 'missing'
-        ? null
-        : {
-            dir: cert.source === 'letsencrypt' ? path.join(LE_LIVE_DIR, cert.domain) : path.join(SELF_SIGNED_DIR, cert.domain),
-            fullchain: cert.source === 'letsencrypt'
-              ? path.join(LE_LIVE_DIR, cert.domain, 'fullchain.pem')
-              : path.join(SELF_SIGNED_DIR, cert.domain, 'fullchain.pem'),
-            privkey: cert.source === 'letsencrypt'
-              ? path.join(LE_LIVE_DIR, cert.domain, 'privkey.pem')
-              : path.join(SELF_SIGNED_DIR, cert.domain, 'privkey.pem')
-          },
-    lastRenewalLog: cert.source === 'letsencrypt' ? lastRenewalLine(cert.domain) : null
-  }));
-
-  const summary = {
-    total: certificates.length,
-    active: certificates.filter((c) => c.status === 'active').length,
-    expiring: certificates.filter((c) => c.status === 'expiring').length,
-    expired: certificates.filter((c) => c.status === 'expired').length,
-    missing: certificates.filter((c) => c.status === 'missing').length,
-    letsencrypt: letsencrypt.length,
-    selfSigned: selfSigned.length,
-    trusted: letsencrypt.length,
-    expiringThresholdDays: EXPIRING_THRESHOLD_DAYS,
-    coverage: known.length
-      ? Math.round((known.filter((d) => letsencrypt.some((c) => c.domain === d)).length / known.length) * 100)
-      : 0
-  };
-
-  res.json({
-    certificates,
-    summary,
-    domains: known,
-    tools,
-    nat,
-    ips,
-    scheduled: {
-      timer: tryRun('systemctl', ['is-active', '--quiet', 'certbot.timer']).ok ? 'certbot.timer' : null,
-      cron: fs.existsSync('/etc/cron.d/certbot') || fs.existsSync('/etc/cron.daily/certbot'),
-      renewalHook: fs.existsSync('/etc/letsencrypt/renewal-hooks/deploy/horeki-reload.sh')
-    },
-    lastRenewAt: state.ssl?.lastRenewAt || null,
-    lastIssueAt: state.ssl?.lastIssueAt || null
-  });
-});
-
-/* ─────────────────────────── POST /api/ssl/issue ─────────────────────────── */
-
-app.post('/api/ssl/issue', requireAuth, (req, res) => {
-  const { domain: domainInput, email: emailInput, mode: modeInput, includeWww = true, staging, force, dryRun } = req.body || {};
-
-  const domainCheck = validateDomain(domainInput);
-  if (!domainCheck.ok) return res.status(400).json({ error: domainCheck.error, field: 'domain' });
-  const domain = domainCheck.domain;
-
-  const emailCheck = validateEmail(emailInput);
-  if (!emailCheck.ok) return res.status(400).json({ error: emailCheck.error, field: 'email' });
-
-  const mode = normalizeMode(modeInput ?? (staging ? 'staging' : 'production'));
-  if (!mode) {
-    return res.status(400).json({ error: 'mode must be "production", "staging" or "self-signed"', field: 'mode' });
-  }
-
-  const tools = sslTools();
-  const rootCheck = ensureRunningAsRoot('issue certificates (certbot/openssl write to /etc)');
-  if (!rootCheck.ok) return res.status(500).json({ error: rootCheck.error });
-  const stateBefore = loadState();
-
-  if (dryRun) {
-    const plan = mode === 'self-signed'
-      ? buildSelfSignedArgs({ domain, includeWww })
-      : buildCertbotIssueArgs({ domain, email: emailCheck.email, mode, includeWww, redirect: !!force });
-    return res.json({
-      ok: plan.ok,
-      error: plan.ok ? undefined : plan.error,
-      dryRun: true,
-      mode,
-      domain,
-      args: plan.args,
-      command: plan.ok ? [mode === 'self-signed' ? 'openssl' : 'certbot', ...plan.args].join(' ') : null,
-      tools
-    });
-  }
-
-  if (mode !== 'self-signed' && !tools.certbot) {
-    return res.status(503).json({
-      error: 'certbot is not installed on this server. Install it with: sudo apt-get install -y certbot python3-certbot-nginx — or use "Local Self-Signed (NAT / LXD Dev)".',
-      tools
-    });
-  }
-  if (mode === 'self-signed' && !tools.openssl) {
-    return res.status(503).json({ error: 'openssl is not installed — cannot create a self-signed certificate.', tools });
-  }
-
-  const steps = [];
-  let log = [];
-
-  try {
-    if (mode === 'self-signed') {
-      const plan = buildSelfSignedArgs({ domain, includeWww });
-      if (!plan.ok) return res.status(400).json({ error: plan.error });
-
-      const dir = path.join(SELF_SIGNED_DIR, domain);
-      fs.mkdirSync(dir, { recursive: true, mode: 0o755 });
-      fs.chmodSync(dir, 0o755);
-      const keyPath = path.join(dir, 'privkey.pem');
-      const certPath = path.join(dir, 'fullchain.pem');
-
-      const gen = runLogged('openssl', [...plan.args, '-keyout', keyPath, '-out', certPath]);
-      log = gen.log;
-      if (!gen.ok) {
-        return res.status(500).json({
-          error: `openssl failed (exit ${gen.code}). ${gen.log.slice(-3).join(' ')}`,
-          mode,
-          domain,
-          steps,
-          log,
-          command: gen.cmd
-        });
-      }
-      fs.chmodSync(keyPath, 0o600);
-      fs.chmodSync(certPath, 0o644);
-      steps.push(`openssl wrote ${certPath}`);
-
-      const vhost = writeSelfSignedVhost(domain, (stateBefore.domains || []).find((d) => d.domain === domain)?.root);
-      if (vhost.created) steps.push(`added HTTPS server block to ${vhost.path}`);
-
-      const reload = nginxTestAndReload();
-      steps.push(reload.step);
-      if (!reload.ok) {
-        log = [...log, ...reload.output];
-        return res.status(500).json({
-          error: 'Certificate created, but nginx rejected the configuration. Open the log below, fix it, then reload nginx manually.',
-          mode,
-          domain,
-          steps,
-          log
-        });
-      }
-
-      const state = loadState();
-      if (!state.ssl.trackedDomains.includes(domain)) state.ssl.trackedDomains.push(domain);
-      state.ssl.lastIssueAt = new Date().toISOString();
-      saveState(state);
-
-      const info = inspectCertificate(certPath);
-      return res.json({
-        ok: true,
-        mode,
-        domain,
-        certificate: certificateRecord({
-          domain,
-          source: 'self-signed',
-          issuer: 'Horeki self-signed',
-          notBefore: info?.notBefore,
-          notAfter: info?.notAfter,
-          serial: info?.serial,
-          sans: info?.sans,
-          keyType: plan.keyType,
-          mode
-        }),
-        steps,
-        log,
-        warning: 'Browsers and API clients will NOT trust this certificate. It exists so HTTPS works inside your LAN / LXD dev setup.',
-        command: gen.cmd
-      });
-    }
-
-    /* Let's Encrypt (production or staging) */
-    const plan = buildCertbotIssueArgs({ domain, email: emailCheck.email, mode, includeWww, redirect: !!force });
-    if (!plan.ok) return res.status(400).json({ error: plan.error });
-
-    if (!tools.nginx) {
-      return res.status(503).json({
-        error: 'nginx is not installed — certbot --nginx needs it. Use "Local Self-Signed" or install nginx first.',
-        tools
-      });
-    }
-
-    const run = runLogged('certbot', plan.args, { timeout: 180_000 });
-    log = run.log;
-
-    const ipsNow = getServerIps();
-    const nat = describeNat({ publicIp: ipsNow.publicIpv4, localIp: ipsNow.localIpv4 });
-    const failed = !run.ok;
-    const failureText = log.join('\n');
-    const hints = [];
-    if (failed) {
-      if (/Could not bind to IPv4|address already in use/i.test(failureText)) {
-        hints.push('Port 80 is already in use — stop the conflicting service or free nginx.');
-      }
-      if (/Timeout during connect|Connection refused|DNS problem|No valid IP/i.test(failureText)) {
-        hints.push(
-          `Let's Encrypt could not reach ${domain} on port 80. ${nat.private ? `This container is behind NAT (${nat.ip}) — a public port-80 forward plus a DNS A record pointing at the public IP is required.` : 'Check the DNS A record and your firewall.'}`
-        );
-      }
-      if (/too many certificates|rate/i.test(failureText)) {
-        hints.push('Rate limit reached. Use staging mode to keep testing, then retry production later.');
-      }
-      if (/unauthorized|Invalid response/i.test(failureText)) {
-        hints.push('HTTP-01 challenge failed: the /.well-known/acme-challenge/ file was not served. Check the vhost root and that the domain resolves to this server.');
-      }
-      hints.push(`Fallback that always works offline: mode "self-signed" → ${path.join(SELF_SIGNED_DIR, domain)}`);
-
-      return res
-        .status(mode === 'staging' ? 400 : 422)
-        .json({
-          error: `certbot failed (exit ${run.code}). ${hints[0] || 'See the log below.'}`,
-          mode,
-          domain,
-          steps,
-          log,
-          hints,
-          command: run.cmd,
-          tools,
-          nat: nat.notes
-        });
-    }
-
-    // certbot --nginx reloads nginx itself, but verify before telling the user it worked.
-    const reload = nginxTestAndReload();
-    steps.push(reload.step);
-    if (!reload.ok) log = [...log, ...reload.output];
-
-    const state = loadState();
-    if (!state.ssl.trackedDomains.includes(domain)) state.ssl.trackedDomains.push(domain);
-    state.ssl.lastIssueAt = new Date().toISOString();
-    saveState(state);
-    const records = readLetsEncryptCerts();
-    const created = records.find((c) => c.domain === domain) || null;
-
-    res.json({
-      ok: reload.ok,
-      mode,
-      domain,
-      certificate: created,
-      steps,
-      log,
-      command: run.cmd,
-      renewHook: fs.existsSync('/etc/letsencrypt/renewal-hooks/deploy/horeki-reload.sh'),
-      lastIssueAt: state.ssl.lastIssueAt,
-      warning: reload.ok ? undefined : 'Certificate issued, but nginx did not reload — run: sudo nginx -t && sudo systemctl reload nginx',
-      stagingNote: mode === 'staging' ? 'Staging certificates are not trusted by browsers. Re-issue in production mode when DNS is ready.' : undefined
-    });
-  } catch (err) {
-    res.status(500).json({ error: err.message, mode, domain, steps, log });
-  }
-});
-
-/* ─────────────────────────── POST /api/ssl/renew ─────────────────────────── */
-
-app.post('/api/ssl/renew', requireAuth, (req, res) => {
-  const { domain: domainInput, staging, dryRun } = req.body || {};
-  const all = !domainInput || String(domainInput).trim() === '' || domainInput === '*';
-
-  let domain = null;
-  if (!all) {
-    const check = validateDomain(domainInput);
-    if (!check.ok) return res.status(400).json({ error: check.error, field: 'domain' });
-    domain = check.domain;
-    const found = findCertificate(domain);
-    if (!found) {
-      return res.status(404).json({ error: `No certificate found for ${domain}. Issue one first.`, domain });
-    }
-    if (found.source === 'self-signed') {
-      return res.status(400).json({
-        error: `${domain} uses a local self-signed certificate. Re-issue it from the Issue dialog (self-signed mode) instead of certbot renew.`,
-        domain,
-        source: found.source
-      });
-    }
-  }
-
-  const tools = sslTools();
-  if (!tools.certbot) return res.status(503).json({ error: 'certbot is not installed on this server.', tools });
-  const rootCheck = ensureRunningAsRoot('renew certificates');
-  if (!rootCheck.ok) return res.status(500).json({ error: rootCheck.error });
-
-  const plan = buildCertbotRenewArgs({ domain, all, staging: !!staging });
-  if (!plan.ok) return res.status(400).json({ error: plan.error });
-
-  if (dryRun) {
-    return res.json({ ok: true, dryRun: true, all, domain, command: ['certbot', ...plan.args].join(' '), tools });
-  }
-
-  const run = runLogged('certbot', [...plan.args, ...(process.env.HOREKI_CERTBOT_RENEW_DRY_RUN === '1' ? ['--dry-run'] : [])], {
-    timeout: 300_000
-  });
-
-  const reload = nginxTestAndReload();
-
-  const state = loadState();
-  if (run.ok) state.ssl.lastRenewAt = new Date().toISOString();
-  saveState(state);
-
-  // certbot renew exits 0 when a certificate is not yet due, so say that explicitly.
-  const notDue = /not yet due for renewal|certificate not due/i.test(run.log.join('\n'));
-  const certificates = readLetsEncryptCerts();
-
-  res.status(run.ok ? 200 : 422).json({
-    ok: run.ok && reload.ok,
-    all,
-    domain,
-    command: run.cmd,
-    log: [...run.log, ...(reload.ok ? [] : reload.output)],
-    certbotExit: run.code,
-    notDue,
-    nginxReloaded: reload.ok,
-    certificates,
-    lastRenewAt: run.ok ? state.ssl.lastRenewAt : state.ssl.lastRenewAt || null,
-    error: run.ok ? undefined : `certbot renew failed (exit ${run.code}) — see the log below.`,
-    hint: run.ok && notDue ? 'Nothing was due for renewal; certbot renews automatically at 30 days before expiry.' : undefined
-  });
-});
-
-/* ────────────────────────── DELETE /api/ssl/:domain ───────────────────────── */
-
-app.delete('/api/ssl/:domain', requireAuth, (req, res) => {
-  const domainParam = decodeURIComponent(req.params.domain || '');
-  const check = validateDomain(domainParam);
-  if (!check.ok) return res.status(400).json({ error: check.error, field: 'domain' });
-  const domain = check.domain;
-
-  const rootCheck = ensureRunningAsRoot('delete certificates');
-  if (!rootCheck.ok) return res.status(500).json({ error: rootCheck.error });
-
-  const found = findCertificate(domain);
-  if (!found) {
-    return res.status(404).json({ error: `No certificate found for ${domain} — nothing to delete.`, domain });
-  }
-
-  const steps = [];
-  let log = [];
-  const tools = sslTools();
-
-  try {
-    if (found.source === 'self-signed') {
-      fs.rmSync(found.dir, { recursive: true, force: true });
-      steps.push(`removed ${found.dir}`);
-      log.push(`deleted self-signed certificate directory ${found.dir}`);
-      const vhost = removeSelfSignedVhost(domain);
-      steps.push(...vhost.changed);
-    } else {
-      // Revoke is best-effort: an expired or already-revoked cert cannot be revoked again.
-      const revokePlan = buildCertbotRevokeArgs({ domain });
-      if (revokePlan.ok && tools.certbot) {
-        const revoke = runLogged('certbot', revokePlan.args);
-        log = [...log, ...revoke.log];
-        steps.push(revoke.ok ? `certbot revoke ${domain}` : `revoke skipped (exit ${revoke.code}) — continuing with delete`);
-      } else {
-        steps.push('certbot unavailable — skipping revoke, deleting files only');
-      }
-
-      const deletePlan = buildCertbotDeleteArgs({ domain });
-      if (!deletePlan.ok) return res.status(400).json({ error: deletePlan.error });
-      if (tools.certbot) {
-        const del = runLogged('certbot', deletePlan.args);
-        log = [...log, ...del.log];
-        steps.push(del.ok ? `certbot delete --cert-name ${domain}` : `certbot delete failed (exit ${del.code})`);
-        if (!del.ok) {
-          return res.status(422).json({ error: `certbot could not delete ${domain}. ${del.log.slice(-2).join(' ')}`, domain, steps, log });
-        }
-      } else {
-        fs.rmSync(path.join(LE_LIVE_DIR, domain), { recursive: true, force: true });
-        fs.rmSync(path.join('/etc/letsencrypt/archive', domain), { recursive: true, force: true });
-        try {
-          fs.unlinkSync(path.join('/etc/letsencrypt/renewal', `${domain}.conf`));
-        } catch {
-          /* already gone */
-        }
-        steps.push(`removed ${path.join(LE_LIVE_DIR, domain)} and its archive/renewal files`);
-      }
-
-      const strip = stripCertificateFromVhost(domain, { selfSigned: false, certDir: LE_LIVE_DIR });
-      if (strip.changed) {
-        steps.push(`commented out TLS in ${strip.path} (${strip.removed.length} directives, matched by ${strip.reason})`);
-        if (strip.backup) steps.push(`backup saved to ${strip.backup}`);
-      }
-    }
-
-    let reload = nginxTestAndReload();
-    if (!reload.ok) {
-      // Restore the vhost exactly as it was, so a bad strip never takes the site down.
-      const avail = path.join(NGINX_SITES, `${domain}.conf`);
-      const backups = fs
-        .readdirSync(NGINX_SITES)
-        .filter((f) => f.startsWith(`${domain}.conf.horeki-`) && f.endsWith('.bak'))
-        .sort();
-      const newest = backups[backups.length - 1];
-      if (newest) {
-        fs.copyFileSync(path.join(NGINX_SITES, newest), avail);
-        steps.push(`restored ${avail} from ${newest} after nginx rejected the edited config`);
-        reload = nginxTestAndReload();
-      }
-    }
-    steps.push(reload.step);
-    if (!reload.ok) log = [...log, ...reload.output];
-
-    const state = loadState();
-    state.ssl.trackedDomains = (state.ssl.trackedDomains || []).filter((d) => d !== domain);
-    saveState(state);
-
-    res.json({
-      ok: reload.ok,
-      domain,
-      removed: found.dir,
-      source: found.source,
-      steps,
-      log,
-      nginxReloaded: reload.ok,
-      note:
-        found.source === 'self-signed'
-          ? 'Self-signed certificate deleted. HTTP still works; browsers will warn until you issue a new one.'
-          : 'Certificate deleted. The vhost keeps serving HTTP; re-issue any time.',
-      warning: reload.ok ? undefined : 'nginx did not reload cleanly — run: sudo nginx -t'
-    });
-  } catch (err) {
-    res.status(500).json({ error: err.message, domain, steps, log });
-  }
-});
-
-/* ─────────────────────── GET /api/ssl/:domain/details ─────────────────────── */
-
-app.get('/api/ssl/:domain/details', requireAuth, (req, res) => {
-  const check = validateDomain(decodeURIComponent(req.params.domain || ''));
-  if (!check.ok) return res.status(400).json({ error: check.error });
-  const domain = check.domain;
-  const found = findCertificate(domain);
-  if (!found) return res.status(404).json({ error: `No certificate for ${domain}` });
-
-  const info = inspectCertificate(found.cert);
-  const chain = tryRun('openssl', ['crl2pkcs7', '-nocrl', '-certfile', found.cert]);
-  let chainCount = null;
-  if (chain.ok && /BEGIN CERTIFICATE/g.test(chain.out)) {
-    chainCount = (chain.out.match(/BEGIN CERTIFICATE/g) || []).length;
-  }
-  res.json({
-    domain,
-    source: found.source,
-    info,
-    keyType: fs.existsSync(path.join(found.dir, 'privkey.pem')) ? keyTypeOf(path.join(found.dir, 'privkey.pem')) : null,
-    chainCount,
-    renewal: found.source === 'letsencrypt' ? renewalConfigFor(domain) : null,
-    record: certificateRecord({
-      domain,
-      source: found.source,
-      issuer: info?.issuer,
-      notBefore: info?.notBefore,
-      notAfter: info?.notAfter,
-      serial: info?.serial,
-      sans: info?.sans,
-      autoRenew: found.source === 'letsencrypt' ? autoRenewFor(domain) : false,
-      mode: found.source === 'self-signed' ? 'self-signed' : 'production'
-    })
-  });
 });
 
 // --- Real Mailbox Accounts ---
@@ -1472,12 +1169,15 @@ app.get('/api/mail', requireAuth, (_req, res) => {
 app.post('/api/mail', requireAuth, (req, res) => {
   const { address, quota = 1024 } = req.body || {};
   const cleanAddr = String(address || '').trim().toLowerCase();
-  if (!cleanAddr.includes('@')) return res.status(400).json({ error: 'Valid email address required' });
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanAddr)) {
+    return res.status(400).json({ error: 'Valid email address required' });
+  }
 
   const state = loadState();
   const record = {
     id: crypto.randomUUID(),
     address: cleanAddr,
+    domain: cleanAddr.split('@')[1] || '',
     quota: Number(quota) || 1024,
     used: 0,
     forwarders: [],
@@ -1496,18 +1196,12 @@ app.delete('/api/mail/:id', requireAuth, (req, res) => {
   res.json({ ok: true });
 });
 
-// --- Real File Manager API ---
-function resolveSafePath(inputPath, fallback = '/var/www') {
-  const raw = String(inputPath || '').trim();
-  const base = raw || fallback;
-  return path.resolve('/', base.replace(/^\/+/, ''));
-}
-
+// --- Real File Manager API (Strictly confined to /var/www and /opt/horeki/apps) ---
 app.get('/api/files/list', requireAuth, (req, res) => {
-  const targetDir = resolveSafePath(req.query.path, '/var/www');
   try {
+    const targetDir = resolveSafePath(req.query.path, '/var/www');
     if (!fs.existsSync(targetDir)) {
-      fs.mkdirSync(targetDir, { recursive: true });
+      return res.status(404).json({ error: 'Directory not found' });
     }
     const stat = fs.statSync(targetDir);
     if (!stat.isDirectory()) {
@@ -1538,1687 +1232,1079 @@ app.get('/api/files/list', requireAuth, (req, res) => {
       };
     }).filter(Boolean);
 
-    res.json({ path: targetDir, items: entries });
+    res.json({ path: targetDir, roots: APPROVED_FILE_ROOTS, items: entries });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(err.status || 500).json({ error: err.message });
   }
 });
 
 app.get('/api/files/read', requireAuth, (req, res) => {
-  const filePath = resolveSafePath(req.query.path, '');
-  if (!filePath || !fs.existsSync(filePath)) {
-    return res.status(404).json({ error: 'File not found' });
+  try {
+    if (!req.query.path) return res.status(400).json({ error: 'Path required' });
+    const filePath = resolveSafePath(req.query.path, '');
+    if (!fs.existsSync(filePath)) {
+      return res.status(404).json({ error: 'File not found' });
+    }
+    const s = fs.statSync(filePath);
+    if (s.isDirectory()) return res.status(400).json({ error: 'Cannot read directory' });
+    if (s.size > 2 * 1024 * 1024) {
+      return res.status(400).json({ error: 'File larger than 2MB — download instead' });
+    }
+    const content = fs.readFileSync(filePath, 'utf8');
+    res.json({ path: filePath, content, size: s.size });
+  } catch (err) {
+    res.status(err.status || 500).json({ error: err.message });
   }
-  const s = fs.statSync(filePath);
-  if (s.isDirectory()) return res.status(400).json({ error: 'Cannot read directory' });
-  if (s.size > 2 * 1024 * 1024) {
-    return res.status(400).json({ error: 'File larger than 2MB — download instead' });
+});
+
+app.get('/api/files/download', requireAuth, (req, res) => {
+  try {
+    if (!req.query.path) return res.status(400).json({ error: 'Path required' });
+    const filePath = resolveSafePath(req.query.path, '');
+    if (!fs.existsSync(filePath)) {
+      return res.status(404).json({ error: 'File not found' });
+    }
+    const s = fs.statSync(filePath);
+    if (s.isDirectory()) return res.status(400).json({ error: 'Cannot download directory directly' });
+    res.download(filePath, path.basename(filePath));
+  } catch (err) {
+    res.status(err.status || 500).json({ error: err.message });
   }
-  const content = fs.readFileSync(filePath, 'utf8');
-  res.json({ path: filePath, content, size: s.size });
 });
 
 app.post('/api/files/save', requireAuth, (req, res) => {
-  const filePath = resolveSafePath(req.body?.path, '');
-  if (!filePath) return res.status(400).json({ error: 'Path required' });
   try {
+    if (!req.body?.path) return res.status(400).json({ error: 'Path required' });
+    const filePath = resolveSafePath(req.body.path, '');
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
     fs.writeFileSync(filePath, String(req.body?.content ?? ''), 'utf8');
     res.json({ ok: true });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(err.status || 500).json({ error: err.message });
   }
 });
 
 app.post('/api/files/upload', requireAuth, (req, res) => {
-  const filePath = resolveSafePath(req.body?.path, '');
-  const base64Data = String(req.body?.base64 ?? '');
-  if (!filePath) return res.status(400).json({ error: 'File path required' });
-  if (!base64Data) return res.status(400).json({ error: 'Empty file payload' });
   try {
+    if (!req.body?.path) return res.status(400).json({ error: 'File path required' });
+    const filePath = resolveSafePath(req.body.path, '');
+    const base64Data = String(req.body?.base64 ?? '');
+    if (!base64Data) return res.status(400).json({ error: 'Empty file payload' });
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
     const buffer = Buffer.from(base64Data, 'base64');
     fs.writeFileSync(filePath, buffer);
     res.json({ ok: true, path: filePath, size: buffer.length });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(err.status || 500).json({ error: err.message });
   }
 });
 
 app.post('/api/files/mkdir', requireAuth, (req, res) => {
-  const dirPath = resolveSafePath(req.body?.path, '');
-  if (!dirPath) return res.status(400).json({ error: 'Path required' });
   try {
+    if (!req.body?.path) return res.status(400).json({ error: 'Path required' });
+    const dirPath = resolveSafePath(req.body.path, '');
     fs.mkdirSync(dirPath, { recursive: true });
     res.json({ ok: true });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(err.status || 500).json({ error: err.message });
   }
 });
 
 app.post('/api/files/rename', requireAuth, (req, res) => {
-  const oldPath = resolveSafePath(req.body?.oldPath, '');
-  const newPath = resolveSafePath(req.body?.newPath, '');
-  if (!oldPath || !newPath) return res.status(400).json({ error: 'Both oldPath and newPath required' });
   try {
+    if (!req.body?.oldPath || !req.body?.newPath) {
+      return res.status(400).json({ error: 'Both oldPath and newPath required' });
+    }
+    const oldPath = resolveSafePath(req.body.oldPath, '');
+    const newPath = resolveSafePath(req.body.newPath, '');
     fs.renameSync(oldPath, newPath);
     res.json({ ok: true });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(err.status || 500).json({ error: err.message });
   }
 });
 
 app.post('/api/files/delete', requireAuth, (req, res) => {
-  const target = resolveSafePath(req.body?.path, '');
-  if (!target || target === '/' || target === '/var/www' || target === '/opt/horeki/app') {
-    return res.status(400).json({ error: 'Refusing to delete protected root directory' });
+  try {
+    if (!req.body?.path) return res.status(400).json({ error: 'Path required' });
+    const target = resolveSafePath(req.body.path, '');
+    if (APPROVED_FILE_ROOTS.includes(target) || target === '/') {
+      return res.status(400).json({ error: 'Refusing to delete protected root directory' });
+    }
+    fs.rmSync(target, { recursive: true, force: true });
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(err.status || 500).json({ error: err.message });
+  }
+});
+
+// --- Real SFTP User Management (Zero Shell Interpolation) ---
+const RESERVED_SYS_USERS = new Set(['root', 'horeki', 'www-data', 'ubuntu', 'admin', 'nobody', 'sshd', 'daemon', 'bin', 'sys']);
+
+function ensureSftpOnlyMatchConfig() {
+  try {
+    const sshdDropInDir = '/etc/ssh/sshd_config.d';
+    if (!fs.existsSync(sshdDropInDir)) return;
+    try {
+      execFileSync('getent', ['group', 'horeki-sftp'], { stdio: 'ignore' });
+    } catch {
+      execFileSync('groupadd', ['horeki-sftp'], { stdio: 'ignore' });
+    }
+    const confPath = path.join(sshdDropInDir, 'horeki-sftp.conf');
+    const desired = [
+      '# Managed by Horeki c-Panel — SFTP-only access for /usr/sbin/nologin accounts',
+      'Match Group horeki-sftp',
+      '    ForceCommand internal-sftp',
+      '    AllowTcpForwarding no',
+      '    X11Forwarding no',
+      '    PasswordAuthentication yes',
+      ''
+    ].join('\n');
+    if (!fs.existsSync(confPath) || fs.readFileSync(confPath, 'utf8') !== desired) {
+      fs.writeFileSync(confPath, desired, 'utf8');
+      try {
+        execFileSync('sshd', ['-t'], { stdio: 'ignore' });
+        execFileSync('systemctl', ['reload', 'ssh'], { stdio: 'ignore' });
+      } catch {
+        try { execFileSync('systemctl', ['reload', 'sshd'], { stdio: 'ignore' }); } catch {}
+      }
+    }
+  } catch {
+    // Non-fatal on containers without sshd
+  }
+}
+
+app.get('/api/ftp/users', requireAuth, (_req, res) => {
+  const state = loadState();
+  let vsftpdActive = false;
+  try {
+    execFileSync('systemctl', ['is-active', '--quiet', 'vsftpd'], { stdio: 'ignore' });
+    vsftpdActive = true;
+  } catch {
+    vsftpdActive = false;
+  }
+  res.json({ users: state.ftpUsers || [], vsftpdActive, ips: getServerIps() });
+});
+
+app.post('/api/ftp/users', requireAuth, (req, res) => {
+  const { username, password, directory = '/var/www' } = req.body || {};
+  const cleanUser = String(username || '').trim().toLowerCase();
+  if (!/^[a-z_][a-z0-9_-]{1,30}$/.test(cleanUser) || RESERVED_SYS_USERS.has(cleanUser)) {
+    return res.status(400).json({ error: 'Valid non-system username required (lowercase letters, digits, _ or -)' });
+  }
+  const pwStr = String(password || '');
+  if (pwStr.length < 6 || /[\r\n\0]/.test(pwStr)) {
+    return res.status(400).json({ error: 'Password must be at least 6 characters and cannot contain newlines' });
+  }
+
+  let cleanDir;
+  try {
+    cleanDir = resolveSafePath(directory, '/var/www');
+  } catch (err) {
+    return res.status(err.status || 400).json({ error: err.message });
+  }
+
+  try {
+    fs.mkdirSync(cleanDir, { recursive: true });
+    ensureSftpOnlyMatchConfig();
+
+    let exists = false;
+    try {
+      execFileSync('id', ['-u', cleanUser], { stdio: 'ignore' });
+      exists = true;
+    } catch {
+      exists = false;
+    }
+
+    if (!exists) {
+      execFileSync('useradd', ['-m', '-d', cleanDir, '-s', '/usr/sbin/nologin', cleanUser], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        encoding: 'utf8'
+      });
+    } else {
+      execFileSync('usermod', ['-d', cleanDir, '-s', '/usr/sbin/nologin', cleanUser], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        encoding: 'utf8'
+      });
+    }
+
+    try {
+      execFileSync('usermod', ['-aG', 'horeki-sftp', cleanUser], { stdio: 'ignore' });
+    } catch {
+      // group may not exist in dev environment
+    }
+
+    const pwRes = spawnSync('chpasswd', [], {
+      input: `${cleanUser}:${pwStr}\n`,
+      encoding: 'utf8',
+      stdio: ['pipe', 'pipe', 'pipe']
+    });
+    if (pwRes.error) throw pwRes.error;
+    if (pwRes.status !== 0) {
+      throw new Error(pwRes.stderr?.trim() || `chpasswd failed with exit code ${pwRes.status}`);
+    }
+
+    const state = loadState();
+    if (!state.ftpUsers) state.ftpUsers = [];
+    const existingIdx = state.ftpUsers.findIndex((u) => u.username === cleanUser);
+    const record = {
+      username: cleanUser,
+      directory: cleanDir,
+      protocol: 'SFTP-only (OpenSSH internal-sftp, /usr/sbin/nologin)',
+      port: 22,
+      createdAt: new Date().toISOString()
+    };
+    if (existingIdx >= 0) state.ftpUsers[existingIdx] = record;
+    else state.ftpUsers.push(record);
+    saveState(state);
+
+    res.json({ ok: true, user: record });
+  } catch (err) {
+    res.status(500).json({ error: err.stderr?.toString?.() || err.message });
+  }
+});
+
+app.delete('/api/ftp/users/:username', requireAuth, (req, res) => {
+  const cleanUser = String(req.params.username || '').trim().toLowerCase();
+  if (!/^[a-z_][a-z0-9_-]{1,30}$/.test(cleanUser) || RESERVED_SYS_USERS.has(cleanUser)) {
+    return res.status(400).json({ error: 'Cannot remove system user' });
   }
   try {
-    fs.rmSync(target, { recursive: true, force: true });
+    try {
+      execFileSync('userdel', [cleanUser], { stdio: 'ignore' });
+    } catch {
+      // Ignore if already absent on OS
+    }
+    const state = loadState();
+    state.ftpUsers = (state.ftpUsers || []).filter((u) => u.username !== cleanUser);
+    saveState(state);
     res.json({ ok: true });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
 
-/**
- * Both the SFTP and SSL modules need root (useradd/chown/certbot write to
- * /etc). The message names the action so it is not misleading.
- */
-function ensureRunningAsRoot(action = 'manage system accounts') {
-  if (typeof process.getuid === 'function' && process.getuid() === 0) return { ok: true };
-  return {
-    ok: false,
-    error:
-      `The Horeki API must run as root to ${action}. ` +
-      'Run it from systemd with User=root (see deploy/horeki-api.service).'
-  };
-}
+// --- App & Module Store & Manager Backend (Strict Allowlist + Dynamic Detection + Rollback) ---
+const APP_CATALOG = [
+  { id: 'nginx', name: 'Nginx Web Server', category: 'Web Server', desc: 'High-performance web server & reverse proxy', icon: 'server' },
+  { id: 'php-fpm', name: 'PHP-FPM', category: 'Runtime', desc: 'PHP FastCGI Process Manager', icon: 'code' },
+  { id: 'mysql', name: 'MySQL / MariaDB', category: 'Database', desc: 'Relational database server', icon: 'database' },
+  { id: 'postgresql', name: 'PostgreSQL', category: 'Database', desc: 'Advanced open source database', icon: 'database' },
+  { id: 'redis', name: 'Redis', category: 'Database', desc: 'In-memory data store & cache', icon: 'zap' },
+  { id: 'nodejs', name: 'Node.js', category: 'Runtime', desc: 'JavaScript runtime', icon: 'layers' },
+  { id: 'python', name: 'Python 3', category: 'Runtime', desc: 'Python programming language', icon: 'file-code' },
+  { id: 'docker', name: 'Docker Engine', category: 'DevOps', desc: 'Container platform', icon: 'wrench' },
+  { id: 'pm2', name: 'PM2 Process Manager', category: 'DevOps', desc: 'Production process manager for Node.js', icon: 'bot' },
+  { id: 'ollama', name: 'Ollama AI', category: 'AI & Automation', desc: 'Run local LLMs', icon: 'bot' },
+];
 
-// ════════════════════════════════════════════════════════════════════════════
-//  SFTP / FTP account management
-//
-//  Accounts are real Linux users:
-//    - shell  /usr/sbin/nologin   → no shell login, ever
-//    - SFTP   served by OpenSSH   → "Subsystem sftp internal-sftp"
-//    - root   their assigned directory (validated against SFTP_ALLOWED_ROOTS)
-//    - mode   read-write (user owns the tree) or read-only (root owns it)
-//
-//  Every shell call goes through execFile/spawn with an argv array — no string
-//  interpolation, so a username or path can never become a command.
-// ════════════════════════════════════════════════════════════════════════════
+const SERVICES_MAP = {
+  nginx: { bin: 'nginx', service: 'nginx', ports: ['80', '443'] },
+  'php-fpm': { bin: 'php-fpm', service: 'php8.3-fpm', ports: ['9000'] },
+  mysql: { bin: 'mysqld', service: 'mysql', ports: ['3306'] },
+  mariadb: { bin: 'mariadbd', service: 'mariadb', ports: ['3306'] },
+  postgresql: { bin: 'postgres', service: 'postgresql', ports: ['5432'] },
+  redis: { bin: 'redis-server', service: 'redis-server', ports: ['6379'] },
+  nodejs: { bin: 'node', service: 'node', ports: [] },
+  python: { bin: 'python3', service: 'python3', ports: [] },
+  docker: { bin: 'dockerd', service: 'docker', ports: ['2375'] },
+  pm2: { bin: 'pm2', service: 'pm2', ports: [] },
+  ollama: { bin: 'ollama', service: 'ollama', ports: ['11434'] },
+};
 
-function run(cmd, args, options = {}) {
-  return execFileSync(cmd, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], ...options }).trim();
-}
-
-function tryRun(cmd, args, options = {}) {
+function runExecFile(bin, args, timeout = 8000) {
   try {
-    return { ok: true, out: run(cmd, args, options) };
-  } catch (err) {
-    return { ok: false, out: String(err.stdout || '').trim(), err: String(err.stderr || err.message || '').trim() };
-  }
-}
-
-function sshdPort() {
-  // Respect a custom `Port` in sshd_config, otherwise 22.
-  try {
-    const out = fs.readFileSync('/etc/ssh/sshd_config', 'utf8');
-    const match = out.match(/^\s*Port\s+(\d{1,5})\s*$/m);
-    if (match) return Number(match[1]);
+    return execFileSync(bin, args, { stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', timeout }).trim();
   } catch {
-    /* no sshd_config — fall through */
+    return '';
   }
-  return 22;
 }
 
-function sftpHostKeyInfo() {
-  const state = loadState();
+function detectInstalledPhpVersion() {
+  try {
+    if (fs.existsSync('/etc/php')) {
+      const vers = fs.readdirSync('/etc/php')
+        .filter((d) => /^\d+\.\d+$/.test(d) && fs.existsSync(`/etc/php/${d}/fpm`))
+        .sort((a, b) => Number(b) - Number(a));
+      if (vers.length) return vers[0];
+    }
+  } catch { /* ignore */ }
+  for (const v of ['8.4', '8.3', '8.2', '8.1', '8.0', '7.4']) {
+    const unit = runExecFile('systemctl', ['list-unit-files', `php${v}-fpm.service`]);
+    if (unit.includes(`php${v}-fpm`)) return v;
+    if (runExecFile('which', [`php-fpm${v}`])) return v;
+  }
+  return '8.3';
+}
+
+function detectInstalledPostgresVersion() {
+  try {
+    if (fs.existsSync('/etc/postgresql')) {
+      const vers = fs.readdirSync('/etc/postgresql')
+        .filter((d) => /^\d+$/.test(d) && fs.existsSync(`/etc/postgresql/${d}/main/postgresql.conf`))
+        .sort((a, b) => Number(b) - Number(a));
+      if (vers.length) return vers[0];
+    }
+  } catch { /* ignore */ }
+  return null;
+}
+
+function resolveServiceUnit(key) {
+  if (key === 'php-fpm') {
+    const v = detectInstalledPhpVersion();
+    return {
+      bin: runExecFile('which', [`php-fpm${v}`]) ? `php-fpm${v}` : 'php-fpm',
+      service: `php${v}-fpm`,
+      ports: SERVICES_MAP['php-fpm'].ports,
+      phpVersion: v
+    };
+  }
+  if (key === 'postgresql') {
+    const v = detectInstalledPostgresVersion();
+    const unit = v ? `postgresql@${v}-main` : 'postgresql';
+    const hasInstance = runExecFile('systemctl', ['list-unit-files', `${unit}.service`]).includes(unit);
+    return {
+      bin: 'postgres',
+      service: hasInstance ? unit : 'postgresql',
+      ports: SERVICES_MAP.postgresql.ports,
+      pgVersion: v
+    };
+  }
+  return SERVICES_MAP[key] || null;
+}
+
+function appConfigPath(name) {
+  switch (name) {
+    case 'nginx':
+      return '/etc/nginx/nginx.conf';
+    case 'php-fpm': {
+      const v = detectInstalledPhpVersion();
+      return `/etc/php/${v}/fpm/php.ini`;
+    }
+    case 'mysql':
+    case 'mariadb':
+      if (fs.existsSync('/etc/mysql/my.cnf')) return '/etc/mysql/my.cnf';
+      if (fs.existsSync('/etc/mysql/mariadb.conf.d/50-server.cnf')) return '/etc/mysql/mariadb.conf.d/50-server.cnf';
+      return '/etc/mysql/my.cnf';
+    case 'postgresql': {
+      const v = detectInstalledPostgresVersion() || '16';
+      return `/etc/postgresql/${v}/main/postgresql.conf`;
+    }
+    case 'redis':
+      return '/etc/redis/redis.conf';
+    case 'ollama':
+      return '/etc/systemd/system/ollama.service';
+    case 'docker':
+      return '/etc/docker/daemon.json';
+    default:
+      return null;
+  }
+}
+
+function getListeningPortsSet() {
+  const out = runExecFile('ss', ['-tlnH']);
+  const ports = new Set();
+  for (const line of out.split('\n')) {
+    const parts = line.trim().split(/\s+/);
+    if (parts.length < 4) continue;
+    const localAddr = parts[3] || '';
+    const idx = localAddr.lastIndexOf(':');
+    if (idx !== -1) {
+      const p = localAddr.slice(idx + 1).trim();
+      if (/^\d+$/.test(p)) ports.add(p);
+    }
+  }
+  return ports;
+}
+
+function formatUptimeFromTimestamp(ts) {
+  if (!ts) return '—';
+  const d = new Date(ts);
+  if (Number.isNaN(d.getTime())) return '—';
+  const diff = Math.floor((Date.now() - d.getTime()) / 1000);
+  if (diff < 60) return `${diff}s`;
+  const m = Math.floor(diff / 60);
+  if (m < 60) return `${m}m`;
+  const h = Math.floor(m / 60);
+  const remM = m % 60;
+  if (h < 24) return `${h}h ${remM}m`;
+  const days = Math.floor(h / 24);
+  const remH = h % 24;
+  return `${days}d ${remH}h`;
+}
+
+function detectService(key, listeningSet) {
+  const cfg = resolveServiceUnit(key);
+  if (!cfg) return null;
+
+  const which = runExecFile('which', [cfg.bin]);
+  let rawVersion = which ? runExecFile(cfg.bin, ['--version']) : '';
+  if (!rawVersion && which && key === 'php-fpm') rawVersion = runExecFile('php', ['--version']);
+  const firstLine = rawVersion.split('\n')[0] || '';
+  const m = firstLine.match(/\d+\.\d+(\.\d+)?/);
+  const version = m ? m[0] : (firstLine ? firstLine.split(/\s+/)[0] : '');
+
+  let status = 'inactive';
+  let enabled = 'no';
+  let pid = '-';
+  let uptime = '—';
+
+  const sys = runExecFile('systemctl', ['is-active', cfg.service]);
+  status = sys === 'active' ? 'active' : 'inactive';
+  const en = runExecFile('systemctl', ['is-enabled', cfg.service]);
+  enabled = en === 'enabled' ? 'yes' : 'no';
+
+  const pidOut = runExecFile('systemctl', ['show', '-p', 'MainPID', '--value', cfg.service]);
+  if (pidOut && pidOut !== '0') pid = pidOut;
+
+  if (status === 'active') {
+    const ts = runExecFile('systemctl', ['show', '-p', 'ActiveEnterTimestamp', '--value', cfg.service]);
+    uptime = formatUptimeFromTimestamp(ts);
+  }
+
+  if (status === 'inactive' && which) {
+    const proc = runExecFile('pgrep', ['-x', path.basename(cfg.bin)]);
+    if (proc) {
+      status = 'active';
+      pid = proc.split('\n')[0];
+    }
+  }
+
+  const expectedPorts = cfg.ports || [];
+  const ports = expectedPorts.filter((p) => listeningSet.has(p));
+  const portOk = expectedPorts.length === 0 || ports.length > 0;
+  const healthy = status === 'active' && portOk;
+
+  const appDir = key === 'nginx' ? '/var/www' : '/opt/horeki/apps';
+
   return {
-    host: String(process.env.HOREKI_SFTP_HOST || '').trim() || state.sftp?.host || '',
-    port: Number(process.env.HOREKI_SFTP_PORT || 0) || state.sftp?.port || sshdPort()
+    id: key,
+    name: key,
+    unit: cfg.service,
+    bin: cfg.bin,
+    version,
+    status,
+    enabled,
+    pid,
+    uptime,
+    expectedPorts,
+    ports,
+    portOk,
+    healthy,
+    configPath: appConfigPath(key),
+    appDir,
   };
 }
 
-/** Live facts about sshd/vsftpd that the panel displays instead of guessing. */
-function detectSftpEnvironment() {
-  const sshdActive = tryRun('systemctl', ['is-active', '--quiet', 'sshd']).ok;
-  let sftpSubsystem = false;
+function getRegisteredCustomApps() {
+  const apps = [];
   try {
-    const cfg = fs.readFileSync('/etc/ssh/sshd_config', 'utf8');
-    sftpSubsystem = /^\s*Subsystem\s+sftp(?:-server)?\s+.*internal-sftp/m.test(cfg);
-    // also accept a drop-in that enables it and the commented default
-    if (!sftpSubsystem) {
-      const dropInDir = '/etc/ssh/sshd_config.d';
-      if (fs.existsSync(dropInDir)) {
-        for (const file of fs.readdirSync(dropInDir)) {
-          const text = fs.readFileSync(path.join(dropInDir, file), 'utf8');
-          if (/^\s*Subsystem\s+sftp(?:-server)?\s+.*internal-sftp/m.test(text)) sftpSubsystem = true;
+    if (fs.existsSync(APPS_BASE_DIR)) {
+      for (const entry of fs.readdirSync(APPS_BASE_DIR, { withFileTypes: true })) {
+        if (entry.isDirectory() && /^[a-z0-9][a-z0-9_-]{0,39}$/.test(entry.name)) {
+          apps.push(entry.name);
         }
       }
     }
-  } catch {
-    sftpSubsystem = false;
+  } catch { /* ignore */ }
+  return apps;
+}
+
+function resolveAllowedService(id) {
+  const cleanId = String(id || '').trim();
+  if (!cleanId) return null;
+  if (SERVICES_MAP[cleanId]) {
+    const resolved = resolveServiceUnit(cleanId);
+    return { id: cleanId, unit: resolved.service, isCustom: false };
   }
-  const ftpAvailable = tryRun('systemctl', ['is-active', '--quiet', 'vsftpd']).ok;
-  const { host, port } = sftpHostKeyInfo();
-  return { sshdActive, sftpSubsystem, ftpAvailable, hostOverride: host, port };
-}
-
-function sftpPort() {
-  return sftpHostKeyInfo().port;
-}
-
-function sftpHost() {
-  const ips = getServerIps();
-  return sftpHostFor(ips.publicIpv4, ips.localIpv4);
-}
-
-function sftpHostFor(publicIpv4, localIpv4) {
-  const { hostOverride } = detectSftpEnvironment();
-  return hostOverride || publicIpv4 || localIpv4 || 'unknown';
-}
-
-/** All SFTP accounts live in the `sftpusers` group (handy for Match blocks). */
-function ensureSftpGroup() {
-  const existing = tryRun('getent', ['group', 'sftpusers']);
-  if (!existing.ok) {
-    const created = tryRun('groupadd', ['--system', 'sftpusers']);
-    if (!created.ok) throw new Error(`Could not create the sftpusers group: ${created.err}`);
-  }
-}
-
-function systemUserExists(username) {
-  return tryRun('id', ['-u', username]).ok;
-}
-
-function primaryGroupOf(username) {
-  const res = tryRun('id', ['-gn', username]);
-  return res.ok ? res.out : username;
-}
-
-/** Make sure a directory exists, is a directory, and is not a symlink escape. */
-function ensureTargetDirectory(targetPath) {
-  if (fs.existsSync(targetPath)) {
-    const stat = fs.lstatSync(targetPath);
-    if (stat.isSymbolicLink()) {
-      throw new Error(`${targetPath} is a symlink — assign the real directory instead`);
+  if (/^[a-z0-9][a-z0-9_-]{0,39}$/.test(cleanId)) {
+    const appDir = path.join(APPS_BASE_DIR, cleanId);
+    if (fs.existsSync(appDir) && fs.statSync(appDir).isDirectory()) {
+      return { id: cleanId, unit: `${cleanId}.service`, isCustom: true };
     }
-    if (!stat.isDirectory()) throw new Error(`${targetPath} exists but is not a directory`);
-  } else {
-    fs.mkdirSync(targetPath, { recursive: true, mode: 0o2775 });
   }
-  const real = fs.realpathSync(targetPath);
-  const contained = checkRealPathContained(real, { allowedRoots: SFTP_ALLOWED_ROOTS });
-  if (!contained.ok) throw new Error(contained.error);
-  return real;
+  return null;
 }
 
-function webGroupExists() {
-  return tryRun('getent', ['group', WEB_GROUP]).ok;
-}
+app.get('/api/apps/store/catalog', requireAuth, (_req, res) => {
+  const listeningSet = getListeningPortsSet();
+  const items = APP_CATALOG.map((item) => {
+    const svc = detectService(item.id, listeningSet);
+    const installed = Boolean(svc && (svc.version || svc.status === 'active'));
+    return { ...item, installed, version: svc?.version || '' };
+  });
+  res.json({ items });
+});
 
-/** `chown -R owner:group` over a path, without following symlinks out of the tree. */
-function chownTree(targetPath, owner, group) {
-  run('chown', ['-R', '-h', `${owner}:${group}`, targetPath]);
-}
+app.get('/api/apps/services', requireAuth, (_req, res) => {
+  const listeningSet = getListeningPortsSet();
+  const results = Object.keys(SERVICES_MAP).map((k) => detectService(k, listeningSet)).filter(Boolean);
 
-/** Apply the read-write / read-only profile to an existing tree. */
-function applyPermissionProfile(targetPath, account, mode) {
-  const group = webGroupExists() ? WEB_GROUP : primaryGroupOf(account);
-  const profile = permissionProfile(mode, { owner: account, webGroup: group });
+  for (const dirName of getRegisteredCustomApps()) {
+    const svc = `${dirName}.service`;
+    const status = runExecFile('systemctl', ['is-active', svc]) === 'active' ? 'active' : 'inactive';
+    const enabled = runExecFile('systemctl', ['is-enabled', svc]) === 'enabled' ? 'yes' : 'no';
+    const pid = runExecFile('systemctl', ['show', '-p', 'MainPID', '--value', svc]) || '-';
+    const ts = status === 'active' ? runExecFile('systemctl', ['show', '-p', 'ActiveEnterTimestamp', '--value', svc]) : '';
+    results.push({
+      id: dirName,
+      name: dirName,
+      unit: svc,
+      version: 'custom',
+      status,
+      enabled,
+      pid: pid === '0' ? '-' : pid,
+      uptime: formatUptimeFromTimestamp(ts),
+      expectedPorts: [],
+      ports: [],
+      portOk: true,
+      healthy: status === 'active',
+      configPath: `/etc/systemd/system/${dirName}.service`,
+      appDir: path.join(APPS_BASE_DIR, dirName),
+    });
+  }
+  res.json({ services: results });
+});
 
+const ALLOWED_ACTIONS = new Set(['start', 'stop', 'restart', 'reload', 'enable', 'disable']);
+
+app.post('/api/apps/:id/action', requireAuth, (req, res) => {
+  const allowed = resolveAllowedService(req.params.id);
+  if (!allowed) {
+    return res.status(403).json({ error: 'Service not in allowlist' });
+  }
+  const action = String(req.body?.action || '').trim().toLowerCase();
+  if (!ALLOWED_ACTIONS.has(action)) {
+    return res.status(400).json({ error: `Invalid action. Allowed: ${Array.from(ALLOWED_ACTIONS).join(', ')}` });
+  }
   try {
-    if (mode === 'read-only') {
-      // Hand ownership back to root so the SFTP user cannot chmod its way to write.
-      run('chown', ['-R', '-h', `root:${group}`, targetPath]);
-      run('chmod', ['-R', profile.chmod.expression, targetPath]);
-      // drop the inherited setgid bit so the folder matches the documented 0755
-      run('find', [targetPath, '-type', 'd', '-exec', 'chmod', 'g-s', '{}', '+']);
-    } else {
-      chownTree(targetPath, account, group);
-      run('chmod', ['-R', profile.chmod.expression, targetPath]);
-      // Directories need the setgid bit + group write so nginx/PHP keeps reading
-      // whatever the SFTP user uploads later.
-      run('find', [targetPath, '-type', 'd', '-exec', 'chmod', '2775', '{}', '+']);
-    }
+    execFileSync('systemctl', [action, allowed.unit], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      encoding: 'utf8',
+      timeout: 15000
+    });
+    res.json({ ok: true, id: allowed.id, unit: allowed.unit, action });
   } catch (err) {
-    throw new Error(`Could not set ${mode} ownership on ${targetPath}: ${err.message}`);
+    const msg = err.stderr?.toString?.().trim() || err.message || `systemctl ${action} ${allowed.unit} failed`;
+    res.status(500).json({ error: msg });
   }
-  return { ...profile, group, owner: mode === 'read-only' ? 'root' : account };
-}
+});
 
-/** Reads back what is really on disk so the panel shows the truth, not intent. */
-function describeDirectory(targetPath, account) {
+app.get('/api/apps/:id/config', requireAuth, (req, res) => {
+  const allowed = resolveAllowedService(req.params.id);
+  if (!allowed) return res.status(403).json({ error: 'Service not in allowlist' });
+  const cfgPath = allowed.isCustom ? `/etc/systemd/system/${allowed.id}.service` : appConfigPath(allowed.id);
+  if (!cfgPath) return res.status(400).json({ error: 'No editable config path for this service' });
+  if (!fs.existsSync(cfgPath)) return res.json({ path: cfgPath, content: '' });
   try {
-    const stat = fs.statSync(targetPath);
-    const owner = tryRun('stat', ['-c', '%U', targetPath]).out || String(stat.uid);
-    const group = tryRun('stat', ['-c', '%G', targetPath]).out || String(stat.gid);
-    const mode = (stat.mode & 0o7777).toString(8).padStart(4, '0');
-    const isOwner = owner === account;
-    return {
-      owner,
-      group,
-      mode,
-      userCanWrite: isOwner && (stat.mode & 0o200) !== 0,
-      exists: true
-    };
-  } catch {
-    return { owner: null, group: null, mode: null, userCanWrite: false, exists: false };
-  }
-}
-
-function findSftpRecord(state, username) {
-  return (state.ftpUsers || []).find((u) => u.username === username) || null;
-}
-
-/** Static facts the panel needs before a user is created. */
-app.get('/api/sftp/environment', requireAuth, (_req, res) => {
-  const env = detectSftpEnvironment();
-  const ips = getServerIps();
-  const host = sftpHostFor(ips.publicIpv4, ips.localIpv4);
-  res.json({
-    host,
-    port: env.port,
-    sshdActive: env.sshdActive,
-    sftpSubsystem: env.sftpSubsystem,
-    ftpAvailable: env.ftpAvailable,
-    allowedRoots: SFTP_ALLOWED_ROOTS,
-    webGroup: WEB_GROUP,
-    shell: SFTP_NOLOGIN_SHELL,
-    modes: PERMISSION_MODES.map(describePermissionMode),
-    preview: buildConnectionInfo({
-      host,
-      port: env.port,
-      username: '',
-      directory: '',
-      mode: 'read-write',
-      sshdActive: env.sshdActive,
-      sftpSubsystem: env.sftpSubsystem,
-      ftpAvailable: env.ftpAvailable
-    })
-  });
-});
-
-/** Validate a path/mode without touching the system — powers live UI feedback. */
-app.post('/api/sftp/validate', requireAuth, (req, res) => {
-  const { directory, permission = 'read-write', username } = req.body || {};
-  const pathResult = sanitizeSftpPath(directory, { allowedRoots: SFTP_ALLOWED_ROOTS });
-  const mode = normalizePermissionMode(permission) ?? 'read-write';
-  const userResult = username === undefined ? { ok: true } : validateUsername(username);
-
-  if (!pathResult.ok) {
-    return res.status(400).json({
-      ok: false,
-      error: pathResult.error,
-      allowedRoots: pathResult.allowedRoots ?? SFTP_ALLOWED_ROOTS
-    });
-  }
-  const exists = fs.existsSync(pathResult.path);
-  res.json({
-    ok: userResult.ok,
-    error: userResult.ok ? undefined : userResult.error,
-    path: pathResult.path,
-    root: pathResult.root,
-    relative: pathResult.relative,
-    exists,
-    willCreate: !exists,
-    permission: mode,
-    permissionLabel: describePermissionMode(mode).label,
-    allowedRoots: SFTP_ALLOWED_ROOTS,
-    username: userResult.ok ? userResult.username : undefined
-  });
-});
-
-app.get('/api/ftp/users', requireAuth, (_req, res) => {
-  const state = loadState();
-  const env = detectSftpEnvironment();
-  const ips = getServerIps();
-  const host = sftpHostFor(ips.publicIpv4, ips.localIpv4);
-  res.json({
-    users: decorateFtpUsers(state.ftpUsers || [], {
-      host,
-      port: env.port,
-      sshdActive: env.sshdActive,
-      sftpSubsystem: env.sftpSubsystem,
-      ftpAvailable: env.ftpAvailable
-    }),
-    host,
-    port: env.port,
-    sshdActive: env.sshdActive,
-    sftpSubsystem: env.sftpSubsystem,
-    vsftpdActive: env.ftpAvailable,
-    ftpAvailable: env.ftpAvailable,
-    allowedRoots: SFTP_ALLOWED_ROOTS,
-    modes: PERMISSION_MODES.map(describePermissionMode),
-    ips
-  });
-});
-
-/**
- * Create *or* update an SFTP account.
- *   { username, password?, directory, permission: 'read-only' | 'read-write' }
- * Omitting `password` on an existing account keeps the current one (used by the
- * "change folder / permissions" action).
- */
-app.post('/api/ftp/users', requireAuth, (req, res) => {
-  const body = req.body || {};
-  const userResult = validateUsername(body.username);
-  if (!userResult.ok) return res.status(400).json({ error: userResult.error });
-  const username = userResult.username;
-
-  const pathResult = sanitizeSftpPath(body.directory, { allowedRoots: SFTP_ALLOWED_ROOTS });
-  if (!pathResult.ok) {
-    return res.status(400).json({ error: pathResult.error, allowedRoots: pathResult.allowedRoots ?? SFTP_ALLOWED_ROOTS });
-  }
-
-  const mode = normalizePermissionMode(body.permission);
-  if (!mode) {
-    return res.status(400).json({
-      error: 'permission must be "read-only" or "read-write"',
-      modes: PERMISSION_MODES
-    });
-  }
-
-  const existed = systemUserExists(username);
-  const passResult = validatePassword(body.password, { required: !existed });
-  if (!passResult.ok) return res.status(400).json({ error: passResult.error });
-
-  const rootCheck = ensureRunningAsRoot('manage SFTP accounts');
-  if (!rootCheck.ok) return res.status(500).json({ error: rootCheck.error });
-
-  const steps = [];
-  try {
-    ensureSftpGroup();
-
-    const target = ensureTargetDirectory(pathResult.path);
-    steps.push(`directory ${target} ready`);
-
-    if (!existed) {
-      run('useradd', [
-        '--create-home',
-        '--home-dir', target,
-        '--shell', SFTP_NOLOGIN_SHELL,
-        '--gid', 'sftpusers',
-        '--comment', 'Horeki SFTP account',
-        username
-      ]);
-      steps.push('linux user created');
-    } else {
-      run('usermod', ['--home', target, '--shell', SFTP_NOLOGIN_SHELL, '--gid', 'sftpusers', username]);
-      steps.push('linux user updated');
-    }
-
-    if (passResult.password) {
-      // Password goes over stdin — never through a shell string or /proc cmdline.
-      execFileSync('chpasswd', [], { input: `${username}:${passResult.password}\n`, stdio: ['pipe', 'ignore', 'pipe'] });
-      run('chage', ['--maxdays', '99999', username]);
-      steps.push('password set');
-    }
-
-    // Lock the account to SFTP only: nologin shell, no shell binaries reachable.
-    run('usermod', ['--shell', SFTP_NOLOGIN_SHELL, username]);
-
-    const profile = applyPermissionProfile(target, username, mode);
-    steps.push(`permissions ${mode} (${profile.owner}:${profile.group})`);
-
-    const state = loadState();
-    if (!state.ftpUsers) state.ftpUsers = [];
-    const previous = findSftpRecord(state, username);
-    const record = {
-      username,
-      directory: target,
-      permission: mode,
-      permissionLabel: describePermissionMode(mode).label,
-      protocol: 'SFTP',
-      port: sftpPort(),
-      host: sftpHost(),
-      shell: SFTP_NOLOGIN_SHELL,
-      group: 'sftpusers',
-      diskMode: describeDirectory(target, username).mode,
-      createdAt: previous?.createdAt || new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-      passwordChangedAt: passResult.password ? new Date().toISOString() : previous?.passwordChangedAt || null
-    };
-    const idx = state.ftpUsers.findIndex((u) => u.username === username);
-    if (idx >= 0) state.ftpUsers[idx] = record;
-    else state.ftpUsers.push(record);
-    saveState(state);
-
-    const env = detectSftpEnvironment();
-    const decorated = decorateFtpUsers([record], {
-      host: record.host,
-      port: record.port,
-      sshdActive: env.sshdActive,
-      sftpSubsystem: env.sftpSubsystem,
-      ftpAvailable: env.ftpAvailable
-    })[0];
-
-    res.json({ ok: true, user: decorated, steps, existed });
-  } catch (err) {
-    res.status(500).json({ error: err.message, steps });
-  }
-});
-
-/** Change only the folder and/or permission level of an existing account. */
-app.patch('/api/ftp/users/:username', requireAuth, (req, res) => {
-  const userResult = validateUsername(req.params.username);
-  if (!userResult.ok) return res.status(400).json({ error: userResult.error });
-  const username = userResult.username;
-
-  const body = req.body || {};
-  const pathResult = sanitizeSftpPath(body.directory, { allowedRoots: SFTP_ALLOWED_ROOTS });
-  if (!pathResult.ok) return res.status(400).json({ error: pathResult.error });
-
-  const mode = normalizePermissionMode(body.permission ?? 'read-write');
-  if (!mode) return res.status(400).json({ error: 'permission must be "read-only" or "read-write"' });
-  if (!systemUserExists(username)) return res.status(404).json({ error: `No such SFTP account: ${username}` });
-
-  const passResult = validatePassword(body.password, { required: false });
-  if (!passResult.ok) return res.status(400).json({ error: passResult.error });
-
-  try {
-    const target = ensureTargetDirectory(pathResult.path);
-    run('usermod', ['--home', target, '--shell', SFTP_NOLOGIN_SHELL, '--gid', 'sftpusers', username]);
-    if (passResult.password) {
-      execFileSync('chpasswd', [], { input: `${username}:${passResult.password}\n`, stdio: ['pipe', 'ignore', 'pipe'] });
-    }
-    applyPermissionProfile(target, username, mode);
-
-    const state = loadState();
-    const idx = (state.ftpUsers || []).findIndex((u) => u.username === username);
-    const previous = idx >= 0 ? state.ftpUsers[idx] : {};
-    const env = detectSftpEnvironment();
-    const host = sftpHostFor(getServerIps().publicIpv4, getServerIps().localIpv4);
-    const record = {
-      ...previous,
-      username,
-      directory: target,
-      permission: mode,
-      permissionLabel: describePermissionMode(mode).label,
-      protocol: 'SFTP',
-      port: env.port,
-      host,
-      shell: SFTP_NOLOGIN_SHELL,
-      group: 'sftpusers',
-      diskMode: describeDirectory(target, username).mode,
-      createdAt: previous.createdAt || new Date().toISOString(),
-      updatedAt: new Date().toISOString()
-    };
-    if (idx >= 0) state.ftpUsers[idx] = record;
-    else {
-      if (!state.ftpUsers) state.ftpUsers = [];
-      state.ftpUsers.push(record);
-    }
-    saveState(state);
-
-    res.json({
-      ok: true,
-      user: decorateFtpUsers([record], {
-        host,
-        port: env.port,
-        sshdActive: env.sshdActive,
-        sftpSubsystem: env.sftpSubsystem,
-        ftpAvailable: env.ftpAvailable
-      })[0]
-    });
+    res.json({ path: cfgPath, content: fs.readFileSync(cfgPath, 'utf8') });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
 
-app.delete('/api/ftp/users/:username', requireAuth, (req, res) => {
-  const userResult = validateUsername(req.params.username);
-  if (!userResult.ok) return res.status(400).json({ error: userResult.error });
-  const username = userResult.username;
+app.put('/api/apps/:id/config', requireAuth, (req, res) => {
+  const allowed = resolveAllowedService(req.params.id);
+  if (!allowed) return res.status(403).json({ error: 'Service not in allowlist' });
+  const content = req.body?.content;
+  if (typeof content !== 'string') return res.status(400).json({ error: 'content string required' });
 
-  const state = loadState();
-  const record = findSftpRecord(state, username);
+  const cfgPath = allowed.isCustom ? `/etc/systemd/system/${allowed.id}.service` : appConfigPath(allowed.id);
+  if (!cfgPath) return res.status(400).json({ error: 'Unsupported config target' });
+
+  if (allowed.id === 'docker') {
+    try {
+      JSON.parse(content);
+    } catch (e) {
+      return res.status(400).json({ error: `Invalid JSON for daemon.json: ${e.message}` });
+    }
+  }
+
+  const hadPrev = fs.existsSync(cfgPath);
+  const prevContent = hadPrev ? fs.readFileSync(cfgPath, 'utf8') : null;
+  const backupPath = `${cfgPath}.bak`;
+  const tmpPath = `${cfgPath}.tmp.${Date.now()}`;
 
   try {
-    if (systemUserExists(username)) {
-      // -r would delete the home directory — which may be a live website root.
-      // Files are always kept; only the login goes away.
-      tryRun('pkill', ['-u', username]);
-      run('userdel', [username]);
+    fs.mkdirSync(path.dirname(cfgPath), { recursive: true });
+    if (hadPrev && prevContent !== null) {
+      fs.writeFileSync(backupPath, prevContent, 'utf8');
     }
-    state.ftpUsers = (state.ftpUsers || []).filter((u) => u.username !== username);
-    saveState(state);
-    res.json({
-      ok: true,
-      keptFiles: record?.directory || null,
-      message: record?.directory
-        ? `Login removed. Files in ${record.directory} were kept.`
-        : 'Login removed.'
+    fs.writeFileSync(tmpPath, content, 'utf8');
+    fs.renameSync(tmpPath, cfgPath);
+
+    if (allowed.id === 'nginx') {
+      execFileSync('nginx', ['-t'], { stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8' });
+    }
+    if (allowed.id === 'ollama' || allowed.isCustom) {
+      execFileSync('systemctl', ['daemon-reload'], { stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8' });
+    }
+    execFileSync('systemctl', ['reload-or-restart', allowed.unit], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      encoding: 'utf8',
+      timeout: 15000
     });
+
+    res.json({ ok: true, path: cfgPath });
   } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-
-// ════════════════════════════════════════════════════════════════════════════
-//  Cloudflare — user account token, zones, DNS proxy, Tunnel (cloudflared)
-//
-//  The API token is the user's own, stored server-side only:
-//    • /etc/horeki/cloudflare-token  (mode 0600, root) when it can be written
-//    • otherwise the data dir, which lives outside the git checkout
-//  No route ever returns the token — only `maskToken()` of it. Validation and
-//  payload building live in cloudflare.js (pure, unit tested); this block is
-//  only HTTP + filesystem + argv-array command execution.
-// ════════════════════════════════════════════════════════════════════════════
-
-// HOREKI_CLOUDFLARE_API_BASE exists so a runbook (or a test doubles file) can
-// point the panel at a local mock — production always uses the real endpoint.
-const CF_API = (process.env.HOREKI_CLOUDFLARE_API_BASE || CF_API_BASE).replace(/\/+$/, '');
-const CF_SECURE_FILE = process.env.HOREKI_CLOUDFLARE_TOKEN_FILE || '/etc/horeki/cloudflare-token';
-const CF_FALLBACK_FILE = path.join(DATA_DIR, CF_TOKEN_FILE);
-const CLOUDFLARED_DIR = process.env.HOREKI_CLOUDFLARED_DIR || '/etc/cloudflared';
-const CLOUDFLARED_BIN = process.env.HOREKI_CLOUDFLARED_BIN || 'cloudflared';
-
-/** Where the token lives, first writable location wins. */
-function cfTokenPath({ forWrite = false } = {}) {
-  if (!forWrite) {
-    if (fs.existsSync(CF_SECURE_FILE)) return CF_SECURE_FILE;
-    if (fs.existsSync(CF_FALLBACK_FILE)) return CF_FALLBACK_FILE;
-    return CF_SECURE_FILE;
-  }
-  try {
-    fs.mkdirSync(path.dirname(CF_SECURE_FILE), { recursive: true, mode: 0o750 });
-    fs.accessSync(path.dirname(CF_SECURE_FILE), fs.constants.W_OK);
-    return CF_SECURE_FILE;
-  } catch {
-    return CF_FALLBACK_FILE; // data dir is owned by the API user and git-ignored
-  }
-}
-
-function readCfToken() {
-  for (const file of [CF_SECURE_FILE, CF_FALLBACK_FILE]) {
+    // Restore previous config on validation or reload failure
     try {
-      const value = fs.readFileSync(file, 'utf8').trim();
-      if (value) return { token: value, path: file };
-    } catch {
-      /* try the next location */
-    }
-  }
-  return { token: null, path: null };
-}
-
-function writeCfToken(token) {
-  const target = cfTokenPath({ forWrite: true });
-  fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o750 });
-  const tmp = `${target}.tmp`;
-  fs.writeFileSync(tmp, `${token}\n`, { encoding: 'utf8', mode: 0o600 });
-  fs.chmodSync(tmp, 0o600);
-  fs.renameSync(tmp, target);
-  // Never leave a stale copy behind in the other location.
-  const other = target === CF_SECURE_FILE ? CF_FALLBACK_FILE : CF_SECURE_FILE;
-  if (fs.existsSync(other)) {
-    try {
-      fs.unlinkSync(other);
-    } catch {
-      /* best effort */
-    }
-  }
-  return target;
-}
-
-function cfState() {
-  const state = loadState();
-  if (!state.cloudflare) {
-    state.cloudflare = { configuredAt: null, account: null, lastVerifiedAt: null, lastError: null, tunnels: [] };
-  }
-  if (!Array.isArray(state.cloudflare.tunnels)) state.cloudflare.tunnels = [];
-  return state;
-}
-
-/**
- * Call the Cloudflare API. `fetch` with an AbortController gives us a hard
- * timeout; the token only ever appears in the Authorization header.
- */
-async function cfFetch(token, endpointPath, { method = 'GET', body } = {}) {
-  const url = `${CF_API}${endpointPath}`;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), CF_TIMEOUT_MS);
-  try {
-    const response = await fetch(url, {
-      method,
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json',
-        Accept: 'application/json'
-      },
-      body: body === undefined ? undefined : JSON.stringify(body),
-      signal: controller.signal
-    });
-    let payload = null;
-    try {
-      payload = await response.json();
-    } catch {
-      payload = null;
-    }
-    if (!response.ok || (payload && payload.success === false)) {
-      return {
-        ok: false,
-        status: response.status,
-        error: describeApiErrors(payload?.errors, explainHttpStatus(response.status)),
-        errors: payload?.errors || [],
-        result: payload?.result ?? null,
-        resultInfo: payload?.result_info ?? null
-      };
-    }
-    return { ok: true, status: response.status, result: payload?.result ?? null, resultInfo: payload?.result_info ?? null };
-  } catch (err) {
-    const aborted = err?.name === 'AbortError';
-    return {
-      ok: false,
-      status: 0,
-      error: aborted
-        ? `Cloudflare did not answer within ${Math.round(CF_TIMEOUT_MS / 1000)}s — check outbound HTTPS from this server (NAT/LXD boxes still need egress).`
-        : `Could not reach api.cloudflare.com: ${err?.message || err}. A NAT/LXD container needs outbound HTTPS access.`
-    };
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-/** Zones visible to the token; cached in state for the panel's pickers. */
-async function cfListZones(token) {
-  const res = await cfFetch(token, '/zones?per_page=50&page=1');
-  if (!res.ok) return res;
-  const zones = sortZones((Array.isArray(res.result) ? res.result : []).map(normalizeZone).filter(Boolean));
-  return { ok: true, zones, resultInfo: res.resultInfo };
-}
-
-async function cfAccounts(token) {
-  const res = await cfFetch(token, '/accounts?per_page=50');
-  if (!res.ok) return res;
-  const accounts = (Array.isArray(res.result) ? res.result : []).map(normalizeAccount).filter(Boolean);
-  return { ok: true, accounts };
-}
-
-/** Everything the UI needs to know about the token + its reach. */
-async function cfStatusPayload() {
-  const state = cfState();
-  const stored = readCfToken();
-  const tools = cfTools();
-  if (!stored.token) {
-    return {
-      connected: false,
-      tokenMask: null,
-      tokenPath: null,
-      scopes: TOKEN_SCOPES,
-      tools,
-      account: null,
-      zones: [],
-      tunnels: [],
-      local: mergeLocalState({ tunnels: [], local: tools }),
-      tunnelsConfigured: state.cloudflare.tunnels
-    };
-  }
-  const [zones, accounts] = await Promise.all([cfListZones(stored.token), cfAccounts(stored.token)]);
-  return {
-    connected: true,
-    tokenMask: maskToken(stored.token),
-    tokenPath: stored.path,
-    scopes: TOKEN_SCOPES,
-    tools,
-    verified: zones.ok,
-    verifyError: zones.ok ? null : zones.error,
-    account: accounts.ok ? accounts.accounts[0] || null : state.cloudflare.account || null,
-    accounts: accounts.ok ? accounts.accounts : [],
-    zones: zones.ok ? zones.zones : [],
-    tunnels: state.cloudflare.tunnels,
-    local: mergeLocalState({ tunnels: [], local: tools }),
-    tunnelsConfigured: state.cloudflare.tunnels
-  };
-}
-
-/** Can the API create files in this directory (or its nearest existing parent)? */
-function dirWritable(target) {
-  let dir = target;
-  for (let i = 0; i < 6 && dir !== path.dirname(dir); i += 1) {
-    try {
-      if (fs.existsSync(dir)) {
-        fs.accessSync(dir, fs.constants.W_OK);
-        return true;
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+      if (hadPrev && prevContent !== null) {
+        fs.writeFileSync(cfgPath, prevContent, 'utf8');
+      } else if (!hadPrev && fs.existsSync(cfgPath)) {
+        fs.unlinkSync(cfgPath);
       }
     } catch {
-      return false;
+      // ignore rollback errors
     }
-    dir = path.dirname(dir);
+    const detail = err.stderr?.toString?.().trim() || err.message || 'Config validation failed';
+    res.status(400).json({ error: detail });
   }
-  return false;
-}
+});
 
-/** cloudflared presence + systemd state, without ever failing. */
-function cfTools() {
-  const version = tryRun(CLOUDFLARED_BIN, ['--version']);
-  const binary = version.ok;
-  const serviceActive = tryRun('systemctl', ['is-active', '--quiet', 'cloudflared']).ok;
-  return {
-    cloudflared: binary,
-    version: binary ? parseCloudflaredVersion(version.out) : null,
-    serviceActive,
-    serviceUnit: binary ? 'cloudflared' : null,
-    install: binary ? null : cloudflaredInstallHint(),
-    // Root can always write; a deployment may also chown /etc/cloudflared to the
-    // API user, which we detect rather than assume.
-    canWrite: (typeof process.getuid === 'function' && process.getuid() === 0) || dirWritable(CLOUDFLARED_DIR)
+app.get('/api/apps/:id/logs', requireAuth, (req, res) => {
+  const allowed = resolveAllowedService(req.params.id);
+  if (!allowed) return res.status(403).json({ error: 'Service not in allowlist' });
+  const lines = Math.max(1, Math.min(1000, Number(req.query.lines || 200) || 200));
+  try {
+    const out = execFileSync('journalctl', ['-u', allowed.unit, '-n', String(lines), '--no-pager'], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      encoding: 'utf8',
+      timeout: 8000
+    });
+    res.json({ logs: out });
+  } catch (err) {
+    res.json({ logs: err.stdout?.toString?.() || '' });
+  }
+});
+
+// Safe package install stream (stream ticket auth, no shell interpolation)
+app.get('/api/apps/install/stream', (req, res) => {
+  if (!requireStreamAuth(req, res)) return;
+  const id = String(req.query.id || '').trim();
+  const pkgSpec = {
+    nginx: { type: 'apt', pkg: 'nginx' },
+    'php-fpm': { type: 'apt', pkg: `php${detectInstalledPhpVersion()}-fpm` },
+    mysql: { type: 'apt', pkg: 'mysql-server' },
+    postgresql: { type: 'apt', pkg: 'postgresql' },
+    redis: { type: 'apt', pkg: 'redis-server' },
+    nodejs: { type: 'apt', pkg: 'nodejs' },
+    python: { type: 'apt', pkg: 'python3' },
+    docker: { type: 'apt', pkg: 'docker.io' },
+    pm2: { type: 'npm', pkg: 'pm2' },
+    ollama: { type: 'unsupported', pkg: 'ollama' },
+  }[id];
+
+  if (!pkgSpec) return res.status(400).json({ error: `Unknown package ${id}` });
+
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+
+  const send = (msg) => {
+    if (!res.writableEnded) res.write(`data: ${JSON.stringify({ message: msg })}\n\n`);
   };
+
+  if (pkgSpec.type === 'unsupported') {
+    send('Ollama requires official installer review; install manually via server terminal.');
+    res.write('event: done\ndata: {}\n\n');
+    return res.end();
+  }
+
+  let closed = false;
+  req.on('close', () => { closed = true; });
+
+  const runCmd = (bin, args) => new Promise((resolve, reject) => {
+    const child = spawn(bin, args, {
+      env: { ...process.env, DEBIAN_FRONTEND: 'noninteractive' },
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+    child.stdout.on('data', (d) => send(d.toString('utf8').trimEnd()));
+    child.stderr.on('data', (d) => send(d.toString('utf8').trimEnd()));
+    child.on('error', reject);
+    child.on('close', (code) => {
+      if (code === 0) resolve();
+      else reject(new Error(`${bin} ${args.join(' ')} exited with code ${code}`));
+    });
+  });
+
+  (async () => {
+    try {
+      send(`Preparing installation for ${id}`);
+      if (pkgSpec.type === 'npm') {
+        send(`Running: npm install -g ${pkgSpec.pkg}`);
+        await runCmd('npm', ['install', '-g', pkgSpec.pkg]);
+      } else {
+        send('Running: apt-get update -y');
+        await runCmd('apt-get', ['update', '-y']);
+        send(`Running: apt-get install -y ${pkgSpec.pkg}`);
+        await runCmd('apt-get', ['install', '-y', pkgSpec.pkg]);
+      }
+      const resolved = resolveServiceUnit(id);
+      if (resolved?.service && id !== 'nodejs' && id !== 'python' && id !== 'pm2') {
+        send(`Enabling service ${resolved.service}`);
+        await runCmd('systemctl', ['enable', resolved.service]);
+        await runCmd('systemctl', ['restart', resolved.service]);
+      }
+      send('Installation complete');
+      if (!closed && !res.writableEnded) {
+        res.write('event: done\ndata: {}\n\n');
+        res.end();
+      }
+    } catch (err) {
+      send(`Error: ${err.message}`);
+      if (!closed && !res.writableEnded) {
+        res.write('event: done\ndata: {}\n\n');
+        res.end();
+      }
+    }
+  })();
+});
+
+// --- Safe GitHub Deploy (POST /api/apps/github/deploy -> jobId -> SSE /api/apps/jobs/:jobId/stream) ---
+const deployJobs = new Map(); // jobId -> { id, logs: string[], done: boolean, error: string|null, createdAt, listeners: Set<res> }
+
+function pruneDeployJobs() {
+  const cutoff = Date.now() - 30 * 60 * 1000;
+  for (const [id, job] of deployJobs.entries()) {
+    if (job.done && job.createdAt < cutoff) deployJobs.delete(id);
+  }
 }
 
-/* ─────────────────────────── token connect / verify ─────────────────────────── */
+function pushJobLog(job, message) {
+  const line = String(message || '').trimEnd();
+  if (!line) return;
+  job.logs.push(line);
+  if (job.logs.length > 2000) job.logs.shift();
+  for (const res of job.listeners) {
+    if (!res.writableEnded) {
+      res.write(`data: ${JSON.stringify({ message: line })}\n\n`);
+    }
+  }
+}
+
+function finishJob(job, errorMsg = null) {
+  job.done = true;
+  job.error = errorMsg;
+  for (const res of job.listeners) {
+    if (!res.writableEnded) {
+      if (errorMsg) res.write(`data: ${JSON.stringify({ message: `Error: ${errorMsg}` })}\n\n`);
+      res.write(`event: done\ndata: ${JSON.stringify({ ok: !errorMsg, error: errorMsg })}\n\n`);
+      res.end();
+    }
+  }
+  job.listeners.clear();
+}
+
+function runSpawnStep(job, bin, args, opts = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(bin, args, {
+      cwd: opts.cwd,
+      env: opts.env || process.env,
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+    child.stdout.on('data', (d) => pushJobLog(job, d.toString('utf8')));
+    child.stderr.on('data', (d) => pushJobLog(job, d.toString('utf8')));
+    child.on('error', reject);
+    child.on('close', (code) => {
+      if (code === 0) resolve();
+      else reject(new Error(`${bin} exited with code ${code}`));
+    });
+  });
+}
+
+app.post('/api/apps/github/deploy', requireAuth, (req, res) => {
+  pruneDeployJobs();
+  const { repo, name, branch = 'main', port = 3000, githubToken, env } = req.body || {};
+
+  const cleanRepo = String(repo || '').trim();
+  const cleanName = String(name || 'app').trim().toLowerCase();
+  const cleanBranch = String(branch || 'main').trim();
+  const portNum = Number(port || 3000);
+
+  if (!/^https:\/\/[a-zA-Z0-9._:/-]+(?:\.git)?$/.test(cleanRepo)) {
+    return res.status(400).json({ error: 'Valid https:// repository URL required' });
+  }
+  if (!/^[a-z0-9][a-z0-9-]{0,39}$/.test(cleanName)) {
+    return res.status(400).json({ error: 'App name must be lowercase alphanumeric and hyphens (max 40 chars)' });
+  }
+  if (!/^[a-zA-Z0-9._/-]{1,80}$/.test(cleanBranch) || cleanBranch.startsWith('-')) {
+    return res.status(400).json({ error: 'Invalid branch name' });
+  }
+  if (!Number.isInteger(portNum) || portNum < 80 || portNum > 65535) {
+    return res.status(400).json({ error: 'Port must be an integer between 80 and 65535' });
+  }
+
+  const jobId = crypto.randomBytes(16).toString('hex');
+  const job = {
+    id: jobId,
+    logs: [],
+    done: false,
+    error: null,
+    createdAt: Date.now(),
+    listeners: new Set()
+  };
+  deployJobs.set(jobId, job);
+
+  res.status(202).json({ jobId });
+
+  // Run deployment asynchronously using argument arrays (zero shell interpolation, zero secrets in URLs/logs)
+  (async () => {
+    const appDir = path.join(APPS_BASE_DIR, cleanName);
+    try {
+      pushJobLog(job, `Deploying ${cleanName} from ${cleanRepo} (branch ${cleanBranch})`);
+      fs.mkdirSync(APPS_BASE_DIR, { recursive: true });
+      fs.rmSync(appDir, { recursive: true, force: true });
+
+      const cloneArgs = ['clone', '--depth', '1', '--branch', cleanBranch];
+      const cloneEnv = { ...process.env, GIT_TERMINAL_PROMPT: '0' };
+      if (githubToken && typeof githubToken === 'string' && githubToken.trim()) {
+        const basicAuth = Buffer.from(`x-access-token:${githubToken.trim()}`).toString('base64');
+        cloneArgs.push('-c', `http.extraHeader=Authorization: Basic ${basicAuth}`);
+      }
+      cloneArgs.push(cleanRepo, appDir);
+
+      await runSpawnStep(job, 'git', cloneArgs, { env: cloneEnv });
+
+      if (env && typeof env === 'string' && env.trim()) {
+        const envPath = path.join(appDir, '.env');
+        fs.writeFileSync(envPath, env, { mode: 0o600 });
+        pushJobLog(job, 'Wrote .env configuration (0600)');
+      }
+
+      if (fs.existsSync(path.join(appDir, 'package.json'))) {
+        pushJobLog(job, 'Installing Node.js dependencies (npm install)');
+        await runSpawnStep(job, 'npm', ['install', '--no-audit', '--no-fund'], { cwd: appDir });
+
+        const pkg = JSON.parse(fs.readFileSync(path.join(appDir, 'package.json'), 'utf8'));
+        if (pkg?.scripts?.build) {
+          pushJobLog(job, 'Building project (npm run build)');
+          await runSpawnStep(job, 'npm', ['run', 'build'], { cwd: appDir });
+        }
+      }
+
+      pushJobLog(job, `Writing systemd unit /etc/systemd/system/${cleanName}.service`);
+      const npmBin = runExecFile('which', ['npm']) || '/usr/bin/npm';
+      const unit = [
+        '[Unit]',
+        `Description=Horeki App ${cleanName}`,
+        'After=network.target',
+        '',
+        '[Service]',
+        `WorkingDirectory=${appDir}`,
+        `ExecStart=${npmBin} start`,
+        'Restart=always',
+        `Environment=PORT=${portNum}`,
+        '',
+        '[Install]',
+        'WantedBy=multi-user.target',
+        ''
+      ].join('\n');
+      fs.writeFileSync(`/etc/systemd/system/${cleanName}.service`, unit, 'utf8');
+
+      await runSpawnStep(job, 'systemctl', ['daemon-reload']);
+      await runSpawnStep(job, 'systemctl', ['enable', `${cleanName}.service`]);
+      await runSpawnStep(job, 'systemctl', ['restart', `${cleanName}.service`]);
+
+      pushJobLog(job, `Deployment complete — ${cleanName} started on port ${portNum}`);
+      finishJob(job, null);
+    } catch (err) {
+      finishJob(job, err.message);
+    }
+  })();
+});
+
+app.get('/api/apps/jobs/:jobId/stream', (req, res) => {
+  if (!requireStreamAuth(req, res)) return;
+  const job = deployJobs.get(String(req.params.jobId || '').trim());
+  if (!job) return res.status(404).json({ error: 'Job not found or expired' });
+
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+
+  for (const line of job.logs) {
+    res.write(`data: ${JSON.stringify({ message: line })}\n\n`);
+  }
+
+  if (job.done) {
+    res.write(`event: done\ndata: ${JSON.stringify({ ok: !job.error, error: job.error })}\n\n`);
+    return res.end();
+  }
+
+  job.listeners.add(res);
+  req.on('close', () => {
+    job.listeners.delete(res);
+  });
+});
+
+// --- Cloudflare Integration API (prevents 404 + real CF API & cloudflared check) ---
+async function cfApi(token, apiPath, options = {}) {
+  const resp = await fetch(`https://api.cloudflare.com/client/v4${apiPath}`, {
+    ...options,
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+      ...(options.headers || {})
+    }
+  });
+  const body = await resp.json().catch(() => ({}));
+  if (!resp.ok || body.success === false) {
+    const errMsg = body?.errors?.[0]?.message || `Cloudflare API error (${resp.status})`;
+    const e = new Error(errMsg);
+    e.status = resp.status;
+    throw e;
+  }
+  return body;
+}
+
+function getCloudflaredInfo() {
+  const bin = runExecFile('which', ['cloudflared']);
+  const version = bin ? runExecFile('cloudflared', ['--version']).split('\n')[0] : null;
+  const serviceActive = runExecFile('systemctl', ['is-active', 'cloudflared']) === 'active';
+  let canWrite = false;
+  try {
+    fs.accessSync('/etc/cloudflared', fs.constants.W_OK);
+    canWrite = true;
+  } catch {
+    canWrite = false;
+  }
+  return { cloudflared: Boolean(bin), version, serviceActive, canWrite };
+}
 
 app.get('/api/cloudflare', requireAuth, async (_req, res) => {
+  const state = loadState();
+  const cfToken = state.cloudflare?.token || '';
+  const tools = getCloudflaredInfo();
+  if (!cfToken) {
+    return res.json({
+      connected: false,
+      tokenMask: null,
+      verified: false,
+      zones: [],
+      tunnels: [],
+      tunnelsConfigured: state.cloudflare?.tunnels || [],
+      tools
+    });
+  }
+
+  const tokenMask = `${cfToken.slice(0, 4)}…${cfToken.slice(-4)}`;
   try {
-    res.json(await cfStatusPayload());
+    await cfApi(cfToken, '/user/tokens/verify');
+    const zonesRes = await cfApi(cfToken, '/zones?per_page=50');
+    const zones = (zonesRes.result || []).map((z) => ({ id: z.id, name: z.name, status: z.status }));
+    return res.json({
+      connected: true,
+      tokenMask,
+      verified: true,
+      zones,
+      tunnels: state.cloudflare?.tunnels || [],
+      tunnelsConfigured: state.cloudflare?.tunnels || [],
+      tools
+    });
   } catch (err) {
-    res.status(500).json({ error: `Could not read Cloudflare state: ${err.message}` });
+    return res.json({
+      connected: true,
+      tokenMask,
+      verified: false,
+      verifyError: err.message,
+      zones: [],
+      tunnels: state.cloudflare?.tunnels || [],
+      tunnelsConfigured: state.cloudflare?.tunnels || [],
+      tools
+    });
   }
 });
 
 app.post('/api/cloudflare/token', requireAuth, async (req, res) => {
-  const check = validateApiToken(req.body?.token);
-  if (!check.ok) return res.status(400).json({ error: check.error, field: 'token' });
-
-  // Verify before storing: an unverified token is worse than no token.
-  const verify = await cfFetch(check.token, '/user/tokens/verify');
-  if (!verify.ok) {
-    return res.status(verify.status === 401 || verify.status === 403 ? 400 : 502).json({
-      error: verify.error,
-      field: 'token',
-      hints: verify.status === 403 ? ['Edit the token in Cloudflare → My Profile → API Tokens and add Zone:Read + DNS:Edit.'] : undefined
-    });
+  const token = String(req.body?.token || '').trim();
+  if (!token || token.length < 12) {
+    return res.status(400).json({ error: 'Valid Cloudflare API token required' });
   }
-  const tokenStatus = verify.result?.status || 'active';
-  if (String(tokenStatus).toLowerCase() !== 'active') {
-    return res.status(400).json({ error: `Cloudflare reports this token as "${tokenStatus}" — create an active token.`, field: 'token' });
-  }
-
-  const zones = await cfListZones(check.token);
-  const accounts = await cfAccounts(check.token);
-
-  let savedTo;
   try {
-    savedTo = writeCfToken(check.token);
+    await cfApi(token, '/user/tokens/verify');
+    const zonesRes = await cfApi(token, '/zones?per_page=50').catch(() => ({ result: [] }));
+    const state = loadState();
+    state.cloudflare = { ...(state.cloudflare || {}), token };
+    saveState(state);
+    res.json({
+      ok: true,
+      tokenMask: `${token.slice(0, 4)}…${token.slice(-4)}`,
+      zoneCount: (zonesRes.result || []).length
+    });
   } catch (err) {
-    return res.status(500).json({ error: `The token is valid but could not be stored: ${err.message}` });
+    res.status(err.status || 400).json({ error: err.message });
   }
-
-  const state = cfState();
-  state.cloudflare.account = accounts.ok ? accounts.accounts[0] || null : null;
-  state.cloudflare.configuredAt = state.cloudflare.configuredAt || new Date().toISOString();
-  state.cloudflare.lastVerifiedAt = new Date().toISOString();
-  state.cloudflare.lastError = zones.ok ? null : zones.error;
-  saveState(state);
-
-  res.json({
-    ok: true,
-    tokenMask: maskToken(check.token),
-    tokenPath: savedTo,
-    account: state.cloudflare.account,
-    zoneCount: zones.ok ? zones.zones.length : 0,
-    zones: zones.ok ? zones.zones : [],
-    warning: zones.ok ? undefined : `Token verified, but listing zones failed: ${zones.error}`,
-    scopes: TOKEN_SCOPES
-  });
 });
 
 app.post('/api/cloudflare/verify', requireAuth, async (_req, res) => {
-  const stored = readCfToken();
-  if (!stored.token) return res.status(400).json({ error: 'No Cloudflare token is configured yet' });
-  const [verify, zones] = await Promise.all([cfFetch(stored.token, '/user/tokens/verify'), cfListZones(stored.token)]);
-  const state = cfState();
-  state.cloudflare.lastVerifiedAt = new Date().toISOString();
-  state.cloudflare.lastError = verify.ok ? null : verify.error;
-  saveState(state);
-  if (!verify.ok) {
-    return res.status(502).json({ ok: false, error: verify.error, tokenMask: maskToken(stored.token) });
+  const state = loadState();
+  const token = state.cloudflare?.token || '';
+  if (!token) return res.status(400).json({ error: 'No Cloudflare token stored' });
+  try {
+    await cfApi(token, '/user/tokens/verify');
+    const zonesRes = await cfApi(token, '/zones?per_page=50');
+    res.json({ ok: true, zones: (zonesRes.result || []).map((z) => ({ id: z.id, name: z.name, status: z.status })) });
+  } catch (err) {
+    res.status(err.status || 400).json({ error: err.message });
   }
-  res.json({
-    ok: true,
-    status: verify.result?.status || 'active',
-    tokenMask: maskToken(stored.token),
-    zones: zones.ok ? zones.zones : [],
-    zoneError: zones.ok ? undefined : zones.error
-  });
 });
 
-app.delete('/api/cloudflare/token', requireAuth, (req, res) => {
-  let removed = 0;
-  for (const file of [CF_SECURE_FILE, CF_FALLBACK_FILE]) {
-    try {
-      if (fs.existsSync(file)) {
-        fs.unlinkSync(file);
-        removed += 1;
-      }
-    } catch {
-      /* already gone */
-    }
-  }
-  const state = cfState();
-  state.cloudflare.account = null;
-  state.cloudflare.lastError = null;
+app.delete('/api/cloudflare/token', requireAuth, (_req, res) => {
+  const state = loadState();
+  state.cloudflare = { ...(state.cloudflare || {}), token: '' };
   saveState(state);
-  res.json({ ok: true, removed, note: 'Zones and tunnels on Cloudflare itself were not changed.' });
-});
-
-/* ─────────────────────────── zones ─────────────────────────── */
-
-app.get('/api/cloudflare/zones', requireAuth, async (_req, res) => {
-  const stored = readCfToken();
-  if (!stored.token) return res.status(400).json({ error: 'Connect a Cloudflare API token first' });
-  const zones = await cfListZones(stored.token);
-  if (!zones.ok) return res.status(502).json({ error: zones.error });
-  res.json({ zones: zones.zones, total: zones.resultInfo?.total_count ?? zones.zones.length, tokenMask: maskToken(stored.token) });
+  res.json({ ok: true });
 });
 
 app.get('/api/cloudflare/zones/:zoneId/records', requireAuth, async (req, res) => {
-  const stored = readCfToken();
-  if (!stored.token) return res.status(400).json({ error: 'Connect a Cloudflare API token first' });
-  const zoneId = String(req.params.zoneId || '');
-  if (!/^[0-9a-f]{32}$/i.test(zoneId)) return res.status(400).json({ error: 'Invalid zone id' });
-
-  const perPage = Math.min(Math.max(Number(req.query.perPage) || 100, 1), 100);
-  const type = String(req.query.type || '').toUpperCase();
-  const name = String(req.query.name || '').trim();
-  let endpoint = `/zones/${zoneId}/dns_records?per_page=${perPage}&page=${Math.max(Number(req.query.page) || 1, 1)}`;
-  if (DNS_TYPES.includes(type)) endpoint += `&type=${type}`;
-  if (name) endpoint += `&name=${encodeURIComponent(name.toLowerCase())}`;
-
-  const records = await cfFetch(stored.token, endpoint);
-  if (!records.ok) return res.status(502).json({ error: records.error });
-
-  const list = sortDnsRecords((Array.isArray(records.result) ? records.result : []).map(normalizeDnsRecord).filter(Boolean));
-  res.json({
-    zoneId,
-    records: list,
-    total: records.resultInfo?.total_count ?? list.length,
-    proxied: list.filter((r) => r.proxied).length,
-    proxiable: list.filter((r) => r.proxiable).length
-  });
-});
-
-app.post('/api/cloudflare/zones/:zoneId/records', requireAuth, async (req, res) => {
-  const stored = readCfToken();
-  if (!stored.token) return res.status(400).json({ error: 'Connect a Cloudflare API token first' });
-  const zoneId = String(req.params.zoneId || '');
-  if (!/^[0-9a-f]{32}$/i.test(zoneId)) return res.status(400).json({ error: 'Invalid zone id' });
-
-  const built = buildDnsRecord(req.body || {});
-  if (!built.ok) return res.status(400).json({ error: built.error, field: built.field });
-
-  const created = await cfFetch(stored.token, `/zones/${zoneId}/dns_records`, { method: 'POST', body: built.payload });
-  if (!created.ok) return res.status(502).json({ error: created.error, payload: built.payload });
-  res.status(201).json({ ok: true, record: normalizeDnsRecord(created.result), payload: built.payload });
+  const state = loadState();
+  const token = state.cloudflare?.token || '';
+  if (!token) return res.status(400).json({ error: 'Cloudflare not connected' });
+  const zoneId = String(req.params.zoneId || '').replace(/[^a-zA-Z0-9]/g, '');
+  try {
+    const body = await cfApi(token, `/zones/${zoneId}/dns_records?per_page=100`);
+    res.json({ records: body.result || [] });
+  } catch (err) {
+    res.status(err.status || 400).json({ error: err.message });
+  }
 });
 
 app.post('/api/cloudflare/zones/:zoneId/records/:recordId/proxy', requireAuth, async (req, res) => {
-  const stored = readCfToken();
-  if (!stored.token) return res.status(400).json({ error: 'Connect a Cloudflare API token first' });
-  const zoneId = String(req.params.zoneId || '');
-  const recordId = String(req.params.recordId || '');
-  if (!/^[0-9a-f]{32}$/i.test(zoneId) || !/^[0-9a-f]{32}$/i.test(recordId)) {
-    return res.status(400).json({ error: 'Invalid zone or record id' });
-  }
-  if (typeof req.body?.proxied !== 'boolean') {
-    return res.status(400).json({ error: 'Send { "proxied": true } or { "proxied": false }', field: 'proxied' });
-  }
-
-  // Read the record first: the proxy gate depends on its type and content.
-  const current = await cfFetch(stored.token, `/zones/${zoneId}/dns_records/${recordId}`);
-  if (!current.ok) return res.status(502).json({ error: current.error });
-  const record = normalizeDnsRecord(current.result);
-  if (!record) return res.status(502).json({ error: 'Cloudflare returned an unexpected record payload' });
-
-  const gate = canToggleProxy(record);
-  const patch = buildProxyPatch(record, req.body.proxied);
-  if (!patch.ok) {
-    return res.status(400).json({ error: patch.error || gate.error, record });
-  }
-
-  const updated = await cfFetch(stored.token, `/zones/${zoneId}/dns_records/${recordId}`, { method: 'PATCH', body: patch.payload });
-  if (!updated.ok) return res.status(502).json({ error: updated.error });
-
-  const after = normalizeDnsRecord(updated.result) || { ...record, proxied: patch.to };
-  const state = cfState();
-  state.cloudflare.lastVerifiedAt = new Date().toISOString();
-  saveState(state);
-  res.json({
-    ok: true,
-    record: after,
-    from: describeProxyState(patch.from),
-    to: describeProxyState(patch.to),
-    note: patch.to
-      ? 'Cloudflare now proxies this record — TLS is terminated at the edge and your origin sees Cloudflare IPs.'
-      : 'DNS-only: browsers connect straight to the origin, so the origin needs its own certificate.'
-  });
-});
-
-app.delete('/api/cloudflare/zones/:zoneId/records/:recordId', requireAuth, async (req, res) => {
-  const stored = readCfToken();
-  if (!stored.token) return res.status(400).json({ error: 'Connect a Cloudflare API token first' });
-  const zoneId = String(req.params.zoneId || '');
-  const recordId = String(req.params.recordId || '');
-  if (!/^[0-9a-f]{32}$/i.test(zoneId) || !/^[0-9a-f]{32}$/i.test(recordId)) {
-    return res.status(400).json({ error: 'Invalid zone or record id' });
-  }
-  const current = await cfFetch(stored.token, `/zones/${zoneId}/dns_records/${recordId}`);
-  if (!current.ok) return res.status(502).json({ error: current.error });
-  const record = normalizeDnsRecord(current.result);
-  if (record && isTunnelRecord(record)) {
-    return res.status(409).json({
-      error: 'This record routes a Cloudflare Tunnel — delete the tunnel instead so cloudflared and DNS stay in sync.',
-      code: 'TUNNEL_RECORD',
-      record
-    });
-  }
-  const removed = await cfFetch(stored.token, `/zones/${zoneId}/dns_records/${recordId}`, { method: 'DELETE' });
-  if (!removed.ok) return res.status(502).json({ error: removed.error });
-  res.json({ ok: true, note: 'DNS record deleted. The record may stay in resolver caches until its TTL expires.' });
-});
-
-/* ─────────────────────────── tunnels ─────────────────────────── */
-
-app.get('/api/cloudflare/tunnels', requireAuth, async (_req, res) => {
-  const stored = readCfToken();
-  const tools = cfTools();
-  const state = cfState();
-  if (!stored.token) {
-    return res.json({ tunnels: [], configured: state.cloudflare.tunnels, local: mergeLocalState({ tunnels: [], local: tools }) });
-  }
-  const accounts = await cfAccounts(stored.token);
-  if (!accounts.ok || !accounts.accounts.length) {
-    return res.status(502).json({
-      error: accounts.ok ? 'The token cannot see any Cloudflare account, so tunnels cannot be listed.' : accounts.error,
-      local: mergeLocalState({ tunnels: [], local: tools }),
-      configured: state.cloudflare.tunnels
-    });
-  }
-  const accountId = accounts.accounts[0].id;
-  const listed = await cfFetch(stored.token, `/accounts/${accountId}/cfd_tunnel?is_deleted=false&per_page=50`);
-  if (!listed.ok) return res.status(502).json({ error: listed.error, accountId });
-  const tunnels = (Array.isArray(listed.result) ? listed.result : []).map(normalizeTunnel).filter(Boolean);
-  res.json({
-    accountId,
-    account: accounts.accounts[0],
-    tunnels,
-    configured: state.cloudflare.tunnels,
-    local: mergeLocalState({ tunnels, local: tools }),
-    tools
-  });
-});
-
-app.post('/api/cloudflare/tunnels', requireAuth, async (req, res) => {
-  const stored = readCfToken();
-  if (!stored.token) return res.status(400).json({ error: 'Connect a Cloudflare API token first' });
-
-  const request = validateTunnelRequest(req.body || {});
-  if (!request.ok) return res.status(400).json({ error: request.error, field: request.field });
-
-  const zones = await cfListZones(stored.token);
-  if (!zones.ok) return res.status(502).json({ error: zones.error });
-  const zoneMatch = pickZone(request.hostname, zones.zones);
-  if (!zoneMatch.ok) return res.status(400).json({ error: zoneMatch.error, field: 'hostname', zones: zones.zones });
-
-  const accounts = await cfAccounts(stored.token);
-  if (!accounts.ok || !accounts.accounts.length) {
-    return res.status(502).json({ error: accounts.ok ? 'The token cannot see a Cloudflare account' : accounts.error });
-  }
-  const accountId = accounts.accounts[0].id;
-
-  // 1. create the tunnel
-  const secret = crypto.randomBytes(32).toString('base64');
-  const created = await cfFetch(stored.token, `/accounts/${accountId}/cfd_tunnel`, {
-    method: 'POST',
-    body: { name: request.name, tunnel_secret: secret, config_src: 'local' }
-  });
-  if (!created.ok) return res.status(502).json({ error: `Tunnel creation failed: ${created.error}` });
-  const tunnel = normalizeTunnel(created.result);
-  if (!tunnel) return res.status(502).json({ error: 'Cloudflare created a tunnel but returned no id' });
-
-  const steps = [`cloudflare: tunnel ${tunnel.name} (${tunnel.id}) created in account ${accountId}`];
-
-  // 2. point the hostname at it (proxied CNAME)
-  const dns = tunnelDnsRecord({ tunnelId: tunnel.id, hostname: request.hostname });
-  if (!dns.ok) return res.status(400).json({ error: dns.error });
-  const record = await cfFetch(stored.token, `/zones/${zoneMatch.zone.id}/dns_records`, { method: 'POST', body: dns.payload });
-  if (!record.ok) {
-    // Roll the tunnel back so a half-created state is not left behind.
-    await cfFetch(stored.token, `/accounts/${accountId}/cfd_tunnel/${tunnel.id}`, { method: 'DELETE' });
-    return res.status(502).json({
-      error: `Tunnel created, but the DNS record for ${request.hostname} failed, so the tunnel was removed again: ${record.error}`,
-      hints: ['Check that a record with this name does not already exist in the zone.']
-    });
-  }
-  steps.push(`dns: ${request.hostname} → ${dns.payload.content} (proxied)`);
-
-  const recordId = record.result?.id ? String(record.result.id) : null;
-  const paths = tunnelPaths(tunnel.name, { etcDir: CLOUDFLARED_DIR, tunnelId: tunnel.id });
-  if (!paths.ok) return res.status(400).json({ error: paths.error });
-
-  const config = renderTunnelConfig({
-    tunnelId: tunnel.id,
-    credentialsFile: paths.credentialsPath,
-    hostname: request.hostname,
-    service: request.service
-  });
-  if (!config.ok) return res.status(400).json({ error: config.error });
-
-  const credentials = credentialsFromToken(
-    Buffer.from(JSON.stringify({ a: accountId, t: tunnel.id, s: secret }), 'utf8').toString('base64')
-  );
-
-  // 3. write config + credentials + systemd unit (only if we can, and only if
-  //    cloudflared is installed — otherwise we keep the plan for the UI to copy)
-  const tools = cfTools();
-  const local = { written: false, reason: null, files: [], unitInstalled: false };
-  if (!tools.cloudflared) {
-    local.reason = 'cloudflared is not installed on this server — the tunnel is routed at Cloudflare, but nothing serves it yet.';
-  } else if (!tools.canWrite) {
-    local.reason = `The API cannot write to ${CLOUDFLARED_DIR} — run the API as root, or chown that directory to the API user.`;
-  } else {
-    try {
-      fs.mkdirSync(CLOUDFLARED_DIR, { recursive: true, mode: 0o700 });
-      fs.writeFileSync(paths.credentialsPath, `${JSON.stringify(credentials.file, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
-      fs.chmodSync(paths.credentialsPath, 0o600);
-      fs.writeFileSync(paths.configPath, config.yaml, { encoding: 'utf8', mode: 0o644 });
-      local.files = [paths.configPath, paths.credentialsPath];
-      steps.push(`local: wrote ${paths.configPath} and its credentials file (0600)`);
-
-      // The systemd unit is optional: without write access to /etc/systemd the
-      // tunnel still works, it just will not survive a reboot until the unit is
-      // installed — so report that honestly instead of failing the request.
-      const unit = renderTunnelUnit({
-        name: tunnel.name,
-        configPath: paths.configPath,
-        binary: CLOUDFLARED_BIN === 'cloudflared' ? '/usr/bin/cloudflared' : CLOUDFLARED_BIN
-      });
-      if (unit.ok && dirWritable(path.dirname(paths.unitPath))) {
-        fs.writeFileSync(paths.unitPath, unit.unit, { encoding: 'utf8', mode: 0o644 });
-        local.files.push(paths.unitPath);
-        local.unitInstalled = true;
-        tryRun('systemctl', ['daemon-reload']);
-        const started = tryRun('systemctl', ['enable', '--now', unit.unitName]);
-        if (started.ok) {
-          steps.push(`systemd: enabled and started ${unit.unitName}`);
-        } else {
-          local.reason = `Config and unit written, but systemd could not start ${unit.unitName}: ${started.err}`;
-          steps.push(`systemd: ${local.reason}`);
-        }
-      } else {
-        local.reason = `Config and credentials written. The systemd unit was not installed (${path.dirname(paths.unitPath)} is not writable by the API), so the tunnel will not restart after a reboot until you add it.`;
-        steps.push(`systemd: skipped — ${path.dirname(paths.unitPath)} not writable`);
-      }
-      local.written = true;
-    } catch (err) {
-      local.written = false;
-      local.reason = `Could not write the tunnel config: ${err.message}`;
-    }
-  }
-  if (!local.written) {
-    steps.push(`local: skipped — ${local.reason}`);
-  }
-
-  const state = cfState();
-  state.cloudflare.lastVerifiedAt = new Date().toISOString();
-  state.cloudflare.tunnels = [
-    ...state.cloudflare.tunnels.filter((t) => t.id !== tunnel.id),
-    {
-      id: tunnel.id,
-      name: tunnel.name,
-      accountId,
-      hostname: request.hostname,
-      zoneId: zoneMatch.zone.id,
-      zoneName: zoneMatch.zone.name,
-      service: request.service,
-      recordId,
-      configPath: paths.configPath,
-      credentialsPath: paths.credentialsPath,
-      unitName: paths.unitName,
-      configYaml: config.yaml,
-      createdAt: new Date().toISOString()
-    }
-  ];
-  saveState(state);
-
-  res.status(201).json({
-    ok: true,
-    tunnel: { ...tunnel, hostname: request.hostname, service: request.service },
-    dns: { hostname: request.hostname, recordId, target: dns.payload.content },
-    steps,
-    local,
-    config: config.yaml,
-    tools,
-    commands: local.unitInstalled
-      ? [`sudo systemctl status ${paths.unitName}`, `sudo journalctl -u ${paths.unitName} -n 50`]
-      : local.written
-        ? [`${CLOUDFLARED_BIN} tunnel --config ${paths.configPath} run`, `sudo systemctl status cloudflared`]
-        : [cloudflaredInstallHint().commands[0], 'sudo dpkg -i /tmp/cloudflared.deb'],
-    note: 'Cloudflare routes the hostname as soon as cloudflared is connected. Until then the DNS record exists but nothing answers.'
-  });
-});
-
-app.post('/api/cloudflare/tunnels/:tunnelId/route', requireAuth, async (req, res) => {
-  const stored = readCfToken();
-  if (!stored.token) return res.status(400).json({ error: 'Connect a Cloudflare API token first' });
-  const tunnelId = String(req.params.tunnelId || '');
-  if (!isTunnelId(tunnelId)) return res.status(400).json({ error: 'Invalid tunnel id' });
-
-  const request = validateTunnelRequest({ ...(req.body || {}), name: (req.body?.name || 'route'), hostname: req.body?.hostname, service: req.body?.service });
-  if (!request.ok) return res.status(400).json({ error: request.error, field: request.field });
-
-  const zones = await cfListZones(stored.token);
-  if (!zones.ok) return res.status(502).json({ error: zones.error });
-  const zoneMatch = pickZone(request.hostname, zones.zones);
-  if (!zoneMatch.ok) return res.status(400).json({ error: zoneMatch.error, field: 'hostname' });
-
-  const dns = tunnelDnsRecord({ tunnelId, hostname: request.hostname });
-  if (!dns.ok) return res.status(400).json({ error: dns.error });
-  const record = await cfFetch(stored.token, `/zones/${zoneMatch.zone.id}/dns_records`, { method: 'POST', body: dns.payload });
-  if (!record.ok) return res.status(502).json({ error: record.error });
-
-  const state = cfState();
-  const known = state.cloudflare.tunnels.find((t) => t.id === tunnelId);
-  if (known) {
-    const config = renderTunnelConfig({
-      tunnelId,
-      credentialsFile: known.credentialsPath,
-      hostname: known.hostname,
-      service: known.service,
-      extraRoutes: [{ hostname: request.hostname, service: request.service }]
-    });
-    if (config.ok) {
-      known.configYaml = config.yaml;
-      known.extraRoutes = [...(known.extraRoutes || []), { hostname: request.hostname, service: request.service }];
-      if (known.configPath && cfTools().canWrite) {
-        try {
-          fs.writeFileSync(known.configPath, config.yaml, { encoding: 'utf8', mode: 0o644 });
-          tryRun('systemctl', ['restart', known.unitName]);
-        } catch {
-          /* the DNS route exists either way; the UI shows the config to paste */
-        }
-      }
-    }
-  }
-  saveState(state);
-  res.status(201).json({
-    ok: true,
-    hostname: request.hostname,
-    service: request.service,
-    record: normalizeDnsRecord(record.result),
-    note: 'Route added. cloudflared picks up a new ingress rule after a restart.'
-  });
-});
-
-app.delete('/api/cloudflare/tunnels/:tunnelId', requireAuth, async (req, res) => {
-  const stored = readCfToken();
-  if (!stored.token) return res.status(400).json({ error: 'Connect a Cloudflare API token first' });
-  const tunnelId = String(req.params.tunnelId || '');
-  if (!isTunnelId(tunnelId)) return res.status(400).json({ error: 'Invalid tunnel id' });
-
-  const state = cfState();
-  const known = state.cloudflare.tunnels.find((t) => t.id === tunnelId);
-  const steps = [];
-
-  // Stop the local unit first so cloudflared stops reconnecting.
-  if (known?.unitName && cfTools().cloudflared) {
-    tryRun('systemctl', ['disable', '--now', known.unitName]);
-    steps.push(`systemd: stopped ${known.unitName}`);
-  }
-
-  // Remove the DNS route we created (only if it really points at this tunnel).
-  if (known?.zoneId && known?.recordId) {
-    const current = await cfFetch(stored.token, `/zones/${known.zoneId}/dns_records/${known.recordId}`);
-    if (current.ok && isTunnelRecord(normalizeDnsRecord(current.result), tunnelId)) {
-      const removed = await cfFetch(stored.token, `/zones/${known.zoneId}/dns_records/${known.recordId}`, { method: 'DELETE' });
-      steps.push(removed.ok ? `dns: removed ${known.hostname}` : `dns: could not remove ${known.hostname} — ${removed.error}`);
-    }
-  }
-
-  const accounts = await cfAccounts(stored.token);
-  const accountId = known?.accountId || (accounts.ok ? accounts.accounts[0]?.id : null);
-  if (!accountId) return res.status(502).json({ error: 'Could not determine the Cloudflare account for this tunnel' });
-
-  const removed = await cfFetch(stored.token, `/accounts/${accountId}/cfd_tunnel/${tunnelId}`, { method: 'DELETE' });
-  if (!removed.ok) return res.status(502).json({ error: removed.error, steps });
-  steps.push(`cloudflare: tunnel ${tunnelId} deleted`);
-
-  if (known) {
-    for (const file of [known.configPath, known.credentialsPath, known.unitPath]) {
-      if (!file) continue;
-      try {
-        if (fs.existsSync(file)) {
-          fs.unlinkSync(file);
-          steps.push(`local: removed ${file}`);
-        }
-      } catch {
-        /* leave it; harmless without the tunnel */
-      }
-    }
-  }
-
-  state.cloudflare.tunnels = state.cloudflare.tunnels.filter((t) => t.id !== tunnelId);
-  saveState(state);
-  res.json({ ok: true, steps, note: 'The tunnel is gone. Any other DNS records you created by hand were left untouched.' });
-});
-
-app.post('/api/cloudflare/tunnels/:tunnelId/restart', requireAuth, (req, res) => {
-  const tunnelId = String(req.params.tunnelId || '');
-  if (!isTunnelId(tunnelId)) return res.status(400).json({ error: 'Invalid tunnel id' });
-  if (!cfTools().cloudflared) {
-    return res.status(400).json({
-      error: 'cloudflared is not installed on this server',
-      hints: cloudflaredInstallHint().commands
-    });
-  }
-  const known = cfState().cloudflare.tunnels.find((t) => t.id === tunnelId);
-  if (!known?.unitName) {
-    return res.status(400).json({ error: 'This tunnel was not created by Horeki, so the panel does not know its systemd unit.' });
-  }
-  const result = tryRun('systemctl', ['restart', known.unitName]);
-  if (!result.ok) return res.status(500).json({ error: `systemctl restart ${known.unitName} failed: ${result.err}` });
-  res.json({ ok: true, unit: known.unitName, status: tryRun('systemctl', ['is-active', known.unitName]).out || 'unknown' });
-});
-
-/** Hostnames the panel already hosts — quick picks for tunnel/record forms. */
-app.get('/api/cloudflare/hints', requireAuth, (_req, res) => {
   const state = loadState();
-  const domains = trackedDomains(state);
-  const tools = cfTools();
-  res.json({
-    domains,
-    services: [
-      { label: 'Horeki panel (this API)', value: `http://127.0.0.1:${PORT}` },
-      { label: 'Panel through nginx', value: 'http://127.0.0.1:80' },
-      { label: 'Local HTTPS', value: 'https://127.0.0.1:443' }
-    ],
-    tools,
-    install: tools.cloudflared ? null : cloudflaredInstallHint(),
-    proxyableTypes: PROXYABLE_TYPES,
-    dnsTypes: DNS_TYPES,
-    scopes: TOKEN_SCOPES,
-    examples: {
-      ssh: 'Cloudflare Tunnel can also reach sshd, but this panel only exposes HTTP(S) services.',
-      nat: 'On a NAT/LXD box without a public IP, a tunnel gives you a public hostname without port forwarding.'
-    }
-  });
-});
-
-/* ─────────────────────────── community catalog ─────────────────────────── */
-
-/**
- * Community Installer catalog. Each entry runs install/host commands as argv
- * arrays (never a shell string), records its status in state.community and
- * reports the real exit codes. Nothing here is simulated.
- */
-/** Is the tool already on this box? Reads the verify command, never guesses. */
-function communityDetect(entry) {
-  const binary = entry.verify ? entry.verify.cmd : entry.steps?.[0]?.cmd;
-  const present = binary ? tryRun('which', [binary]).ok : false;
-  const verify = entry.verify ? tryRun(entry.verify.cmd, entry.verify.args) : { ok: false, out: '', err: '' };
-  return {
-    binary,
-    present,
-    verified: verify.ok,
-    output: (verify.ok ? verify.out : verify.err || '').split('\n').filter(Boolean).slice(0, 3).join('\n')
-  };
-}
-
-/** Verified-installed map, used by planInstall() for dependency checks. */
-function communityInstalledMap() {
-  const map = {};
-  for (const entry of COMMUNITY_CATALOG) map[entry.id] = communityDetect(entry).verified;
-  return map;
-}
-
-/**
- * Software page: real systemd state. The frontend sends a catalog key, never a
- * unit name, so the API can only ever touch units in services.js.
- */
-function serviceSnapshot() {
-  // A container often ships the systemctl binary without systemd as PID 1;
-  // /run/systemd/system only exists when systemd is actually running.
-  const hasBinary = fs.existsSync('/run/systemd/system') && tryRun('systemctl', ['--version']).ok;
-  const list = hasBinary
-    ? tryRun('systemctl', ['list-units', '--type=service', '--all', '--no-pager', '--no-legend', '--plain'])
-    : { ok: false, out: '', err: '' };
-  // `list-units` fails with "Failed to connect to bus" inside a container that
-  // ships systemd tools without running it — that is "unreachable", not "empty".
-  const systemd = hasBinary && list.ok;
-  const units = list.ok ? parseUnitList(list.out) : [];
-  const byName = new Map(units.map((unit) => [unit.unit, unit]));
-  const isRoot = typeof process.getuid === 'function' && process.getuid() === 0;
-
-  const services = SERVICE_KEYS.map((key) => {
-    const name = pickUnit(key, units);
-    const found = name ? byName.get(name) : null;
-    const state = systemd ? describeUnitState(found) : { status: 'unknown', label: 'systemd unavailable', tone: 'neutral' };
-    return {
-      key,
-      unit: systemd ? name ?? null : null,
-      candidates: unitsFor(key),
-      status: state.status,
-      label: state.label,
-      tone: state.tone,
-      subState: found?.subState ?? null,
-      description: found?.description ?? null,
-      controllable: systemd && Boolean(found) && isRoot
-    };
-  });
-  return { services, systemd };
-}
-
-app.get('/api/services', requireAuth, (_req, res) => {
-  const { services, systemd: systemctl } = serviceSnapshot();
-  const isRoot = typeof process.getuid === 'function' && process.getuid() === 0;
-  res.json({
-    services,
-    systemd: systemctl,
-    managed: services.filter((s) => s.unit && s.status !== 'not-installed').length,
-    running: services.filter((s) => s.status === 'running').length,
-    canControl: systemctl && isRoot,
-    note: systemctl
-      ? null
-      : "'systemctl' cannot reach a systemd bus on this host (a container without systemd as PID 1?) — service state cannot be read or changed here. The panel still runs; start services with your container supervisor."
-  });
-});
-
-app.post('/api/services/:key/:action', requireAuth, (req, res) => {
-  const key = String(req.params.key || '');
-  const action = String(req.params.action || '');
-  if (!isServiceKey(key)) return res.status(404).json({ error: `"${key}" is not a service this panel manages` });
-  if (!SERVICE_ACTIONS.includes(action)) {
-    return res.status(400).json({ error: `"${action}" is not supported — use ${SERVICE_ACTIONS.join(', ')}` });
-  }
-  if (typeof process.getuid === 'function' && process.getuid() !== 0) {
-    return res.status(403).json({
-      error: 'The Horeki API is not running as root, so it cannot change systemd units.',
-      hints: ['Run the API service as root (deploy/horeki-api.service already does).']
-    });
-  }
-  const snapshot = serviceSnapshot();
-  if (!snapshot.systemd) {
-    return res.status(409).json({
-      error: 'systemd is not reachable on this host — nothing was changed.',
-      hints: ['Start the service from the container supervisor, or run systemctl in a host shell.']
-    });
-  }
-
-  const current = snapshot.services.find((service) => service.key === key);
-  if (!current?.unit || current.status === 'not-installed') {
-    return res.status(404).json({ error: `${key} is not installed on this server — nothing to ${action}.` });
-  }
-
-  const command = buildServiceCommand(action, current.unit);
-  if (!command.ok) return res.status(400).json({ error: command.error });
-  const result = runCatalogStep({ cmd: command.cmd, args: command.args, timeout: 60_000 });
-  const after = serviceSnapshot().services.find((service) => service.key === key);
-  if (!result.ok) {
-    return res.status(500).json({
-      error: `systemctl ${action} ${current.unit}.service failed${result.exitCode === null ? '' : ` (exit ${result.exitCode})`}: ${(result.err || result.out || 'no output').split('\n').filter(Boolean).slice(-2).join(' ')}`,
-      command: [command.cmd, ...command.args].join(' '),
-      service: after
-    });
-  }
-  res.json({
-    ok: true,
-    action,
-    command: [command.cmd, ...command.args].join(' '),
-    output: (result.out || '').split('\n').filter(Boolean).slice(0, 5),
-    service: after,
-    note: `Ran \`${[command.cmd, ...command.args].join(' ')}\` on this server.`
-  });
-});
-
-app.get('/api/community', requireAuth, (_req, res) => {
-  const state = cfState();
-  const records = state.community || {};
-  const catalog = COMMUNITY_CATALOG.map((entry) => {
-    const detect = communityDetect(entry);
-    return {
-      ...publicCommunityEntry(entry, records[entry.id] || null),
-      installed: detect.verified,
-      present: detect.present,
-      detectOutput: detect.output
-    };
-  });
-  res.json({
-    catalog,
-    groups: groupCatalog(catalog),
-    summary: summarizeCatalog(catalog),
-    environment: {
-      root: typeof process.getuid === 'function' && process.getuid() === 0,
-      apt: tryRun('which', ['apt-get']).ok,
-      dpkg: tryRun('which', ['dpkg']).ok,
-      supported: tryRun('which', ['apt-get']).ok
-    }
-  });
-});
-
-function runCatalogStep(step, { timeout = 300_000 } = {}) {
-  const cmd = String(step.cmd || '');
-  const args = Array.isArray(step.args) ? step.args : [];
-  if (!cmd) return { ok: false, err: 'empty command', out: '', exitCode: null };
+  const token = state.cloudflare?.token || '';
+  if (!token) return res.status(400).json({ error: 'Cloudflare not connected' });
+  const zoneId = String(req.params.zoneId || '').replace(/[^a-zA-Z0-9]/g, '');
+  const recordId = String(req.params.recordId || '').replace(/[^a-zA-Z0-9]/g, '');
   try {
-    const result = spawnSync(cmd, args, {
-      encoding: 'utf8',
-      timeout,
-      // pipe the environment so apt/dpkg behave in a non-TTY service context
-      env: { ...process.env, DEBIAN_FRONTEND: 'noninteractive', LC_ALL: 'C' },
-      stdio: ['ignore', 'pipe', 'pipe'],
-      maxBuffer: 8 * 1024 * 1024
+    const body = await cfApi(token, `/zones/${zoneId}/dns_records/${recordId}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ proxied: Boolean(req.body?.proxied) })
     });
-    const out = `${result.stdout || ''}`.trim();
-    // A few apt/curl messages land on stderr; only treat real diagnostics as
-    // errors once the exit code says the step failed.
-    const errText = `${result.stderr || ''}`.trim();
-    if (result.error) {
-      const missing = result.error.code === 'ENOENT';
-      return {
-        ok: false,
-        out,
-        err: missing ? `${cmd}: command not found` : result.error.message,
-        exitCode: null,
-        missing
-      };
-    }
-    return { ok: result.status === 0, out, err: errText, exitCode: result.status };
+    res.json({ ok: true, record: body.result });
   } catch (err) {
-    return { ok: false, out: '', err: err.message, exitCode: null };
+    res.status(err.status || 400).json({ error: err.message });
   }
-}
+});
 
-/** Write a catalog entry's files without a shell, with an explicit mode. */
-function writeCatalogFiles(entry) {
-  const written = [];
-  for (const file of entry.files || []) {
-    if (!file.path || !file.path.startsWith('/') || file.path.includes('..')) {
-      return { ok: false, error: `Refusing to write "${file.path}" — the path must be absolute and cannot contain ".."` };
-    }
-    try {
-      fs.mkdirSync(path.dirname(file.path), { recursive: true });
-      fs.writeFileSync(file.path, file.content ?? '', { encoding: 'utf8', mode: Number.parseInt(file.mode || '0644', 8) });
-      fs.chmodSync(file.path, Number.parseInt(file.mode || '0644', 8));
-      written.push(file.path);
-    } catch (err) {
-      return { ok: false, error: `Could not write ${file.path}: ${err.message}`, written };
-    }
-  }
-  return { ok: true, written };
-}
+app.post('/api/cloudflare/tunnels', requireAuth, (_req, res) => {
+  res.status(501).json({
+    error: 'Automated tunnel provisioning requires account-level tunnel permissions and cloudflared setup on the host.'
+  });
+});
 
-app.post('/api/community/:id/install', requireAuth, async (req, res) => {
+app.delete('/api/cloudflare/tunnels/:id', requireAuth, (req, res) => {
+  const state = loadState();
   const id = String(req.params.id || '');
-  const entry = findCommunityApp(id);
-  if (!entry) return res.status(404).json({ error: `Unknown community app "${id}"` });
-
-  const state = cfState();
-  if (!state.community) state.community = {};
-
-  // Every precondition is decided by planInstall() — pure, unit tested, and it
-  // runs before anything on the system is touched.
-  const plan = planInstall(entry, {
-    isRoot: ensureRunningAsRoot().ok,
-    hasApt: tryRun('which', ['apt-get']).ok,
-    installed: communityInstalledMap(),
-    running: Object.fromEntries(Object.entries(state.community).map(([key, value]) => [key, value?.status === 'running']))
-  });
-  if (!plan.ok) return res.status(plan.status).json({ error: plan.error, code: plan.code, dependency: plan.dependency });
-
-  const startedAt = new Date().toISOString();
-  state.community[id] = { status: 'running', startedAt, steps: [] };
+  state.cloudflare.tunnels = (state.cloudflare?.tunnels || []).filter((t) => t.id !== id);
   saveState(state);
-
-  const steps = [];
-  const recordStep = (line, tone = 'info') => {
-    const text = String(line || '').slice(0, 2000);
-    if (!text) return;
-    steps.push({ time: new Date().toISOString(), tone, line: text });
-  };
-  const finish = (payload, httpStatus = 200) => {
-    state.community[id] = {
-      status: payload.status,
-      startedAt,
-      finishedAt: new Date().toISOString(),
-      installedAt: payload.status === 'installed' ? new Date().toISOString() : state.community[id]?.installedAt || null,
-      exitCode: payload.exitCode ?? null,
-      lastError: payload.ok ? null : payload.error,
-      steps
-    };
-    saveState(state);
-    res.status(httpStatus).json({ ...payload, steps });
-  };
-
-  recordStep(`install ${entry.name} (${id}) as uid ${process.getuid?.() ?? 'n/a'}`);
-
-  // 1. packages
-  if (entry.packages?.length) {
-    recordStep(`apt-get install -y ${entry.packages.join(' ')}`);
-    const apt = runCatalogStep({ cmd: 'apt-get', args: ['install', '-y', ...entry.packages] });
-    (apt.out || apt.err || '').split('\n').slice(-8).forEach((line) => recordStep(line, apt.ok ? 'out' : 'error'));
-    if (!apt.ok) {
-      return finish(
-        {
-          ok: false,
-          status: 'failed',
-          exitCode: apt.exitCode,
-          error: `Package installation failed: ${(apt.err || apt.out || 'apt-get returned an error').split('\n').slice(-3).join(' ')}`,
-          hints: ['Run `sudo apt-get update` on the server and try again.', 'The full log is in /var/log/apt/term.log.']
-        },
-        500
-      );
-    }
-    recordStep('packages installed', 'ok');
-  }
-
-  // 2. files
-  if (entry.files?.length) {
-    const written = writeCatalogFiles(entry);
-    written.written?.forEach((file) => recordStep(`wrote ${file}`, 'out'));
-    if (!written.ok) return finish({ ok: false, status: 'failed', exitCode: 1, error: written.error }, 500);
-    recordStep(`${written.written.length} file(s) written`, 'ok');
-  }
-
-  // 3. commands
-  for (const step of entry.steps || []) {
-    const command = [step.cmd, ...(step.args || [])].join(' ');
-    recordStep(`${step.label}: ${command}`);
-    const result = runCatalogStep(step);
-    (result.ok ? result.out : `${result.err}\n${result.out}`)
-      .trim()
-      .split('\n')
-      .slice(0, 12)
-      .forEach((line) => line && recordStep(line, result.ok ? 'out' : 'error'));
-    if (!result.ok) {
-      const detail = (result.err || result.out || 'no output').split('\n').filter(Boolean).slice(-2).join(' ');
-      const hints = result.missing
-        ? [`"${step.cmd}" is not installed on this server — install it first or pick another app.`]
-        : step.cmd === 'apt-get' || step.cmd === 'dpkg'
-          ? ['A package step failed — see /var/log/apt/term.log on the server.']
-          : undefined;
-      return finish(
-        {
-          ok: false,
-          status: 'failed',
-          exitCode: result.exitCode,
-          failedStep: step.label,
-          error: `${step.label} failed${result.exitCode === null ? '' : ` (exit ${result.exitCode})`}: ${detail}`,
-          hints
-        },
-        500
-      );
-    }
-    recordStep(`${step.label} ok`, 'ok');
-  }
-
-  // 4. verify — the install is only "done" when the check passes
-  const detect = communityDetect(entry);
-  detect.output && detect.output.split('\n').forEach((line) => recordStep(line, 'out'));
-  if (entry.verify && !detect.verified) {
-    return finish(
-      {
-        ok: false,
-        status: 'failed',
-        exitCode: 2,
-        error: `Commands finished, but the check \`${[entry.verify.cmd, ...entry.verify.args].join(' ')}\` still fails.`,
-        output: detect.output,
-        hints: ['The commands ran without a fatal error but the binary is not usable yet — read the output above.']
-      },
-      500
-    );
-  }
-
-  recordStep(`verified with ${entry.verify ? [entry.verify.cmd, ...entry.verify.args].join(' ') : 'an existence check'}`, 'ok');
-  return finish(
-    {
-      ok: true,
-      status: 'installed',
-      exitCode: 0,
-      detected: detect,
-      followUp: entry.followUp || null,
-      note: 'Every command above ran on this server — nothing here is simulated.'
-    },
-    200
-  );
+  res.json({ ok: true });
 });
-
-app.get('/api/community/:id', requireAuth, (req, res) => {
-  const entry = findCommunityApp(req.params.id);
-  if (!entry) return res.status(404).json({ error: 'Unknown community app' });
-  const record = cfState().community?.[entry.id] || null;
-  const detect = communityDetect(entry);
-  res.json({
-    app: { ...publicCommunityEntry(entry, record), installed: detect.verified, present: detect.present },
-    output: detect.output,
-    log: record?.steps || []
-  });
-});
-
-/** Forget the stored status of one app (does not uninstall anything). */
-app.delete('/api/community/:id', requireAuth, (req, res) => {
-  const id = String(req.params.id || '');
-  if (!findCommunityApp(id)) return res.status(404).json({ error: 'Unknown community app' });
-  const state = cfState();
-  if (state.community) delete state.community[id];
-  saveState(state);
-  res.json({ ok: true, note: 'Status cleared. Nothing was uninstalled — the app is still on disk if it was installed.' });
-});
-
-/**
- * Optional: serve the built single-file panel from the same origin as the API.
- * When `HOREKI_DIST_DIR` points at the built `dist/` folder, the browser loads
- * the panel from here and every `/api/...` call is relative — no CORS, no proxy.
- */
-const DIST_DIR = process.env.HOREKI_DIST_DIR || '';
-if (DIST_DIR && fs.existsSync(path.join(DIST_DIR, 'index.html'))) {
-  app.use(express.static(DIST_DIR, { index: false, etag: true, maxAge: '1h' }));
-  app.get(/^\/(?!api\/).*/, (_req, res) => {
-    res.sendFile(path.join(DIST_DIR, 'index.html'));
-  });
-  console.log(`Horeki: serving the panel UI from ${DIST_DIR}`);
-}
 
 app.listen(PORT, '127.0.0.1', () => {
   console.log(`Horeki Backend Agent listening on 127.0.0.1:${PORT}`);

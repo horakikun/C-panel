@@ -3,14 +3,11 @@
 #  Horeki c-Panel — server helper. Installed as /usr/local/bin/horeki by
 #  deploy/install.sh. Same idea as 1Panel's "1pctl".
 #
-#    horeki status              installed version, URL, paths, API health
-#    horeki update              safe pull → build → restart API → reload nginx
-#    horeki sync                same as update (alias, deploy/sync.sh)
+#    horeki status              installed version, URL, paths
+#    horeki update              git pull → rebuild → reload nginx   (after every push)
 #    horeki build               rebuild from the current code, no pull
-#    horeki restart             restart the API + reload nginx
 #    horeki rollback            swap back to the previous build (dist.prev)
-#    horeki logs [N]            last N lines of the panel's nginx/API logs
-#    horeki sftp [subcommand]   list / inspect SFTP accounts
+#    horeki logs [N]            last N lines of the panel's nginx logs (default 50)
 #    horeki uninstall [--yes]   remove the nginx site, this command and /opt/horeki
 # ─────────────────────────────────────────────────────────────────────────────
 set -euo pipefail
@@ -19,62 +16,8 @@ umask 022
 CONF="/etc/horeki.conf"
 APP_HOME="/opt/horeki"; APP_DIR="/opt/horeki/app"; APP_USER="horeki"
 DOMAIN=""; PORT="80"; BRANCH="main"; CREATED_USER="0"
-DATA_DIR="/opt/horeki/data"; API_PORT="8091"
 # shellcheck disable=SC1090
 [[ -r "$CONF" ]] && . "$CONF"
-
-# The API owns the layout (HOREKI_APP_HOME / HOREKI_APP_DIR / HOREKI_DATA_DIR …).
-# Ask it instead of duplicating paths here, so a custom --dir or an env override
-# in /etc/horeki/api.env stays consistent between the panel, sync.sh and `horeki`.
-API_ENV_FILE="/etc/horeki/api.env"
-runtime_paths() {
-  # /etc/horeki/api.env is the systemd EnvironmentFile — read-only, never sourced
-  # as shell code: only plain HOREKI_* KEY=VALUE lines are used, and they win over
-  # the defaults because they are the operator's explicit choice.
-  local env_home="" env_dir="" env_data="" env_port=""
-  if [[ -r "$API_ENV_FILE" ]]; then
-    local k v
-    while IFS='=' read -r k v; do
-      v="${v%\"}" ; v="${v#\"}"
-      case "$k" in
-        HOREKI_APP_HOME) env_home="$v" ;;
-        HOREKI_APP_DIR)  env_dir="$v" ;;
-        HOREKI_DATA_DIR) env_data="$v" ;;
-        HOREKI_API_PORT) env_port="$v" ;;
-      esac
-    done < <(grep -E '^[[:space:]]*HOREKI_(APP_HOME|APP_DIR|DATA_DIR|API_PORT)=' "$API_ENV_FILE" 2>/dev/null || true)
-  fi
-
-  # Ask the API itself for the rest (backup dir, config file, …).
-  if [[ -f "$APP_DIR/src/server/package.json" ]]; then
-    local json d
-    json="$(cd "$APP_DIR/src/server" && \
-      HOREKI_APP_HOME="${env_home:-$APP_HOME}" HOREKI_APP_DIR="${env_dir:-$APP_DIR}" HOREKI_DATA_DIR="${env_data:-$DATA_DIR}" \
-      npm run -s state:path --silent 2>/dev/null)" || json=""
-    if [[ "$json" == \{* ]]; then
-      d="$(printf '%s' "$json" | node -e '
-        let b = "";
-        process.stdin.on("data", (c) => (b += c)).on("end", () => {
-          try { const j = JSON.parse(b); for (const k of ["dataDir", "apiEnvFile"]) if (j[k]) console.log(k + "=" + j[k]); } catch {}
-        })' 2>/dev/null)" || d=""
-      local key val
-      while IFS='=' read -r key val; do
-        [[ -n "$val" ]] || continue
-        case "$key" in
-          dataDir)    DATA_DIR="$val" ;;
-          apiEnvFile) API_ENV_FILE="$val" ;;
-        esac
-      done <<<"$d"
-    fi
-  fi
-
-  [[ -n "$env_home" ]] && APP_HOME="$env_home"
-  [[ -n "$env_dir" ]] && APP_DIR="$env_dir"
-  [[ -n "$env_data" ]] && DATA_DIR="$env_data"
-  [[ -n "$env_port" ]] && API_PORT="$env_port"
-  return 0
-}
-runtime_paths
 
 c_g='' c_y='' c_r='' c_b='' c_0=''
 if [[ -t 1 ]] && tput setaf 2 >/dev/null 2>&1; then
@@ -90,13 +33,10 @@ usage() {
 Horeki c-Panel — server helper
 
   sudo horeki status              what is installed, where, which version
-  sudo horeki update              safe pull → rebuild → restart API → reload nginx
-  sudo horeki sync                alias of update (runs deploy/sync.sh)
+  sudo horeki update              git pull → rebuild → reload nginx  (run after every push)
   sudo horeki build               rebuild from the current code, no pull
-  sudo horeki restart             restart the API and reload nginx
   sudo horeki rollback            swap back to the previous build
-  sudo horeki logs [N]            tail the panel's nginx + API logs
-  sudo horeki sftp                list SFTP accounts and their folders/permissions
+  sudo horeki logs [N]            tail the panel's nginx logs
   sudo horeki uninstall [--yes]   remove the nginx site, this command and /opt/horeki
 EOF
 }
@@ -164,30 +104,14 @@ ${c_b}Horeki c-Panel${c_0}
   App        $APP_DIR
   Web root   $APP_DIR/dist
   Nginx      $ng   ($SITE_HINT)
-  API        $(api_state) on 127.0.0.1:$API_PORT
-  Data       $DATA_DIR (state.json + SFTP accounts)
 EOF
 }
 SITE_HINT="/etc/nginx/sites-available/horeki.conf"
-api_state() {
-  local st
-  st="$(systemctl is-active horeki-api 2>/dev/null || true)"
-  if [[ -z "$st" ]]; then echo "not-installed"; return; fi
-  if curl -fsS -m 3 "http://127.0.0.1:$API_PORT/api/health" >/dev/null 2>&1; then echo "healthy ($st)"; else echo "$st · health check failed"; fi
-}
 
 cmd_update() {
   need_root update
   installed || die "Horeki is not installed in $APP_DIR — run deploy/install.sh first."
   is_git || die "$APP_DIR is not a git checkout, so there is nothing to pull. Run deploy/install.sh from the new code instead."
-  if [[ -f "$APP_DIR/deploy/sync.sh" ]]; then
-    # sync.sh handles ownership, stashing, untracked uploads, tests, atomic
-    # build, API restart and nginx reload — with a rollback hint on failure.
-    env HOREKI_APP_DIR="$APP_DIR" HOREKI_DATA_DIR="$DATA_DIR" HOREKI_APP_HOME="$APP_HOME" \
-        HOREKI_APP_USER="$APP_USER" HOREKI_API_UNIT="horeki-api" \
-        bash "$APP_DIR/deploy/sync.sh" "$@"
-    return
-  fi
   local before after
   before="$(lock_hash)"
   info "Pulling latest code (branch $(cur_branch))"
@@ -233,39 +157,6 @@ cmd_logs() {
       printf '\n'
     fi
   done
-  if systemctl is-active --quiet horeki-api 2>/dev/null; then
-    printf '── journalctl -u horeki-api (last %s lines) ──\n' "$n"
-    journalctl -u horeki-api -n "$n" --no-pager 2>/dev/null || true
-    printf '\n'
-  fi
-}
-
-cmd_restart() {
-  need_root restart
-  info "Restarting horeki-api"
-  systemctl restart horeki-api 2>/dev/null || warn "horeki-api is not installed (deploy/install-api.sh)"
-  if systemctl is-active --quiet horeki-api 2>/dev/null; then ok "API healthy"; else warn "API is not running — journalctl -u horeki-api -n 40"; fi
-  nginx_ctl
-  ok "Panel restarted ($(installed_version))"
-}
-
-cmd_sftp() {
-  need_root sftp
-  local state="$DATA_DIR/state.json"
-  [[ -f "$state" ]] || die "No state file at $state yet — create an SFTP user in the panel first."
-  info "SFTP accounts (from $state)"
-  node -e '
-    const fs = require("node:fs");
-    const s = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
-    const users = s.ftpUsers || [];
-    if (!users.length) { console.log("    (none)"); process.exit(0); }
-    for (const u of users) {
-      const mode = u.permission || "read-write";
-      console.log(`    ${u.username.padEnd(18)} ${mode.padEnd(11)} ${u.directory}`);
-    }
-  ' "$state" 2>/dev/null || warn "Could not parse $state (node missing?)"
-  printf '\n    System view:  getent passwd | grep -F sftpusers\n'
-  printf '    Disk state:   namei -l <directory>   ·   sudo -u <user> test -w <directory>\n\n'
 }
 
 cmd_uninstall() {
@@ -298,9 +189,6 @@ case "${1:-help}" in
   build)     cmd_build ;;
   rollback)  cmd_rollback ;;
   logs)      shift; cmd_logs "${1:-50}" ;;
-  sync)      shift; cmd_update "$@" ;;
-  restart)   cmd_restart ;;
-  sftp)      shift; cmd_sftp ;;
   uninstall) cmd_uninstall "${2:-}" ;;
   help|-h|--help) usage ;;
   *) usage; die "Unknown command: $1" ;;

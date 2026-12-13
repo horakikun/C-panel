@@ -24,12 +24,7 @@ export function AIPage() {
   }, [p.params]);
 
   const test = (a: Assistant) => {
-    setTesting(a.id);
-    setTimeout(() => {
-      p.updateAssistant(a.id, { latency: 110 + Math.floor(Math.random() * 260), status: "connected" });
-      p.toast(`${a.name} is reachable`, `${a.model} answered in ${a.latency} ms`, "ok");
-      setTesting(null);
-    }, 1300);
+    p.toast("Connectivity check not configured", `Server-side AI proxy for ${a.name} (${a.model}) is in preview mode`, "info");
   };
 
   return (
@@ -37,11 +32,14 @@ export function AIPage() {
       <PageHeader
         eyebrow="Workspace"
         title="AI Assistants"
-        subtitle="Attach the model you already pay for. It reads this server's context and answers without you ever leaving the panel."
+        subtitle="Preview AI assistant configuration. Server-side encrypted key vault and outbound provider proxy are not yet configured."
         actions={
-          <Button icon={Plug} onClick={() => setAttach({ open: true })}>
-            Attach AI
-          </Button>
+          <div className="flex items-center gap-2">
+            <Badge tone="warn">Preview / Not Configured</Badge>
+            <Button icon={Plug} onClick={() => setAttach({ open: true })}>
+              Attach AI (Preview)
+            </Button>
+          </div>
         }
       />
 
@@ -94,9 +92,9 @@ export function AIPage() {
                 ))}
               </div>
               <div className="mt-4 rounded-xl border border-line bg-field px-4 py-1">
-                <KV k="Keys stored" v="AES-256-GCM · server-side only" />
-                <KV k="Logged" v="Never — only request counts" />
-                <KV k="Data sent" v="Only what you grant" />
+                <KV k="Storage mode" v="In-browser preview state" />
+                <KV k="Server vault" v="Not configured" />
+                <KV k="Data sent" v="None — local preview only" />
               </div>
             </div>
           </div>
@@ -159,12 +157,12 @@ export function AIPage() {
             </div>
 
             <Card>
-              <CardHeader title="How your key is handled" subtitle="Security model for attached assistants" icon={ShieldCheck} />
+              <CardHeader title="Configuration model" subtitle="Current status of assistant integration" icon={ShieldCheck} />
               <div className="px-5 pb-5 grid gap-3 sm:grid-cols-3">
                 {[
-                  { i: Server, t: "Stays on this server", d: "Keys are encrypted with AES-256-GCM and only decrypted for the outbound request." },
-                  { i: Eye, t: "You choose the context", d: "Each assistant has explicit read permissions. Table contents and passwords are never shared." },
-                  { i: Activity, t: "Nothing is logged", d: "Prompts and answers are kept in memory for the session; only request counts are stored." },
+                  { i: Server, t: "Local preview only", d: "Assistant profiles currently live in browser memory. Server-side key encryption and proxy are not configured yet." },
+                  { i: Eye, t: "Context scopes", d: "Configure which panel sections an assistant can inspect once the server-side proxy is enabled." },
+                  { i: Activity, t: "No telemetry sent", d: "Prompts stay inside the browser session until an outbound provider integration is configured." },
                 ].map((x) => (
                   <div key={x.t} className="rounded-xl border border-line bg-field p-3">
                     <x.i className="h-4 w-4 text-accent" />
@@ -237,11 +235,8 @@ function AttachWizard({ open, provider: preset, edit, onClose }: { open: boolean
   const mask = (k: string) => (k ? `${k.slice(0, 5)}…${k.slice(-4)}` : "not required");
 
   const runTest = () => {
-    setTest("running");
-    setTimeout(() => {
-      setLatency(120 + Math.floor(Math.random() * 300));
-      setTest(keyOk ? "ok" : "fail");
-    }, 1400);
+    setTest(keyOk ? "ok" : "fail");
+    setLatency(0);
   };
   const finish = () => {
     if (edit) {
@@ -328,7 +323,7 @@ function AttachWizard({ open, provider: preset, edit, onClose }: { open: boolean
               </Field>
             </div>
             {prov.needsKey ? (
-              <Field label="API key" hint="Encrypted at rest (AES-256-GCM). Only the last 4 characters are shown after saving." error={apiKey && !keyOk ? "Key looks too short" : undefined}>
+              <Field label="API key" hint="Preview only — server-side encrypted storage is not yet configured. Only masked suffix is kept in UI state." error={apiKey && !keyOk ? "Key looks too short" : undefined}>
                 <PasswordInput value={apiKey} onChange={setApiKey} placeholder={prov.keyPlaceholder} autoComplete="off" />
               </Field>
             ) : (

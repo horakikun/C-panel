@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
 import {
-  Activity, Archive, Bell, Boxes, Check, ChevronRight, Clock, Cloud, Command, CornerDownLeft, Database, FolderOpen, Globe, Home, LayoutDashboard, LogOut, Mail, Menu,
-  Moon, PackagePlus, PanelLeftClose, PanelLeftOpen, Plus, Rocket, Search, Settings, ShieldCheck, Sparkles, Sun, User as UserIcon, X,
-} from "lucide-react";
+  Activity, Archive, Bell, Boxes, Check, ChevronRight, Clock, Command, CornerDownLeft, Database, FolderOpen, Globe, Home, LayoutDashboard, LogOut, Mail, Menu,
+  Moon, PanelLeftClose, PanelLeftOpen, Plus, Rocket, Search, Settings, ShieldCheck, Sparkles, Sun, Terminal, User as UserIcon, X,
+  Cloud, Package } from "lucide-react";
 import { usePanel } from "../store";
 import type { Page } from "../types";
 import { relTime } from "../data/mock";
@@ -21,17 +21,17 @@ export const PAGE_META: Record<Page, { label: string; icon: IconType; hint: stri
   software: { label: "Software & PHP", icon: Boxes, hint: "php versions services nginx redis install" },
   cron: { label: "Cron Jobs", icon: Clock, hint: "cron scheduler scheduled tasks" },
   logs: { label: "Logs & Monitoring", icon: Activity, hint: "access log error log tail metrics" },
+  terminal: { label: "Terminal", icon: Terminal, hint: "web terminal bash ssh console tabs command" },
+  cloudflare: { label: "Cloudflare", icon: Cloud, hint: "cloudflare dns cdn proxy" },
   deploy: { label: "Deploy & updates", icon: Rocket, hint: "install update github ubuntu server deploy rollback docker" },
-  cloudflare: { label: "Cloudflare", icon: Cloud, hint: "cloudflare cdn proxy dns tunnel cloudflared nat" },
-  community: { label: "Community Installer", icon: PackagePlus, hint: "community install wordpress wp-cli redis composer template apps" },
   settings: { label: "Settings", icon: Settings, hint: "profile security 2fa theme preferences api token" },
+  apps: { label: "App & Module Store", icon: Package, hint: "apps modules runtimes databases devops ai install from github" },
 };
 
 const NAV: { section: string; items: Page[] }[] = [
   { section: "Workspace", items: ["overview", "domains", "databases", "files", "ai", "email"] },
   { section: "Security", items: ["ssl", "backups"] },
-  { section: "Network", items: ["cloudflare"] },
-  { section: "Server", items: ["software", "community", "cron", "logs", "deploy", "settings"] },
+  { section: "Server", items: ["apps", "software", "cron", "logs", "terminal", "cloudflare", "deploy", "settings"] },
 ];
 
 export function Shell({ children }: { children: React.ReactNode }) {
@@ -66,7 +66,7 @@ function MobileSidebar() {
   if (!p.mobileNavOpen) return null;
   return (
     <div className="fixed inset-0 z-[70] lg:hidden">
-      <div className="absolute inset-0 bg-black/65 anim-fade-in" onClick={() => p.setMobileNavOpen(false)} />
+      <div className="absolute inset-0 bg-black/55 backdrop-blur-sm anim-fade-in" onClick={() => p.setMobileNavOpen(false)} />
       <aside className="absolute left-0 top-0 h-full w-[280px] p-3 anim-slide-left">
         <SidebarContent collapsed={false} />
       </aside>
@@ -377,8 +377,7 @@ export function CommandPalette() {
   let lastGroup = "";
   return (
     <div className="fixed inset-0 z-[95] flex items-start justify-center px-4 pt-[10vh]">
-      {/* flat scrim — a blurred overlay over a page that polls is a repaint per frame */}
-      <div className="absolute inset-0 bg-black/65 anim-fade-in" onClick={() => setOpen(false)} />
+      <div className="absolute inset-0 bg-black/55 backdrop-blur-sm anim-fade-in" onClick={() => setOpen(false)} />
       <div className="relative w-full max-w-xl glass-2 rounded-2xl anim-scale-in overflow-hidden shadow-2xl">
         <div className="flex items-center gap-3 px-4 h-14 border-b border-line">
           <Search className="h-4 w-4 text-fg-3" />

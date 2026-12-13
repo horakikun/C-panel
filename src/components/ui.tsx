@@ -197,12 +197,19 @@ export function Field({ label, hint, error, children, className, right }: { labe
   );
 }
 
-export function Input({ icon: Icon, className, ...rest }: InputHTMLAttributes<HTMLInputElement> & { icon?: IconType }) {
-  return (
+export function Input({ icon: Icon, className, label, ...rest }: InputHTMLAttributes<HTMLInputElement> & { icon?: IconType; label?: string }) {
+  const field = (
     <div className="relative">
       {Icon && <Icon className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-fg-3" />}
       <input className={cn(fieldCls, Icon && "pl-9", className)} {...rest} />
     </div>
+  );
+  if (!label) return field;
+  return (
+    <label className="block">
+      <span className="mb-1.5 block text-xs font-medium text-fg-2">{label}</span>
+      {field}
+    </label>
   );
 }
 
@@ -225,10 +232,10 @@ export function PasswordInput({ value, onChange, placeholder, className, autoCom
   );
 }
 
-export function Select({ value, onChange, options, className, h }: { value: string; onChange: (v: string) => void; options: { value: string; label: string }[]; className?: string; h?: "sm" | "md" }) {
+export function Select({ value, onChange, options, className, h, ariaLabel }: { value: string; onChange: (v: string) => void; options: { value: string; label: string }[]; className?: string; h?: "sm" | "md"; ariaLabel?: string }) {
   return (
     <div className={cn("relative", className)}>
-      <select value={value} onChange={(e) => onChange(e.target.value)} className={cn(fieldCls, "appearance-none pr-9 cursor-pointer", h === "sm" && "h-8 text-xs")}>
+      <select aria-label={ariaLabel} value={value} onChange={(e) => onChange(e.target.value)} className={cn(fieldCls, "appearance-none pr-9 cursor-pointer", h === "sm" && "h-8 text-xs")}>
         {options.map((o) => (
           <option key={o.value} value={o.value}>
             {o.label}
@@ -336,53 +343,29 @@ export function StrengthMeter({ value }: { value: number }) {
 }
 
 /* ───────── Overlay ───────── */
-/**
- * Shared overlay behaviour: Escape closes, the page behind cannot scroll, and —
- * the part that matters for performance — the page behind stops painting.
- *
- * `content-visibility: hidden` on the app root takes the entire dashboard out of
- * layout/paint while a dialog is open. Without it, a background that re-renders
- * on a timer (the panel polls /api/stats every 2 s) keeps compositing animated
- * layers *underneath* the dialog's backdrop-filter, which is what made dialogs
- * feel like they freezes the tab.
- */
-/** How many dialogs/drawers are open right now (0 = none). */
-export const overlayDepth = { current: 0 };
-
 function useOverlay(open: boolean, onClose: () => void) {
   useEffect(() => {
     if (!open) return;
     const h = (e: KeyboardEvent) => e.key === "Escape" && onClose();
     window.addEventListener("keydown", h);
-    const body = document.body;
-    const root = document.getElementById("root");
-    const prevOverflow = body.style.overflow;
-    const prevVisibility = root?.style.contentVisibility ?? "";
-    body.style.overflow = "hidden";
-    if (root) root.style.contentVisibility = "hidden";
-    overlayDepth.current += 1;
-    // Flag read by index.css: toasts lose their blur while a dialog is open.
-    document.documentElement.dataset.overlayOpen = "true";
+    const prev = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
     return () => {
       window.removeEventListener("keydown", h);
-      body.style.overflow = prevOverflow;
-      if (root) root.style.contentVisibility = prevVisibility;
-      overlayDepth.current = Math.max(0, overlayDepth.current - 1);
-      if (overlayDepth.current === 0) delete document.documentElement.dataset.overlayOpen;
+      document.body.style.overflow = prev;
     };
   }, [open, onClose]);
 }
 
 export function Modal({ open, onClose, title, description, children, footer, size = "md", icon: Icon }: { open: boolean; onClose: () => void; title: ReactNode; description?: ReactNode; children: ReactNode; footer?: ReactNode; size?: "sm" | "md" | "lg" | "xl"; icon?: IconType }) {
+  const titleId = useId();
   useOverlay(open, onClose);
   if (!open) return null;
   const sizes = { sm: "max-w-md", md: "max-w-lg", lg: "max-w-2xl", xl: "max-w-4xl" };
   return (
     <div className="fixed inset-0 z-[90] flex items-end sm:items-center justify-center p-0 sm:p-6">
-      {/* A flat scrim on purpose: a full-viewport backdrop blur here is exactly
-          the repaint that makes the browser report "this page is slowing down". */}
-      <div className="absolute inset-0 bg-black/65 anim-fade-in" onClick={onClose} />
-      <div role="dialog" className={cn("relative w-full glass-2 rounded-t-3xl sm:rounded-2xl anim-scale-in flex flex-col max-h-[92vh]", sizes[size])}>
+      <div className="absolute inset-0 bg-black/55 backdrop-blur-sm anim-fade-in" onClick={onClose} />
+      <div role="dialog" aria-modal="true" aria-labelledby={titleId} className={cn("relative w-full glass-2 rounded-t-3xl sm:rounded-2xl anim-scale-in flex flex-col max-h-[92vh]", sizes[size])}>
         <div className="flex items-start justify-between gap-4 px-6 pt-5 pb-3 border-b border-line">
           <div className="flex items-start gap-3 min-w-0">
             {Icon && (
@@ -391,7 +374,7 @@ export function Modal({ open, onClose, title, description, children, footer, siz
               </span>
             )}
             <div className="min-w-0">
-              <h2 className="text-base font-semibold text-fg">{title}</h2>
+              <h2 id={titleId} className="text-base font-semibold text-fg">{title}</h2>
               {description && <p className="text-xs text-fg-3 mt-0.5">{description}</p>}
             </div>
           </div>
@@ -431,15 +414,16 @@ export function ConfirmModal({ open, onClose, onConfirm, title, description, con
 }
 
 export function Drawer({ open, onClose, title, subtitle, children, width = "max-w-2xl", footer, headerExtra }: { open: boolean; onClose: () => void; title: ReactNode; subtitle?: ReactNode; children: ReactNode; width?: string; footer?: ReactNode; headerExtra?: ReactNode }) {
+  const titleId = useId();
   useOverlay(open, onClose);
   if (!open) return null;
   return (
     <div className="fixed inset-0 z-[85]">
-      <div className="absolute inset-0 bg-black/55 anim-fade-in" onClick={onClose} />
-      <aside className={cn("absolute right-0 top-0 h-full w-full glass-2 border-l border-line-2 anim-slide-right flex flex-col", width)} style={{ backdropFilter: "none", WebkitBackdropFilter: "none" }}>
+      <div className="absolute inset-0 bg-black/45 backdrop-blur-[2px] anim-fade-in" onClick={onClose} />
+      <aside role="dialog" aria-modal="true" aria-labelledby={titleId} className={cn("absolute right-0 top-0 h-full w-full glass-2 border-l border-line-2 anim-slide-right flex flex-col", width)}>
         <div className="flex items-start justify-between gap-4 px-6 pt-5 pb-4 border-b border-line">
           <div className="min-w-0">
-            <h2 className="text-base font-semibold text-fg truncate">{title}</h2>
+            <h2 id={titleId} className="text-base font-semibold text-fg truncate">{title}</h2>
             {subtitle && <p className="text-xs text-fg-3 mt-0.5">{subtitle}</p>}
           </div>
           <div className="flex items-center gap-2 shrink-0">
@@ -560,11 +544,36 @@ export function KV({ k, v, mono, className }: { k: ReactNode; v: ReactNode; mono
   );
 }
 
-export function Th({ children, className }: { children?: ReactNode; className?: string }) {
-  return <th className={cn("text-left text-[11px] font-semibold uppercase tracking-wider text-fg-3 px-4 py-2.5 border-b border-line whitespace-nowrap", className)}>{children}</th>;
+export function Th({ children, className, ...rest }: { children?: ReactNode; className?: string } & import("react").ThHTMLAttributes<HTMLTableCellElement>) {
+  return <th {...rest} className={cn("text-left text-[11px] font-semibold uppercase tracking-wider text-fg-3 px-4 py-2.5 border-b border-line whitespace-nowrap", className)}>{children}</th>;
 }
-export function Td({ children, className }: { children?: ReactNode; className?: string }) {
-  return <td className={cn("px-4 py-3 text-sm text-fg-2 border-b border-line align-middle", className)}>{children}</td>;
+export function Td({ children, className, ...rest }: { children?: ReactNode; className?: string } & import("react").TdHTMLAttributes<HTMLTableCellElement>) {
+  return <td {...rest} className={cn("px-4 py-3 text-sm text-fg-2 border-b border-line align-middle", className)}>{children}</td>;
+}
+
+export function SectionHeader({ title, subtitle, actions, className }: { title: ReactNode; subtitle?: ReactNode; actions?: ReactNode; className?: string }) {
+  return (
+    <div className={cn("flex flex-col gap-3 md:flex-row md:items-end md:justify-between", className)}>
+      <div className="min-w-0">
+        <h2 className="text-xl font-semibold tracking-tight text-fg">{title}</h2>
+        {subtitle && <p className="text-sm text-fg-3 mt-1">{subtitle}</p>}
+      </div>
+      {actions && <div className="flex items-center gap-2 flex-wrap shrink-0">{actions}</div>}
+    </div>
+  );
+}
+
+export function Table({ headers, rows, className }: { headers: string[]; rows: ReactNode[][]; className?: string }) {
+  return (
+    <div className={cn("overflow-x-auto", className)}>
+      <table className="w-full">
+        <thead><tr>{headers.map((h) => <Th key={h}>{h}</Th>)}</tr></thead>
+        <tbody>{rows.map((row, i) => (
+          <tr key={i} className="hover:bg-hover/60 transition">{row.map((cell, j) => <Td key={j}>{cell}</Td>)}</tr>
+        ))}</tbody>
+      </table>
+    </div>
+  );
 }
 
 export function EmptyState({ icon: Icon, title, description, action, className, compact }: { icon?: IconType; title: string; description?: string; action?: ReactNode; className?: string; compact?: boolean }) {
@@ -621,15 +630,6 @@ export function Dropdown({ trigger, items, align = "right", width = "min-w-[190p
 /* ───────── Misc ───────── */
 export function CopyButton({ text, label = "Copy", size = "md", className }: { text: string; label?: string; size?: "sm" | "md"; className?: string }) {
   const [copied, setCopied] = useState(false);
-  // One timer at a time, cleared on unmount: a copy-heavy page used to leak a
-  // pending 1.5 s setState for every click.
-  const resetTimer = useRef<number | null>(null);
-  useEffect(
-    () => () => {
-      if (resetTimer.current !== null) window.clearTimeout(resetTimer.current);
-    },
-    []
-  );
   const copy = () => {
     try {
       navigator.clipboard?.writeText(text).catch(() => {});
@@ -637,11 +637,7 @@ export function CopyButton({ text, label = "Copy", size = "md", className }: { t
       /* ignore */
     }
     setCopied(true);
-    if (resetTimer.current !== null) window.clearTimeout(resetTimer.current);
-    resetTimer.current = window.setTimeout(() => {
-      resetTimer.current = null;
-      setCopied(false);
-    }, 1500);
+    setTimeout(() => setCopied(false), 1500);
   };
   return (
     <Button variant="outline" size={size === "sm" ? "sm" : "md"} icon={copied ? Check : Copy} onClick={copy} className={cn(copied && "text-ok border-ok/40", className)}>

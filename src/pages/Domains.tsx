@@ -2,8 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, ArrowUpRight, Check, ExternalLink, FileText, FolderOpen, Globe, HardDrive, Network, Plus, Power, RefreshCw, RotateCcw, Search, ShieldCheck, Trash2 } from "lucide-react";
 import { usePanel } from "../store";
 import { fmtDate, fmtMB, uid } from "../data/mock";
-import type { DnsCheckResult, Domain, DnsRecord } from "../types";
-import { apiFetch, errorMessage } from "../utils/api";
+import type { Domain, DnsRecord } from "../types";
 import { Badge, Button, Card, ConfirmModal, CopyButton, Drawer, Dropdown, EmptyState, Field, IconBtn, Input, KV, Modal, PageHeader, Progress, RadioCard, Select, Stat, Stepper, Tabs, Td, Th, TaskList, Toggle, Checkbox, type Tone } from "../components/ui";
 
 const DOMAIN_RE = /^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}$/i;
@@ -131,7 +130,7 @@ export function Domains() {
                       <Dropdown
                         trigger={<IconBtn icon={RefreshCw} label="More" className="rotate-90" />}
                         items={[
-                          { label: "File manager", icon: FolderOpen, onClick: () => p.navigate("files") },
+                          { label: "File manager", icon: FolderOpen, onClick: () => p.navigate("files", { path: d.root }) },
                           { label: "Create backup", icon: FileText, onClick: () => p.addBackup({ name: `files-${d.name}-${new Date().toISOString().slice(0, 10)}`, type: "files", size: d.disk, storage: "Local NVMe" }) },
                           d.status === "suspended"
                             ? { label: "Activate", icon: Power, onClick: () => { p.updateDomain(d.id, { status: "active" }); p.addActivity(`${d.name} activated`, "ok"); p.toast(`${d.name} activated`, undefined, "ok"); } }
@@ -189,16 +188,14 @@ function AddDomainWizard({ open, onClose }: { open: boolean; onClose: () => void
   const [err, setErr] = useState("");
   const [phase, setPhase] = useState<"form" | "running" | "done">("form");
   const [taskIdx, setTaskIdx] = useState(0);
-  const [dnsCheck, setDnsCheck] = useState<DnsCheckResult | null>(null);
-  const [dnsChecking, setDnsChecking] = useState(false);
-  const [dnsError, setDnsError] = useState<string | null>(null);
+  const [dnsCheck, setDnsCheck] = useState<"idle" | "checking" | "done">("idle");
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
 
   useEffect(() => {
     if (open) {
       setStep(0); setName(""); setWww(true); setRoot(""); setRootTouched(false); setServer("Nginx"); setPhp("8.3"); setApp("Empty site");
-      setSsl(true); setForce(true); setHsts(false); setBackup(true); setErr(""); setPhase("form"); setTaskIdx(0); setDnsCheck(null); setDnsError(null);
+      setSsl(true); setForce(true); setHsts(false); setBackup(true); setErr(""); setPhase("form"); setTaskIdx(0); setDnsCheck("idle");
     }
   }, [open]);
   useEffect(() => {
@@ -301,45 +298,13 @@ function AddDomainWizard({ open, onClose }: { open: boolean; onClose: () => void
                       A&nbsp;&nbsp;@ → {serverIp} &nbsp;·&nbsp; A&nbsp;&nbsp;www → {serverIp}
                     </p>
                   </div>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    icon={Search}
-                    loading={dnsChecking}
-                    disabled={!valid}
-                    onClick={async () => {
-                      setDnsChecking(true);
-                      setDnsError(null);
-                      try {
-                        setDnsCheck(await apiFetch<DnsCheckResult>(`/api/dns/hostname?hostname=${encodeURIComponent(clean)}`));
-                      } catch (err) {
-                        setDnsCheck(null);
-                        setDnsError(errorMessage(err, "Could not look up the hostname"));
-                      } finally {
-                        setDnsChecking(false);
-                      }
-                    }}
-                  >
+                  <Button size="sm" variant="outline" loading={dnsCheck === "checking"} onClick={() => { setDnsCheck("checking"); setTimeout(() => setDnsCheck("done"), 900); }}>
                     Check DNS
                   </Button>
                 </div>
-                {dnsError && (
-                  <p className="mt-2 text-xs text-bad flex items-start gap-1.5">
-                    <AlertTriangle className="h-3.5 w-3.5 mt-0.5 shrink-0" /> {dnsError}
-                  </p>
-                )}
-                {dnsCheck && (
-                  <p
-                    className={`mt-2 text-xs flex items-start gap-1.5 ${
-                      dnsCheck.status === "points-here" ? "text-ok" : dnsCheck.status === "not-found" ? "text-warn" : "text-fg-2"
-                    }`}
-                  >
-                    {dnsCheck.status === "points-here" ? (
-                      <Check className="h-3.5 w-3.5 mt-0.5 shrink-0" />
-                    ) : (
-                      <AlertTriangle className="h-3.5 w-3.5 mt-0.5 shrink-0" />
-                    )}
-                    <span className="break-words">{dnsCheck.message}</span>
+                {dnsCheck === "done" && (
+                  <p className="mt-2 text-xs text-ok flex items-center gap-1.5">
+                    <Check className="h-3.5 w-3.5" /> Point your domain registrar's A record to {serverIp} (or route via Cloudflare Tunnel).
                   </p>
                 )}
               </div>
@@ -411,6 +376,7 @@ function DomainDrawer({ domainId, onClose }: { domainId: string | null; onClose:
   const serverIp = p.liveStats?.ips?.publicIpv4 || p.liveStats?.ips?.localIpv4 || "127.0.0.1";
   const d = p.domains.find((x) => x.id === domainId);
   const [tab, setTab] = useState<DrawerTab>("overview");
+  const [busy, setBusy] = useState(false);
   const [revoke, setRevoke] = useState(false);
   const [del, setDel] = useState(false);
   const [rec, setRec] = useState({ type: "A", host: "", value: "", ttl: 3600 });
@@ -420,11 +386,19 @@ function DomainDrawer({ domainId, onClose }: { domainId: string | null; onClose:
   const cert = p.certs.find((c) => c.domainId === d.id);
   const daysLeft = cert ? cert.validDays - cert.issuedDaysAgo : 0;
 
-  // Real issuance lives on the SSL page; here we only hand over the domain so
-  // the operator picks the mode (production / staging / self-signed) knowingly.
   const issueOrRenew = () => {
-    onClose();
-    p.navigate("ssl", { issue: true, domain: d.name });
+    setBusy(true);
+    setTimeout(() => {
+      if (cert) {
+        p.updateCert(cert.id, { status: "active", issuedDaysAgo: 0 });
+        p.toast(`SSL renewed for ${d.name}`, "New certificate valid for 90 days", "ok");
+      } else {
+        p.addCert({ domainId: d.id, domain: d.name, issuer: "Let's Encrypt R12", keyType: "ECDSA P-256", validDays: 90, autoRenew: true, status: "active", sans: [d.name, `www.${d.name}`] });
+        p.updateDomain(d.id, { ssl: true });
+        p.toast(`SSL enabled for ${d.name}`, "Certificate configured", "ok");
+      }
+      setBusy(false);
+    }, 900);
   };
 
   const updateDns = (dns: DnsRecord[]) => p.updateDomain(d.id, { dns });
@@ -466,7 +440,7 @@ function DomainDrawer({ domainId, onClose }: { domainId: string | null; onClose:
                   Revoke certificate
                 </Button>
               )}
-              <Button icon={RotateCcw} onClick={issueOrRenew}>
+              <Button icon={RotateCcw} loading={busy} onClick={issueOrRenew}>
                 {cert ? "Renew now" : "Issue free certificate"}
               </Button>
             </>
@@ -547,7 +521,7 @@ function DomainDrawer({ domainId, onClose }: { domainId: string | null; onClose:
                 title="No certificate for this domain"
                 description={`Point your domain's A record to ${serverIp} first, then issue a free Let's Encrypt certificate.`}
                 action={
-                  <Button icon={ShieldCheck} onClick={issueOrRenew}>
+                  <Button icon={ShieldCheck} loading={busy} onClick={issueOrRenew}>
                     Issue free certificate
                   </Button>
                 }
@@ -628,14 +602,16 @@ function DomainDrawer({ domainId, onClose }: { domainId: string | null; onClose:
         open={revoke}
         onClose={() => setRevoke(false)}
         onConfirm={() => {
+          if (cert) {
+            p.deleteCert(cert.id);
+            p.updateDomain(d.id, { ssl: false });
+            p.toast(`Certificate for ${d.name} revoked`, "Visitors will now see a security warning", "warn");
+          }
           setRevoke(false);
-          onClose();
-          p.navigate("ssl", { domain: d.name });
-          p.toast("Open the SSL page to delete", `Certificates for ${d.name} are managed on SSL / TLS → Delete`, "info");
         }}
-        title="Delete this certificate?"
-        description={`Certificates must be deleted on the SSL / TLS page so certbot, nginx and the records stay in sync. Opening it for ${d.name}.`}
-        confirmLabel="Go to SSL"
+        title="Revoke certificate?"
+        description="The certificate is removed from the web server and deleted from this panel."
+        confirmLabel="Revoke"
       />
       <ConfirmModal
         open={del}

@@ -18,8 +18,6 @@ umask 022
 
 DOMAIN="${DOMAIN:-}"; PORT="${PORT:-80}"; REPO_URL="${REPO_URL:-}"; BRANCH="${BRANCH:-}"
 EMAIL="${EMAIL:-}"; APP_DIR="${APP_DIR:-/opt/horeki/app}"; YES="${YES:-0}"
-API_PORT="${HOREKI_API_PORT:-8091}"
-WEB_GROUP="${HOREKI_WEB_GROUP:-www-data}"
 APP_HOME="/opt/horeki"; APP_USER="horeki"; NODE_MAJOR=22; CREATED_USER=0
 SITE="/etc/nginx/sites-available/horeki.conf"; SITE_LINK="/etc/nginx/sites-enabled/horeki.conf"
 SNIPPET="/etc/nginx/snippets/horeki-static.conf"; CONF="/etc/horeki.conf"
@@ -49,13 +47,6 @@ Options (or the env var in brackets, when running through curl):
   --dir <path>     [APP_DIR]   install directory (default /opt/horeki/app)
   --yes            [YES=1]     skip the confirmation prompt
   -h, --help                   show this help
-
-Optional tools are detected, never forced. certbot is installed only when
---domain is given; nginx/openssl/ss/runuser/systemctl/cloudflared are reported
-in the summary so a minimal container shows what is missing instead of failing
-late. cloudflared is never installed here — connect a tunnel from the panel.
-Re-running the installer never touches /opt/horeki/data (state, SFTP accounts,
-the first-boot admin password) or an existing /etc/horeki/api.env.
 EOF
 }
 trap 'rc=$?; if [[ $rc -ne 0 ]]; then printf "\n%s\n" "Install stopped (exit $rc). Fix the message above and run the same command again — re-running is safe." >&2; fi' EXIT
@@ -128,28 +119,7 @@ check_os() {
     case "${VERSION_ID:-}" in 22.04|24.04) ;; *) warn "Tested on Ubuntu 22.04 and 24.04 — this is ${VERSION_ID:-unknown}. Continuing." ;; esac
   fi
 }
-have() { command -v "$1" >/dev/null 2>&1; }
-report_tools() {
-  local missing=() line="" t
-  for t in nginx git curl openssl ss runuser systemctl certbot cloudflared; do
-    if have "$t"; then line+=" $(printf '%s' "$t")"; else missing+=("$t"); fi
-  done
-  step "detected:${line:- (none)}"
-  if [[ ${#missing[@]} -gt 0 ]]; then
-    step "not installed: ${missing[*]}"
-    for t in "${missing[@]}"; do
-      case "$t" in
-        nginx|git|curl) step "  $t is required — this installer installs it from apt" ;;
-        openssl|ss|runuser) warn "$t is missing — SSL details / port checks degrade gracefully, the panel still runs" ;;
-        systemctl) warn "systemd is not running here — the API must be started by hand (the summary prints the command)" ;;
-        certbot) [[ -n "$DOMAIN" ]] && step "  certbot will be installed for --domain $DOMAIN" || step "  certbot is optional: install it when you want Let's Encrypt (SSL page stays self-signed capable)" ;;
-        cloudflared) step "  cloudflared is optional: needed only for Cloudflare Tunnels — install it from the panel's Community Installer, or see the Cloudflare page for the exact command" ;;
-      esac
-    done
-  fi
-}
 preflight() {
-  report_tools
   if command -v nginx >/dev/null 2>&1; then
     if ! dpkg -s nginx 2>/dev/null | grep -q 'Status: install ok installed' || [[ ! -d /etc/nginx/sites-available ]]; then
       die "An nginx that didn't come from apt is already installed ($(command -v nginx)) — aaPanel / 1Panel / OpenResty? Two nginx servers can't share ports 80/443. Use the Docker route on its own port instead (README → Docker)."
@@ -167,10 +137,10 @@ confirm() {
 }
 install_packages() {
   info "Installing system packages"
-  step "apt: nginx git curl ca-certificates openssl iproute2 util-linux"
+  step "apt: nginx git curl ca-certificates"
   export DEBIAN_FRONTEND=noninteractive
   apt-get update -qq >/dev/null
-  apt-get install -y -qq nginx git curl ca-certificates openssl iproute2 util-linux >/dev/null
+  apt-get install -y -qq nginx git curl ca-certificates >/dev/null
 }
 install_node() {
   if node_ok; then step "Node.js $(node -v) already installed"; return; fi
@@ -248,20 +218,19 @@ location = /index.html {
     expires -1;
     try_files \$uri =404;
 }
-# Backend agent (systemd: horeki-api). Same origin → no CORS, no proxy config
-# in the browser, and SFTP provisioning works from the panel.
-location /api/ {
-    proxy_pass http://127.0.0.1:$API_PORT;
+location / {
+    try_files \$uri \$uri/ /index.html;
+}
+location ^~ /api/ {
+    proxy_pass http://127.0.0.1:8091;
     proxy_http_version 1.1;
     proxy_set_header Host \$host;
     proxy_set_header X-Real-IP \$remote_addr;
     proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
     proxy_set_header X-Forwarded-Proto \$scheme;
-    proxy_read_timeout 120s;
-    client_max_body_size 64m;
-}
-location / {
-    try_files \$uri \$uri/ /index.html;
+    proxy_set_header Upgrade \$http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_read_timeout 86400s;
 }
 location ~ /\. {
     deny all;
@@ -365,53 +334,6 @@ firewall() {
     else ufw allow "$PORT/tcp" >/dev/null; step "ufw: allowed $PORT/tcp"; fi
   fi
 }
-install_api() {
-  info "Installing the backend API (systemd: horeki-api)"
-  mkdir -p /opt/horeki/data /etc/horeki
-  # Never recreate, never clean: state.json, the first-boot admin password file
-  # and the SFTP account records live here and must survive a re-install.
-  chown -R "$APP_USER:$APP_USER" /opt/horeki/data 2>/dev/null || true
-  chmod 750 /opt/horeki/data
-  if [[ -f /opt/horeki/data/state.json ]]; then step "keeping existing /opt/horeki/data/state.json"; fi
-  if [[ ! -f /etc/horeki/api.env ]]; then
-    if [[ -f "$APP_DIR/deploy/api.env.example" ]]; then
-      install -m 640 "$APP_DIR/deploy/api.env.example" /etc/horeki/api.env
-    else
-      printf 'HOREKI_SFTP_ALLOWED_ROOTS=/var/www,/srv,/home/storage\nHOREKI_WEB_GROUP=%s\n' "${WEB_GROUP:-www-data}" > /etc/horeki/api.env
-      chmod 640 /etc/horeki/api.env
-    fi
-    step "created /etc/horeki/api.env (edit it to change SFTP roots)"
-  fi
-  if [[ -d "$APP_DIR/src/server" ]]; then
-    ( cd "$APP_DIR/src/server" && npm install --omit=dev --no-audit --no-fund --loglevel=error ) || warn "backend npm install failed — the API may not start"
-  fi
-  if [[ -f "$APP_DIR/deploy/horeki-api.service" ]] && command -v systemctl >/dev/null 2>&1; then
-    install -m 644 "$APP_DIR/deploy/horeki-api.service" /etc/systemd/system/horeki-api.service
-    systemctl daemon-reload
-    systemctl enable --now horeki-api >/dev/null 2>&1 || systemctl restart horeki-api >/dev/null 2>&1 || true
-    sleep 1
-    if systemctl is-active --quiet horeki-api; then
-      ok "horeki-api running on 127.0.0.1:$API_PORT (nginx proxies /api/)"
-    else
-      warn "horeki-api did not start — check: journalctl -u horeki-api -n 40"
-    fi
-  else
-    warn "systemd not available — start the API manually: HOREKI_DIST_DIR=$APP_DIR/dist node $APP_DIR/src/server/index.js"
-  fi
-  # SFTP prerequisites — checked, never assumed
-  if ! getent passwd nobody >/dev/null 2>&1; then
-    warn "user 'nobody' is missing — SFTP accounts are created with a nologin shell; apt-get install -y passwd"
-  fi
-  if ! have sshd && ! have ssh; then
-    warn "No OpenSSH server found — SFTP logins need it: apt-get install -y openssh-server"
-  fi
-  getent group sftpusers >/dev/null || groupadd --system sftpusers
-  if ! grep -qE '^[[:space:]]*Subsystem[[:space:]]+sftp(-server)?[[:space:]]+' /etc/ssh/sshd_config 2>/dev/null; then
-    warn "sshd has no 'Subsystem sftp' line — SFTP logins will fail."
-    warn "Fix: echo 'Subsystem sftp internal-sftp' >> /etc/ssh/sshd_config && systemctl reload ssh"
-  fi
-}
-
 install_cli() {
   if [[ -f "$APP_DIR/deploy/horeki" ]]; then
     cp "$APP_DIR/deploy/horeki" /usr/local/bin/horeki.new && chmod 755 /usr/local/bin/horeki.new && mv -f /usr/local/bin/horeki.new /usr/local/bin/horeki
@@ -420,13 +342,11 @@ install_cli() {
 # Written by deploy/install.sh — read by the "horeki" command
 APP_HOME="$APP_HOME"
 APP_DIR="$APP_DIR"
-DATA_DIR="/opt/horeki/data"
 APP_USER="$APP_USER"
 DOMAIN="$DOMAIN"
 PORT="$PORT"
 BRANCH="$BRANCH"
 CREATED_USER=$CREATED_USER
-API_PORT="$API_PORT"
 EOF
 }
 verify() {
@@ -434,11 +354,6 @@ verify() {
     ok "nginx is serving the panel on port $PORT"
   else
     warn "Could not fetch http://127.0.0.1:$PORT/ locally — have a look at: sudo horeki logs"
-  fi
-  if curl -fsS -m 5 "http://127.0.0.1:$API_PORT/api/health" >/dev/null 2>&1; then
-    ok "backend API answers on 127.0.0.1:$API_PORT"
-  else
-    warn "backend API did not answer on 127.0.0.1:$API_PORT — journalctl -u horeki-api -n 40"
   fi
 }
 summary() {
@@ -451,13 +366,7 @@ summary() {
     Panel      $url
     Code       $APP_DIR   (branch $BRANCH)
     Web root   $APP_DIR/dist
-    API        systemd horeki-api → 127.0.0.1:$API_PORT   (sudo journalctl -u horeki-api -f)
     Nginx      $SITE
-    Data       /opt/horeki/data   (state, SFTP accounts — never overwritten)
-    First login
-               user: admin
-               password: sudo cat /opt/horeki/data/initial-admin-password
-               (generated at first boot; the panel forces you to change it)
 
   Keep it current — after every \`git push\` on the server:
 
@@ -483,7 +392,6 @@ install_node
 setup_user
 fetch_code
 build_app
-install_api
 info "Configuring nginx"
 if [[ -n "$DOMAIN" ]]; then enable_tls; else write_site plain; enable_site; fi
 firewall

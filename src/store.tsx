@@ -27,10 +27,10 @@ export interface LiveSystemStats {
   platform: string;
   uptimeSeconds: number;
   ips: { publicIpv4: string; localIpv4: string };
-  cpu: { model: string; cores: number; usagePercent: number; loadAvg: number[] };
+  cpu: { model: string; cores: number; usagePercent: number; loadAvg: number[]; perCore?: (number | null)[] };
   memory: { totalBytes: number; usedBytes: number; freeBytes: number; percent: number };
   disk: { totalBytes: number; usedBytes: number; freeBytes: number; percent: number };
-  network: { rxBytes: number; txBytes: number };
+  network: { rxBytes: number; txBytes: number; rxBps?: number | null; txBps?: number | null };
 }
 
 export type NewDomain = Pick<Domain, "name" | "root" | "php" | "server" | "app" | "forceHttps" | "hsts" | "backup"> & { ssl: boolean };
@@ -39,10 +39,7 @@ export type NewDb = Pick<Database, "name" | "kind" | "charset" | "users" | "host
 
 export interface PanelValue {
   loggedIn: boolean;
-  /** true right after the first sign-in on a fresh install (seed password). */
-  mustChangePassword: boolean;
   login: (username: string, password: string, remember: boolean) => Promise<void>;
-  changePassword: (currentPassword: string, newPassword: string) => Promise<void>;
   logout: () => void;
   user: User;
   setUser: (u: User) => void;
@@ -97,23 +94,53 @@ export interface PanelValue {
   setPrefs: (patch: Partial<Prefs>) => void;
 }
 
-const Ctx = createContext<PanelValue | null>(null);
+const PAGE_PATHS: Record<Page, string> = {
+  overview: "/",
+  domains: "/domains",
+  databases: "/databases",
+  files: "/files",
+  ai: "/ai",
+  email: "/email",
+  ssl: "/ssl",
+  backups: "/backups",
+  apps: "/apps",
+  software: "/software",
+  cron: "/cron",
+  logs: "/logs",
+  terminal: "/terminal",
+  cloudflare: "/cloudflare",
+  deploy: "/deploy",
+  settings: "/settings",
+};
 
-/** Shallow compare of the two stats payloads the poll publishes. */
-function sameStats(a: LiveSystemStats | null, b: LiveSystemStats | null) {
-  if (a === b) return true;
-  if (!a || !b) return false;
-  return (
-    a.cpu.usagePercent === b.cpu.usagePercent &&
-    a.memory.percent === b.memory.percent &&
-    a.memory.usedBytes === b.memory.usedBytes &&
-    a.disk.usedBytes === b.disk.usedBytes &&
-    a.network.rxBytes === b.network.rxBytes &&
-    a.network.txBytes === b.network.txBytes &&
-    a.uptimeSeconds === b.uptimeSeconds &&
-    a.hostname === b.hostname
-  );
+const PAGE_LABELS: Record<Page, string> = {
+  overview: "Overview",
+  domains: "Websites & Domains",
+  databases: "Databases",
+  files: "File Manager",
+  ai: "AI Assistants",
+  email: "Email Accounts",
+  ssl: "SSL / TLS",
+  backups: "Backups",
+  apps: "App & Module Store",
+  software: "Software & PHP",
+  cron: "Cron Jobs",
+  logs: "Logs & Monitoring",
+  terminal: "Terminal",
+  cloudflare: "Cloudflare",
+  deploy: "Deploy & updates",
+  settings: "Settings",
+};
+
+function pageFromPath(pathname: string): Page {
+  const clean = pathname.replace(/\/+$/, "") || "/";
+  for (const [pageKey, routePath] of Object.entries(PAGE_PATHS) as [Page, string][]) {
+    if (routePath === clean) return pageKey;
+  }
+  return "overview";
 }
+
+const Ctx = createContext<PanelValue | null>(null);
 
 const defaultPrefs: Prefs = {
   refresh: true,
@@ -128,7 +155,6 @@ const defaultPrefs: Prefs = {
 
 export function PanelProvider({ children }: { children: ReactNode }) {
   const [loggedIn, setLoggedIn] = useState<boolean>(() => !!getToken());
-  const [mustChangePassword, setMustChangePassword] = useState(false);
   const [user, setUser] = useState<User>(() => {
     try {
       const saved = localStorage.getItem("horeki-user");
@@ -153,32 +179,35 @@ export function PanelProvider({ children }: { children: ReactNode }) {
     }
   }, [theme]);
 
-  const [page, setPage] = useState<Page>("overview");
+  const [page, setPage] = useState<Page>(() =>
+    typeof window !== "undefined" ? pageFromPath(window.location.pathname) : "overview"
+  );
   const [params, setParams] = useState<NavParams>({});
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [aiOpen, setAiOpen] = useState(false);
 
+  useEffect(() => {
+    const onPopState = (e: PopStateEvent) => {
+      const nextPage = pageFromPath(window.location.pathname);
+      setPage(nextPage);
+      setParams((e.state && typeof e.state === "object" && e.state.params) ? e.state.params : {});
+      setMobileNavOpen(false);
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, []);
+
+  useEffect(() => {
+    document.title = loggedIn ? `Horeki c-Panel — ${PAGE_LABELS[page]}` : "Horeki c-Panel — Sign In";
+  }, [loggedIn, page]);
+
   const [toasts, setToasts] = useState<Toast[]>([]);
   const toastSeq = useRef(0);
-  const toastTimers = useRef(new Set<number>());
-  useEffect(
-    () => () => {
-      for (const id of toastTimers.current) window.clearTimeout(id);
-      toastTimers.current.clear();
-    },
-    []
-  );
   const toast = useCallback((title: string, desc?: string, tone: Toast["tone"] = "ok") => {
     const id = `t${++toastSeq.current}`;
-    // Keep at most 4 on screen: a burst of failures (one per failed request) used
-    // to stack a toast per call, each with its own 4.2 s timer.
     setToasts((t) => [...t.slice(-3), { id, title, desc, tone }]);
-    const timer = window.setTimeout(() => {
-      toastTimers.current.delete(timer);
-      setToasts((t) => t.filter((x) => x.id !== id));
-    }, 4200);
-    toastTimers.current.add(timer);
+    setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), 4200);
   }, []);
   const dismissToast = useCallback((id: string) => setToasts((t) => t.filter((x) => x.id !== id)), []);
 
@@ -193,15 +222,15 @@ export function PanelProvider({ children }: { children: ReactNode }) {
   /* real backend auth */
   const login = useCallback(
     async (username: string, password: string, remember: boolean) => {
-      const data = await apiFetch<{ token: string; user: { username: string; email: string }; mustChangePassword?: boolean }>("/api/auth/login", {
+      const data = await apiFetch<{ token: string; user: { username: string; email: string } }>("/api/auth/login", {
         method: "POST",
         body: JSON.stringify({ username, password }),
       });
       setToken(data.token);
       setUser({ ...M.user, username: data.user.username, email: data.user.email, plan: "Self-Hosted Node" });
-      setMustChangePassword(data.mustChangePassword === true);
       setLoggedIn(true);
-      setPage("overview");
+      const nextPage = typeof window !== "undefined" ? pageFromPath(window.location.pathname) : "overview";
+      setPage(nextPage);
       setParams({});
       try {
         if (remember) localStorage.setItem("horeki-user", data.user.username);
@@ -213,18 +242,9 @@ export function PanelProvider({ children }: { children: ReactNode }) {
     [addActivity]
   );
 
-  const changePassword = useCallback(async (currentPassword: string, newPassword: string) => {
-    await apiFetch("/api/auth/change-password", {
-      method: "POST",
-      body: JSON.stringify({ currentPassword, newPassword }),
-    });
-    setMustChangePassword(false);
-  }, []);
-
   const logout = useCallback(() => {
     apiFetch("/api/auth/logout", { method: "POST" }).catch(() => {});
     setToken(null);
-    setMustChangePassword(false);
     try {
       localStorage.removeItem("horeki-user");
     } catch {
@@ -238,7 +258,11 @@ export function PanelProvider({ children }: { children: ReactNode }) {
     setPage(p);
     setParams(pr);
     setMobileNavOpen(false);
+    const targetPath = PAGE_PATHS[p] || "/";
     try {
+      if (window.location.pathname !== targetPath) {
+        window.history.pushState({ page: p, params: pr }, "", targetPath);
+      }
       window.scrollTo({ top: 0 });
     } catch {
       /* ignore */
@@ -246,7 +270,7 @@ export function PanelProvider({ children }: { children: ReactNode }) {
   }, []);
 
   /* real live server telemetry */
-  const [metrics, setMetrics] = useState<Metrics>(() => M.seedMetrics());
+  const [metrics, setMetrics] = useState<Metrics>({ cpu: [], mem: [], rx: [], tx: [], cores: [] }); // real samples only — filled by /api/stats, never seeded
   const [liveStats, setLiveStats] = useState<LiveSystemStats | null>(null);
   const [prefs, setPrefsState] = useState<Prefs>(defaultPrefs);
   const setPrefs = useCallback((patch: Partial<Prefs>) => setPrefsState((p) => ({ ...p, ...patch })), []);
@@ -254,38 +278,23 @@ export function PanelProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (!loggedIn || !prefs.refresh) return;
     let active = true;
-    let busy = false;
     const poll = async () => {
-      // A slow or unreachable API must not stack requests: with a 1 s interval
-      // and a 30 s DNS/TLS stall the old code queued 30 fetches and re-rendered
-      // every subscriber on each one. Skip a tick while one is still open.
-      if (busy) return;
-      if (typeof document !== "undefined" && document.hidden) return;
-      busy = true;
       try {
-        const s = await apiFetch<LiveSystemStats>("/api/stats", { timeoutMs: 10_000 });
+        const s = await apiFetch<LiveSystemStats>("/api/stats");
         if (!active) return;
-        // Every subscriber (the whole dashboard) re-renders when these change.
-        // Only publish when something actually differs, so a poll that returns
-        // the same snapshot — or the same idle CPU — costs zero renders.
-        setLiveStats((prev) => (sameStats(prev, s) ? prev : s));
-        setMetrics((m) => {
-          const cpu = [...m.cpu.slice(1), s.cpu.usagePercent];
-          const mem = [...m.mem.slice(1), s.memory.percent];
-          if (m.cpu[m.cpu.length - 1] === s.cpu.usagePercent && m.mem[m.mem.length - 1] === s.memory.percent) return m;
-          return {
-            ...m,
-            cpu,
-            mem,
-            cores: Array.from({ length: Math.min(s.cpu.cores, 16) }, (_, idx) =>
-              Math.min(100, Math.max(1, Math.round(s.cpu.usagePercent + ((idx % 3) - 1) * 4)))
-            ),
-          };
-        });
+        setLiveStats(s);
+        setMetrics((m) => ({
+          ...m,
+          cpu: [...m.cpu.slice(-39), s.cpu.usagePercent],
+          mem: [...m.mem.slice(-39), s.memory.percent],
+          // real net rates (Mbps) when the collector has two samples; otherwise keep history
+          rx: s.network.rxBps !== null && s.network.rxBps !== undefined ? [...m.rx.slice(-39), (s.network.rxBps * 8) / 1e6] : m.rx,
+          tx: s.network.txBps !== null && s.network.txBps !== undefined ? [...m.tx.slice(-39), (s.network.txBps * 8) / 1e6] : m.tx,
+          // real per-core utilization from /proc/stat deltas — never derived jitter
+          cores: s.cpu.perCore && s.cpu.perCore.length ? s.cpu.perCore.map((v) => v ?? 0) : m.cores,
+        }));
       } catch {
         if (!getToken() && active) setLoggedIn(false);
-      } finally {
-        busy = false;
       }
     };
     poll();
@@ -300,18 +309,11 @@ export function PanelProvider({ children }: { children: ReactNode }) {
   const [domains, setDomains] = useState<Domain[]>([]);
   const [emails, setEmails] = useState<EmailAccount[]>([]);
 
-  // Depend on the two IP *strings*, not on liveStats. The stats poll hands back a
-  // fresh object every 2 s, and the old deps (`liveStats?.ips?.publicIpv4`) looked
-  // stable but the effect still re-ran whenever that object identity was part of
-  // the render — worst case two full dataset reads per poll, forever.
-  const publicIp = liveStats?.ips?.publicIpv4 ?? "";
-  const localIp = liveStats?.ips?.localIpv4 ?? "";
-
   useEffect(() => {
     if (!loggedIn) return;
-    const realIp = publicIp || localIp || "127.0.0.1";
+    const realIp = liveStats?.ips?.publicIpv4 || liveStats?.ips?.localIpv4 || "127.0.0.1";
 
-    apiFetch<{ domains: Array<{ id: string; domain: string; root: string; phpVersion: string; ssl: boolean; status: string; createdAt: string }> }>("/api/domains", { timeoutMs: 15_000 })
+    apiFetch<{ domains: Array<{ id: string; domain: string; root: string; phpVersion: string; ssl: boolean; status: string; createdAt: string }> }>("/api/domains")
       .then((res) => {
         setDomains(
           res.domains.map((d) => ({
@@ -335,10 +337,10 @@ export function PanelProvider({ children }: { children: ReactNode }) {
       })
       .catch(() => {});
 
-    apiFetch<{ emails: EmailAccount[] }>("/api/mail", { timeoutMs: 15_000 })
+    apiFetch<{ emails: EmailAccount[] }>("/api/mail")
       .then((res) => setEmails(res.emails || []))
       .catch(() => {});
-  }, [loggedIn, publicIp, localIp]);
+  }, [loggedIn, liveStats?.ips?.publicIpv4, liveStats?.ips?.localIpv4]);
 
   const addDomain = useCallback(
     (input: NewDomain) => {
@@ -480,7 +482,7 @@ export function PanelProvider({ children }: { children: ReactNode }) {
 
   const value = useMemo<PanelValue>(
     () => ({
-      loggedIn, mustChangePassword, login, changePassword, logout, user, setUser, theme, setTheme: setThemeState, page, params, navigate,
+      loggedIn, login, logout, user, setUser, theme, setTheme: setThemeState, page, params, navigate,
       sidebarCollapsed, setSidebarCollapsed, mobileNavOpen, setMobileNavOpen, metrics, liveStats,
       domains, addDomain, updateDomain, deleteDomain, certs, addCert, updateCert, deleteCert,
       dbs, addDb, updateDb, deleteDb, assistants, attachAssistant, updateAssistant, detachAssistant,
@@ -489,7 +491,7 @@ export function PanelProvider({ children }: { children: ReactNode }) {
       toasts, toast, dismissToast, aiOpen, setAiOpen, prefs, setPrefs,
     }),
     [
-      loggedIn, mustChangePassword, login, changePassword, logout, user, theme, page, params, navigate, sidebarCollapsed, mobileNavOpen, metrics, liveStats,
+      loggedIn, login, logout, user, theme, page, params, navigate, sidebarCollapsed, mobileNavOpen, metrics, liveStats,
       domains, addDomain, updateDomain, deleteDomain, certs, addCert, updateCert, deleteCert,
       dbs, addDb, updateDb, deleteDb, assistants, attachAssistant, updateAssistant, detachAssistant,
       emails, addEmail, updateEmail, deleteEmail, crons, addCron, updateCron, deleteCron,

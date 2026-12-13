@@ -1,18 +1,20 @@
 import { Component, type ReactNode } from "react";
 import { PanelProvider, usePanel } from "./store";
-import { ChangePasswordGate, Login } from "./pages/Login";
+import { Login } from "./pages/Login";
 import { Shell } from "./pages/Shell";
 import { Overview } from "./pages/Overview";
 import { Domains } from "./pages/Domains";
 import { SSL } from "./pages/SSL";
-import { CloudflarePage } from "./pages/Cloudflare";
 import { Databases } from "./pages/Databases";
 import { AIPage } from "./pages/AI";
 import { Files } from "./pages/Files";
 import { DeployPage } from "./pages/Deploy";
-import { BackupsPage, CommunityInstallerPage, CronPage, EmailPage, LogsPage, SettingsPage, SoftwarePage } from "./pages/Extras";
+import { BackupsPage, CronPage, EmailPage, SettingsPage, SoftwarePage } from "./pages/Extras";
+import { LogsPage } from "./pages/Monitoring";
+import { CloudflarePage } from "./pages/Cloudflare";
+import { TerminalPage } from "./pages/Terminal";
+import { AppsPage } from "./pages/Apps";
 import { AIChatDrawer } from "./components/ai";
-import { WebTerminal } from "./components/WebTerminal";
 import { Button, Logo, ToneIcon } from "./components/ui";
 
 class ErrorBoundary extends Component<{ children: ReactNode; full?: boolean }, { error: Error | null }> {
@@ -72,8 +74,6 @@ function Toasts() {
 function Root() {
   const p = usePanel();
   if (!p.loggedIn) return <Login />;
-  // Fresh install: the seed password must be replaced before anything else.
-  if (p.mustChangePassword) return <ChangePasswordGate />;
   let page: ReactNode;
   switch (p.page) {
     case "domains":
@@ -104,12 +104,13 @@ function Root() {
       page = <CronPage />;
       break;
     case "logs":
-      page = (
-        <div className="space-y-6">
-          <WebTerminal />
-          <LogsPage />
-        </div>
-      );
+      page = <LogsPage />;
+      break;
+    case "terminal":
+      page = <TerminalPage />;
+      break;
+    case "cloudflare":
+      page = <CloudflarePage />;
       break;
     case "settings":
       page = <SettingsPage />;
@@ -117,11 +118,8 @@ function Root() {
     case "deploy":
       page = <DeployPage />;
       break;
-    case "cloudflare":
-      page = <CloudflarePage />;
-      break;
-    case "community":
-      page = <CommunityInstallerPage />;
+    case "apps":
+      page = <AppsPage />;
       break;
     default:
       page = <Overview />;
