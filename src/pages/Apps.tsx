@@ -126,7 +126,7 @@ function StoreTab({ onInstalled }: { onInstalled: () => void }) {
       .then((d) => setItems(d.items || []))
       .catch((err: any) => p.toast("Catalog error", err?.message || "Failed to load catalog", "bad"))
       .finally(() => setLoading(false));
-  }, []);
+  }, [p]);
 
   const categories = ["All", "Web Server", "Runtime", "Database", "DevOps", "AI & Automation", "App Projects", "Security", "Tools"];
   const filtered = useMemo(

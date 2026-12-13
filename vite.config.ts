@@ -14,29 +14,5 @@ export default defineConfig(({ mode }) => {
     plugins: [react(), tailwindcss()],
     envPrefix: ['VITE_', 'NEXT_PUBLIC_'],
     define: processEnvDefines,
-    build: {
-      target: 'es2020',
-      minify: 'esbuild',
-      cssMinify: true,
-      sourcemap: false,
-      reportCompressedSize: true,
-      chunkSizeWarningLimit: 600,
-      rollupOptions: {
-        output: {
-          manualChunks(id) {
-            if (id.includes('node_modules/react') || id.includes('node_modules/react-dom')) {
-              return 'vendor-react'
-            }
-            if (id.includes('node_modules/lucide-react')) {
-              return 'vendor-icons'
-            }
-          },
-        },
-      },
-    },
-    esbuild: {
-      drop: ['debugger'],
-      legalComments: 'none',
-    },
   }
 })

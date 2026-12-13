@@ -60,7 +60,7 @@ function verifyPassword(password, storedHash) {
 
 function loadState() {
   if (!fs.existsSync(STATE_FILE)) {
-    const initialPassword = process.env.HOREKI_ADMIN_PASSWORD || 'horeki1234';
+    const initialPassword = process.env.HOREKI_INITIAL_PASSWORD || process.env.HOREKI_ADMIN_PASSWORD || 'horeki1234';
     const initial = {
       admin: {
         username: 'admin',
@@ -131,6 +131,7 @@ if (resetArgIdx !== -1) {
 
 const app = express();
 app.disable('x-powered-by');
+app.set('trust proxy', 1); // Real client IP behind Nginx reverse proxy for rate limiting
 
 // --- Security Headers Middleware ---
 app.use((_req, res, next) => {
@@ -155,12 +156,14 @@ const configuredOrigins = new Set(
 app.use((req, res, next) => {
   const origin = req.headers.origin;
   if (origin) {
-    const host = req.headers.host || '';
-    const sameOriginHttp = host ? `http://${host}` : '';
-    const sameOriginHttps = host ? `https://${host}` : '';
-    const allowed =
-      configuredOrigins.has(origin) ||
-      (host && (origin === sameOriginHttp || origin === sameOriginHttps));
+    const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+    let originHostMatches = false;
+    try {
+      if (host && new URL(origin).host === host) originHostMatches = true;
+    } catch {
+      originHostMatches = false;
+    }
+    const allowed = configuredOrigins.has(origin) || originHostMatches;
 
     if (!allowed) {
       if (req.method === 'OPTIONS') return res.status(403).end();
@@ -175,7 +178,8 @@ app.use((req, res, next) => {
   next();
 });
 
-// --- Tightened JSON Body Limits (2MB default, 50MB only for /api/files/upload) ---
+// DO NOT REMOVE — login & API routes depend on express.json() body parsing
+// Tightened JSON Body Limits (2MB default, 50MB only for /api/files/upload)
 const defaultJsonParser = express.json({ limit: '2mb' });
 const uploadJsonParser = express.json({ limit: '50mb' });
 app.use((req, res, next) => {
@@ -1091,9 +1095,18 @@ app.post('/api/domains', requireAuth, (req, res) => {
       fs.writeFileSync(indexFile, `<h1>${cleanDomain} is live on Horeki c-Panel!</h1><p>Root: ${webRoot}</p>`);
     }
 
+    const phpClean = String(phpVersion || '8.3').trim();
+    const usePhp = phpClean.toLowerCase() !== 'none' && /^\d+\.\d+$/.test(phpClean);
+    const phpSockVer = usePhp
+      ? (fs.existsSync(`/run/php/php${phpClean}-fpm.sock`) ? phpClean : detectInstalledPhpVersion())
+      : null;
+    const phpBlock = usePhp
+      ? `    location ~ \\.php$ {\n        include fastcgi_params;\n        fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;\n        fastcgi_pass unix:/run/php/php${phpSockVer}-fpm.sock;\n    }\n`
+      : `    location ~ \\.php$ {\n        return 404;\n    }\n`;
+
     const vhost = portNum
       ? `server {\n    listen 80;\n    server_name ${cleanDomain} www.${cleanDomain};\n    location / {\n        proxy_pass http://127.0.0.1:${portNum};\n        proxy_set_header Host $host;\n        proxy_set_header X-Real-IP $remote_addr;\n    }\n}\n`
-      : `server {\n    listen 80;\n    server_name ${cleanDomain} www.${cleanDomain};\n    root ${webRoot};\n    index index.html index.php;\n    location / {\n        try_files $uri $uri/ /index.html;\n    }\n}\n`;
+      : `server {\n    listen 80;\n    server_name ${cleanDomain} www.${cleanDomain};\n    root ${webRoot};\n    index ${usePhp ? 'index.php index.html' : 'index.html'};\n    location / {\n        try_files $uri $uri/ ${usePhp ? '/index.php?$query_string' : '/index.html'};\n    }\n${phpBlock}}\n`;
 
     fs.writeFileSync(tmpAvail, vhost, 'utf8');
     fs.renameSync(tmpAvail, nginxAvail);

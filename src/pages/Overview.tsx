@@ -45,7 +45,7 @@ export function Overview() {
   const rxMB = live ? (live.network.rxBytes / (1024 * 1024)).toFixed(1) : "0.0";
   const txMB = live ? (live.network.txBytes / (1024 * 1024)).toFixed(1) : "0.0";
 
-  const hostname = live?.hostname || "horaki";
+  const hostname = live?.hostname || "—";
   const cpuModel = live?.cpu.model || "Detecting CPU...";
   const cpuCores = live?.cpu.cores || 1;
   const loadAvgStr = live?.cpu.loadAvg ? live.cpu.loadAvg.join(" · ") : "0.00 · 0.00 · 0.00";
