@@ -223,6 +223,7 @@ export function LogsPage() {
   const headerActions = (
     <>
       <Select
+        ariaLabel="Metrics sampling interval"
         h="sm" value={String(intervalMs)} onChange={(v) => setIntervalMs(Number(v))}
         options={[{ value: "1000", label: "1s sample" }, { value: "2000", label: "2s sample" }, { value: "5000", label: "5s sample" }]}
         className="w-32"
@@ -399,7 +400,7 @@ export function LogsPage() {
             <div className="anim-fade-in">
               <CardHeader title="Disk · SSD / NVMe" subtitle="Per-mount capacity + real I/O rates from /proc/diskstats deltas" icon={HardDrive}
                 actions={metrics.disks.length > 1 ? (
-                  <Select h="sm" value={disk ? diskKey(disk) : ""} onChange={setDiskSel} className="w-52"
+                  <Select ariaLabel="Select disk mount" h="sm" value={disk ? diskKey(disk) : ""} onChange={setDiskSel} className="w-52"
                     options={metrics.disks.map((d) => ({ value: diskKey(d), label: `${d.mount} · ${d.driveType}` }))} />
                 ) : undefined} />
               {metrics.disks.length === 0 ? (
@@ -452,7 +453,7 @@ export function LogsPage() {
           {view === "network" && metrics && (
             <div className="anim-fade-in">
               <CardHeader title="Network" subtitle={selIface ? `${selIface.name} · ${selIface.operState ?? ""} · total RX ${fmtBytes(selIface.rxBytes)} / TX ${fmtBytes(selIface.txBytes)}` : "—"} icon={Network}
-                actions={<Select h="sm" value={ifaceSel || metrics.network.selectedInterface || ""} onChange={(v) => { setIfaceSel(v === metrics.network.selectedInterface ? "" : v); setHist(emptyHist()); }} className="w-44"
+                actions={<Select ariaLabel="Select network interface" h="sm" value={ifaceSel || metrics.network.selectedInterface || ""} onChange={(v) => { setIfaceSel(v === metrics.network.selectedInterface ? "" : v); setHist(emptyHist()); }} className="w-44"
                   options={metrics.network.interfaces.map((i) => ({ value: i.name, label: i.name }))} />} />
               <div className="px-3 pb-2">
                 <LineChart labels={labels} height={200} unit={netScale.unit} series={[
@@ -535,12 +536,12 @@ export function LogsPage() {
             ]} value={logSource} onChange={(v) => setLogSource(v as LogSource)} />
           <div className="xl:ml-auto flex flex-wrap items-center gap-2">
             {sources && sources.sources[logSource].files.length > 1 && (
-              <Select h="sm" value={vhost} onChange={setVhost} className="w-52"
+              <Select ariaLabel="Select log file" h="sm" value={vhost} onChange={setVhost} className="w-52"
                 options={[{ value: "", label: `Default file (${sources.sources[logSource].files[0]?.name ?? ""})` }, ...sources.sources[logSource].files.map((f) => ({ value: (f.name || f.path.split("/").pop() || f.path).replace(/\.log$/, ""), label: f.name || f.path }))]} />
             )}
-            <Select h="sm" value={level} onChange={(v) => setLevel(v as LogLevel)} className="w-36"
+            <Select ariaLabel="Filter log severity" h="sm" value={level} onChange={(v) => setLevel(v as LogLevel)} className="w-36"
               options={[{ value: "all", label: "All severities" }, { value: "error", label: "Errors only" }, { value: "warn", label: "Warnings+" }, { value: "info", label: "Info" }]} />
-            <Select h="sm" value={statusClass} onChange={setStatusClass} className="w-32"
+            <Select ariaLabel="Filter HTTP status class" h="sm" value={statusClass} onChange={setStatusClass} className="w-32"
               options={[{ value: "", label: "All status" }, { value: "2xx", label: "2xx" }, { value: "3xx", label: "3xx" }, { value: "4xx", label: "4xx" }, { value: "5xx", label: "5xx" }]} />
             <Input icon={Search} placeholder="Search real log lines…" value={query} onChange={(e) => setQuery(e.target.value)} className="h-9 w-56" />
             <Button size="sm" variant="outline" icon={logsPaused ? Play : Pause} onClick={() => setLogsPaused((v) => !v)}>{logsPaused ? "Resume tail" : "Pause tail"}</Button>

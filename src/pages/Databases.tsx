@@ -57,27 +57,30 @@ export function Databases() {
       <PageHeader
         eyebrow="Workspace"
         title="Databases"
-        subtitle="MySQL, MariaDB and PostgreSQL side by side — with users, privileges, remote access and a built-in query console."
+        subtitle="MySQL, MariaDB and PostgreSQL management preview. Automated database provisioning and SQL console backend are not yet configured."
         actions={
-          <Button icon={Plus} onClick={() => setCreate(true)}>
-            Create database
-          </Button>
+          <div className="flex items-center gap-2">
+            <Badge tone="warn">Preview / Not Configured</Badge>
+            <Button icon={Plus} onClick={() => setCreate(true)}>
+              Add draft database
+            </Button>
+          </div>
         }
       />
 
       <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-        <Stat label="Databases" value={p.dbs.length} sub={`${running} running · ${p.dbs.length - running} stopped`} icon={DbIcon} tone="accent" className="anim-fade-up" />
-        <Stat label="Total data" value={fmtMB(totalSize)} sub={`${fmtMB(totalSize * 0.62)} in indexes`} icon={Server} tone="info" className="anim-fade-up" style={{ animationDelay: "60ms" }} />
-        <Stat label="Users" value={totalUsers} sub="with granular privileges" icon={Users} tone="ok" className="anim-fade-up" style={{ animationDelay: "120ms" }} />
-        <Stat label="Connections" value={12 + running * 3} sub="live right now" icon={Braces} tone="accent" className="anim-fade-up" style={{ animationDelay: "180ms" }} />
+        <Stat label="Draft Databases" value={p.dbs.length} sub={`${running} marked running`} icon={DbIcon} tone="accent" className="anim-fade-up" />
+        <Stat label="Tracked size" value={fmtMB(totalSize)} sub="client-side preview state" icon={Server} tone="info" className="anim-fade-up" style={{ animationDelay: "60ms" }} />
+        <Stat label="Users" value={totalUsers} sub="configured in preview" icon={Users} tone="ok" className="anim-fade-up" style={{ animationDelay: "120ms" }} />
+        <Stat label="DB Engine Probe" value="Not configured" sub="Use App Store for daemon status" icon={Braces} tone="neutral" className="anim-fade-up" style={{ animationDelay: "180ms" }} />
       </div>
 
       <Card className="anim-fade-up" style={{ animationDelay: "120ms" }}>
         <div className="flex flex-col gap-3 md:flex-row md:items-center px-4 pt-4 pb-3">
           <Input icon={Search} placeholder="Search databases…" value={q} onChange={(e) => setQ(e.target.value)} className="md:w-64" />
           <Tabs tabs={KIND_FILTERS.map((f) => ({ id: f.id, label: f.label, count: f.id === "all" ? p.dbs.length : p.dbs.filter((d) => d.kind === f.id).length }))} value={kind} onChange={setKind} className="md:ml-2" />
-          <Button variant="outline" size="sm" className="md:ml-auto" onClick={() => p.toast("phpMyAdmin", "Opens at /pma inside the panel in production", "info")}>
-            Open phpMyAdmin
+          <Button variant="outline" size="sm" className="md:ml-auto" disabled title="phpMyAdmin integration not configured">
+            phpMyAdmin (Not Configured)
           </Button>
         </div>
         <div className="overflow-x-auto">
@@ -187,8 +190,8 @@ export function Databases() {
           setDel(null);
         }}
         title={`Drop ${del?.name ?? "database"}?`}
-        description={`All ${del?.tables.length ?? 0} tables and ${fmtMB(del?.size ?? 0)} of data are permanently deleted. A final backup is pushed to S3 first.`}
-        confirmLabel="Drop database"
+        description="Removes this draft database entry from panel UI state (server database daemons are not modified)."
+        confirmLabel="Remove draft"
       />
     </div>
   );

@@ -28,17 +28,10 @@ export function SSL() {
   const coverage = p.domains.length ? Math.round((p.domains.filter((d) => d.ssl).length / p.domains.length) * 100) : 0;
 
   const renew = (c: Cert) => {
-    setRenewing(c.id);
-    setTimeout(() => {
-      p.updateCert(c.id, { status: "active", issuedDaysAgo: 0 });
-      p.addActivity(`SSL certificate for ${c.domain} renewed`, "ok");
-      p.toast(`SSL renewed for ${c.domain}`, "New certificate valid for 90 days", "ok");
-      setRenewing(null);
-    }, 2400);
+    p.toast("ACME renewal not configured", `Certbot/ACME automation for ${c.domain} is not wired on this endpoint yet`, "warn");
   };
   const runAudit = () => {
-    setAudit({ running: true, result: null });
-    setTimeout(() => setAudit({ running: false, result: { grade: "A+", score: 100, parts: [{ label: "Certificate", score: 100 }, { label: "Protocol support", score: 100 }, { label: "Key exchange", score: 90 }, { label: "Cipher strength", score: 90 }] } }), 2300);
+    p.toast("SSL audit not configured", "Live TLS probe backend is not configured yet", "info");
   };
 
   return (
@@ -46,11 +39,14 @@ export function SSL() {
       <PageHeader
         eyebrow="Security"
         title="SSL / TLS"
-        subtitle="Free Let's Encrypt certificates with automatic renewal, plus a server-wide TLS policy that applies to every vhost."
+        subtitle="Certificate & TLS policy preview. Automated Certbot / Let's Encrypt ACME issuance and live TLS probing are not yet configured."
         actions={
-          <Button icon={ShieldCheck} onClick={() => setIssue({ open: true })}>
-            Issue certificate
-          </Button>
+          <div className="flex items-center gap-2">
+            <Badge tone="warn">Preview / Not Configured</Badge>
+            <Button icon={ShieldCheck} onClick={() => setIssue({ open: true })}>
+              Certificate wizard (Preview)
+            </Button>
+          </div>
         }
       />
 
@@ -102,7 +98,7 @@ export function SSL() {
                         </div>
                       </Td>
                       <Td>
-                        <Toggle size="sm" checked={c.autoRenew} onChange={(v) => p.updateCert(c.id, { autoRenew: v })} />
+                        <Toggle aria-label={`Auto-renew ${c.domain}`} size="sm" checked={c.autoRenew} onChange={(v) => p.updateCert(c.id, { autoRenew: v })} />
                       </Td>
                       <Td>
                         <Badge tone={certTone(c.status)} dot pulse={c.status === "issuing"}>
@@ -130,16 +126,16 @@ export function SSL() {
         </Card>
 
         <Card className="anim-fade-up" style={{ animationDelay: "80ms" }}>
-          <CardHeader title="TLS policy" subtitle="Applied server-wide via nginx.conf" icon={KeyRound} />
+          <CardHeader title="TLS policy" subtitle="Preview only — not written to nginx.conf" icon={KeyRound} actions={<Badge tone="warn">Preview</Badge>} />
           <div className="px-5 pb-5 space-y-4">
             <div className="grid grid-cols-2 gap-3">
               <label className="block">
                 <span className="mb-1.5 block text-xs font-medium text-fg-2">Minimum TLS</span>
-                <Select value={policy.minTls} onChange={(v) => setPolicy({ ...policy, minTls: v })} options={[{ value: "1.2", label: "TLS 1.2" }, { value: "1.3", label: "TLS 1.3 only" }]} />
+                <Select ariaLabel="Minimum TLS version" value={policy.minTls} onChange={(v) => setPolicy({ ...policy, minTls: v })} options={[{ value: "1.2", label: "TLS 1.2" }, { value: "1.3", label: "TLS 1.3 only" }]} />
               </label>
               <label className="block">
                 <span className="mb-1.5 block text-xs font-medium text-fg-2">Cipher suite</span>
-                <Select value={policy.ciphers} onChange={(v) => setPolicy({ ...policy, ciphers: v })} options={[{ value: "modern", label: "Modern" }, { value: "intermediate", label: "Intermediate" }, { value: "old", label: "Old clients" }]} />
+                <Select ariaLabel="Cipher suite profile" value={policy.ciphers} onChange={(v) => setPolicy({ ...policy, ciphers: v })} options={[{ value: "modern", label: "Modern" }, { value: "intermediate", label: "Intermediate" }, { value: "old", label: "Old clients" }]} />
               </label>
             </div>
             <div className="rounded-xl border border-line bg-field divide-y divide-line">
@@ -148,39 +144,21 @@ export function SSL() {
               <Toggle size="sm" checked={policy.preload} onChange={(v) => setPolicy({ ...policy, preload: v })} label="HSTS preload list" className="px-3" />
               <Toggle size="sm" checked={policy.tickets} onChange={(v) => setPolicy({ ...policy, tickets: v })} label="Session tickets" className="px-3" />
             </div>
-            <Button variant="outline" className="w-full" icon={Check} onClick={() => p.toast("TLS policy applied", "nginx reloaded · all vhosts updated", "ok")}>
-              Save & reload nginx
+            <Button variant="outline" className="w-full" icon={Check} disabled title="TLS policy writer not configured">
+              Apply TLS policy (Not Configured)
             </Button>
 
             <div className="border-t border-line pt-4">
               <div className="flex items-center justify-between">
                 <p className="text-sm font-medium text-fg">SSL audit</p>
-                <Button size="sm" icon={ScanSearch} loading={audit.running} onClick={runAudit}>
-                  Run audit
+                <Button size="sm" icon={ScanSearch} disabled onClick={runAudit}>
+                  Not Configured
                 </Button>
               </div>
-              {audit.result ? (
-                <div className="mt-3 rounded-xl border border-ok/30 bg-ok/8 p-3 anim-fade-in">
-                  <div className="flex items-center gap-3">
-                    <span className="text-2xl font-semibold text-ok tabular">{audit.result.grade}</span>
-                    <div className="flex-1">
-                      {audit.result.parts.map((pt) => (
-                        <div key={pt.label} className="flex items-center gap-2 text-[11px] text-fg-2">
-                          <span className="w-24 shrink-0">{pt.label}</span>
-                          <Progress value={pt.score} tone="ok" size="sm" />
-                          <span className="w-8 text-right tabular text-fg">{pt.score}</span>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                </div>
-              ) : (
-                <p className="mt-2 text-[11px] text-fg-3">Checks certificate chain, protocols, ciphers and key exchange on every HTTPS vhost (sslabs-style).</p>
-              )}
+              <p className="mt-2 text-[11px] text-fg-3">Live TLS grade & cipher audit is not configured on this node.</p>
             </div>
             <div className="rounded-xl border border-line bg-field px-3 py-1">
-              <KV k="ACME account" v="horeki-admin · active" />
-              <KV k="Rate limit" v="3 of 50 orders this week" />
+              <KV k="ACME client" v="Not configured" />
               <KV k="Renew hook" v="systemctl reload nginx" mono />
             </div>
           </div>

@@ -232,10 +232,10 @@ export function PasswordInput({ value, onChange, placeholder, className, autoCom
   );
 }
 
-export function Select({ value, onChange, options, className, h }: { value: string; onChange: (v: string) => void; options: { value: string; label: string }[]; className?: string; h?: "sm" | "md" }) {
+export function Select({ value, onChange, options, className, h, ariaLabel }: { value: string; onChange: (v: string) => void; options: { value: string; label: string }[]; className?: string; h?: "sm" | "md"; ariaLabel?: string }) {
   return (
     <div className={cn("relative", className)}>
-      <select value={value} onChange={(e) => onChange(e.target.value)} className={cn(fieldCls, "appearance-none pr-9 cursor-pointer", h === "sm" && "h-8 text-xs")}>
+      <select aria-label={ariaLabel} value={value} onChange={(e) => onChange(e.target.value)} className={cn(fieldCls, "appearance-none pr-9 cursor-pointer", h === "sm" && "h-8 text-xs")}>
         {options.map((o) => (
           <option key={o.value} value={o.value}>
             {o.label}
@@ -358,13 +358,14 @@ function useOverlay(open: boolean, onClose: () => void) {
 }
 
 export function Modal({ open, onClose, title, description, children, footer, size = "md", icon: Icon }: { open: boolean; onClose: () => void; title: ReactNode; description?: ReactNode; children: ReactNode; footer?: ReactNode; size?: "sm" | "md" | "lg" | "xl"; icon?: IconType }) {
+  const titleId = useId();
   useOverlay(open, onClose);
   if (!open) return null;
   const sizes = { sm: "max-w-md", md: "max-w-lg", lg: "max-w-2xl", xl: "max-w-4xl" };
   return (
     <div className="fixed inset-0 z-[90] flex items-end sm:items-center justify-center p-0 sm:p-6">
       <div className="absolute inset-0 bg-black/55 backdrop-blur-sm anim-fade-in" onClick={onClose} />
-      <div role="dialog" className={cn("relative w-full glass-2 rounded-t-3xl sm:rounded-2xl anim-scale-in flex flex-col max-h-[92vh]", sizes[size])}>
+      <div role="dialog" aria-modal="true" aria-labelledby={titleId} className={cn("relative w-full glass-2 rounded-t-3xl sm:rounded-2xl anim-scale-in flex flex-col max-h-[92vh]", sizes[size])}>
         <div className="flex items-start justify-between gap-4 px-6 pt-5 pb-3 border-b border-line">
           <div className="flex items-start gap-3 min-w-0">
             {Icon && (
@@ -373,7 +374,7 @@ export function Modal({ open, onClose, title, description, children, footer, siz
               </span>
             )}
             <div className="min-w-0">
-              <h2 className="text-base font-semibold text-fg">{title}</h2>
+              <h2 id={titleId} className="text-base font-semibold text-fg">{title}</h2>
               {description && <p className="text-xs text-fg-3 mt-0.5">{description}</p>}
             </div>
           </div>
@@ -413,15 +414,16 @@ export function ConfirmModal({ open, onClose, onConfirm, title, description, con
 }
 
 export function Drawer({ open, onClose, title, subtitle, children, width = "max-w-2xl", footer, headerExtra }: { open: boolean; onClose: () => void; title: ReactNode; subtitle?: ReactNode; children: ReactNode; width?: string; footer?: ReactNode; headerExtra?: ReactNode }) {
+  const titleId = useId();
   useOverlay(open, onClose);
   if (!open) return null;
   return (
     <div className="fixed inset-0 z-[85]">
       <div className="absolute inset-0 bg-black/45 backdrop-blur-[2px] anim-fade-in" onClick={onClose} />
-      <aside className={cn("absolute right-0 top-0 h-full w-full glass-2 border-l border-line-2 anim-slide-right flex flex-col", width)}>
+      <aside role="dialog" aria-modal="true" aria-labelledby={titleId} className={cn("absolute right-0 top-0 h-full w-full glass-2 border-l border-line-2 anim-slide-right flex flex-col", width)}>
         <div className="flex items-start justify-between gap-4 px-6 pt-5 pb-4 border-b border-line">
           <div className="min-w-0">
-            <h2 className="text-base font-semibold text-fg truncate">{title}</h2>
+            <h2 id={titleId} className="text-base font-semibold text-fg truncate">{title}</h2>
             {subtitle && <p className="text-xs text-fg-3 mt-0.5">{subtitle}</p>}
           </div>
           <div className="flex items-center gap-2 shrink-0">

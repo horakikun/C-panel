@@ -94,6 +94,52 @@ export interface PanelValue {
   setPrefs: (patch: Partial<Prefs>) => void;
 }
 
+const PAGE_PATHS: Record<Page, string> = {
+  overview: "/",
+  domains: "/domains",
+  databases: "/databases",
+  files: "/files",
+  ai: "/ai",
+  email: "/email",
+  ssl: "/ssl",
+  backups: "/backups",
+  apps: "/apps",
+  software: "/software",
+  cron: "/cron",
+  logs: "/logs",
+  terminal: "/terminal",
+  cloudflare: "/cloudflare",
+  deploy: "/deploy",
+  settings: "/settings",
+};
+
+const PAGE_LABELS: Record<Page, string> = {
+  overview: "Overview",
+  domains: "Websites & Domains",
+  databases: "Databases",
+  files: "File Manager",
+  ai: "AI Assistants",
+  email: "Email Accounts",
+  ssl: "SSL / TLS",
+  backups: "Backups",
+  apps: "App & Module Store",
+  software: "Software & PHP",
+  cron: "Cron Jobs",
+  logs: "Logs & Monitoring",
+  terminal: "Terminal",
+  cloudflare: "Cloudflare",
+  deploy: "Deploy & updates",
+  settings: "Settings",
+};
+
+function pageFromPath(pathname: string): Page {
+  const clean = pathname.replace(/\/+$/, "") || "/";
+  for (const [pageKey, routePath] of Object.entries(PAGE_PATHS) as [Page, string][]) {
+    if (routePath === clean) return pageKey;
+  }
+  return "overview";
+}
+
 const Ctx = createContext<PanelValue | null>(null);
 
 const defaultPrefs: Prefs = {
@@ -133,11 +179,28 @@ export function PanelProvider({ children }: { children: ReactNode }) {
     }
   }, [theme]);
 
-  const [page, setPage] = useState<Page>("overview");
+  const [page, setPage] = useState<Page>(() =>
+    typeof window !== "undefined" ? pageFromPath(window.location.pathname) : "overview"
+  );
   const [params, setParams] = useState<NavParams>({});
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [aiOpen, setAiOpen] = useState(false);
+
+  useEffect(() => {
+    const onPopState = (e: PopStateEvent) => {
+      const nextPage = pageFromPath(window.location.pathname);
+      setPage(nextPage);
+      setParams((e.state && typeof e.state === "object" && e.state.params) ? e.state.params : {});
+      setMobileNavOpen(false);
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, []);
+
+  useEffect(() => {
+    document.title = loggedIn ? `Horeki c-Panel — ${PAGE_LABELS[page]}` : "Horeki c-Panel — Sign In";
+  }, [loggedIn, page]);
 
   const [toasts, setToasts] = useState<Toast[]>([]);
   const toastSeq = useRef(0);
@@ -166,7 +229,8 @@ export function PanelProvider({ children }: { children: ReactNode }) {
       setToken(data.token);
       setUser({ ...M.user, username: data.user.username, email: data.user.email, plan: "Self-Hosted Node" });
       setLoggedIn(true);
-      setPage("overview");
+      const nextPage = typeof window !== "undefined" ? pageFromPath(window.location.pathname) : "overview";
+      setPage(nextPage);
       setParams({});
       try {
         if (remember) localStorage.setItem("horeki-user", data.user.username);
@@ -194,7 +258,11 @@ export function PanelProvider({ children }: { children: ReactNode }) {
     setPage(p);
     setParams(pr);
     setMobileNavOpen(false);
+    const targetPath = PAGE_PATHS[p] || "/";
     try {
+      if (window.location.pathname !== targetPath) {
+        window.history.pushState({ page: p, params: pr }, "", targetPath);
+      }
       window.scrollTo({ top: 0 });
     } catch {
       /* ignore */

@@ -31,7 +31,7 @@ export const PAGE_META: Record<Page, { label: string; icon: IconType; hint: stri
 const NAV: { section: string; items: Page[] }[] = [
   { section: "Workspace", items: ["overview", "domains", "databases", "files", "ai", "email"] },
   { section: "Security", items: ["ssl", "backups"] },
-  { section: "Server", items: ["apps", "software", "cron", "logs", "terminal", "deploy", "settings"] },
+  { section: "Server", items: ["apps", "software", "cron", "logs", "terminal", "cloudflare", "deploy", "settings"] },
 ];
 
 export function Shell({ children }: { children: React.ReactNode }) {

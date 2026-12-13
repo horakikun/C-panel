@@ -353,6 +353,7 @@ export function CloudflarePage() {
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="text-xs font-medium text-fg-3">Zone:</span>
                   <select
+                    aria-label="Cloudflare zone"
                     className="rounded-lg px-3 py-1.5 text-xs bg-surface-2 text-fg border border-border"
                     value={selectedZoneId}
                     onChange={(e) => {

@@ -1,31 +1,71 @@
 import express from 'express';
-import cors from 'cors';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { execSync, spawn } from 'node:child_process';
+import { execFileSync, execSync, spawn, spawnSync } from 'node:child_process';
 import { collectMetrics, collectProcesses, collectServices, getLogSources, readLogs } from './monitoring.js';
 
-const app = express();
-const PORT = process.env.HOREKI_API_PORT || 8091;
+const PORT = Number(process.env.HOREKI_API_PORT || 8091);
 const DATA_DIR = process.env.HOREKI_DATA_DIR || '/opt/horeki/data';
-const STATE_FILE = `${DATA_DIR}/state.json`;
-
-app.use(cors());
-app.use(express.json({ limit: '50mb' }));
+const STATE_FILE = path.join(DATA_DIR, 'state.json');
+const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+const STREAM_TICKET_TTL_MS = 60 * 1000;
+const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+const LOGIN_MAX_FAILS = 10;
+const APPROVED_FILE_ROOTS = ['/var/www', '/opt/horeki/apps'];
+const APPS_BASE_DIR = '/opt/horeki/apps';
 
 if (!fs.existsSync(DATA_DIR)) {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
+  fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
+}
+
+// --- Password Hashing (scrypt + per-user salt, with seamless SHA-256 migration) ---
+function hashPasswordScrypt(password) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(String(password), salt, 64).toString('hex');
+  return `scrypt$${salt}$${derived}`;
+}
+
+function verifyPassword(password, storedHash) {
+  const pw = String(password || '');
+  const stored = String(storedHash || '');
+  if (!pw || !stored) return { ok: false, needsMigration: false };
+
+  if (stored.startsWith('scrypt$')) {
+    const parts = stored.split('$');
+    if (parts.length !== 3) return { ok: false, needsMigration: false };
+    const [, salt, hashHex] = parts;
+    if (!salt || !/^[a-f0-9]+$/i.test(hashHex)) return { ok: false, needsMigration: false };
+    try {
+      const expectedBuf = Buffer.from(hashHex, 'hex');
+      const derivedBuf = crypto.scryptSync(pw, salt, expectedBuf.length);
+      if (derivedBuf.length !== expectedBuf.length) return { ok: false, needsMigration: false };
+      return { ok: crypto.timingSafeEqual(derivedBuf, expectedBuf), needsMigration: false };
+    } catch {
+      return { ok: false, needsMigration: false };
+    }
+  }
+
+  // Legacy unsalted SHA-256 verification (one-time migration on successful login)
+  if (/^[a-f0-9]{64}$/i.test(stored)) {
+    const expectedBuf = Buffer.from(stored, 'hex');
+    const actualBuf = crypto.createHash('sha256').update(pw).digest();
+    const ok = actualBuf.length === expectedBuf.length && crypto.timingSafeEqual(actualBuf, expectedBuf);
+    return { ok, needsMigration: ok };
+  }
+
+  return { ok: false, needsMigration: false };
 }
 
 function loadState() {
   if (!fs.existsSync(STATE_FILE)) {
+    const initialPassword = process.env.HOREKI_ADMIN_PASSWORD || 'horeki1234';
     const initial = {
       admin: {
         username: 'admin',
         email: 'admin@horeki.local',
-        passwordHash: crypto.createHash('sha256').update('horeki1234').digest('hex'),
+        passwordHash: hashPasswordScrypt(initialPassword),
         googleClientId: ''
       },
       sessions: {},
@@ -33,25 +73,129 @@ function loadState() {
       databases: [],
       emails: [],
       backups: [],
-      ftpUsers: []
+      ftpUsers: [],
+      cloudflare: { token: '', tunnels: [] }
     };
-    fs.writeFileSync(STATE_FILE, JSON.stringify(initial, null, 2));
+    fs.writeFileSync(STATE_FILE, JSON.stringify(initial, null, 2), { mode: 0o600 });
     return initial;
   }
   const parsed = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
+  if (!parsed.sessions) parsed.sessions = {};
   if (!parsed.emails) parsed.emails = [];
   if (!parsed.domains) parsed.domains = [];
   if (!parsed.databases) parsed.databases = [];
   if (!parsed.backups) parsed.backups = [];
   if (!parsed.ftpUsers) parsed.ftpUsers = [];
+  if (!parsed.cloudflare) parsed.cloudflare = { token: '', tunnels: [] };
   return parsed;
 }
 
 function saveState(state) {
-  fs.writeFileSync(STATE_FILE, JSON.stringify(state, null, 2));
+  const tmpFile = `${STATE_FILE}.tmp.${process.pid}`;
+  fs.writeFileSync(tmpFile, JSON.stringify(state, null, 2), { mode: 0o600 });
+  fs.renameSync(tmpFile, STATE_FILE);
 }
 
-// --- Real Server IPv4 Detection (Cached) ---
+function pruneExpiredSessions(state) {
+  if (!state.sessions || typeof state.sessions !== 'object') {
+    state.sessions = {};
+    return false;
+  }
+  const now = Date.now();
+  let changed = false;
+  for (const [tok, sess] of Object.entries(state.sessions)) {
+    const expiresAt = sess?.expiresAt ?? ((sess?.createdAt || 0) + SESSION_TTL_MS);
+    if (!sess || !sess.createdAt || now > expiresAt) {
+      delete state.sessions[tok];
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+// --- Safe CLI Password Reset (--reset-password) ---
+const resetArgIdx = process.argv.indexOf('--reset-password');
+if (resetArgIdx !== -1) {
+  const nextPw = process.argv[resetArgIdx + 1] || process.env.HOREKI_NEW_PASSWORD || '';
+  if (!nextPw || nextPw.length < 8) {
+    console.error('Usage: node src/server/index.js --reset-password <new-password-min-8-chars>');
+    process.exit(1);
+  }
+  const state = loadState();
+  state.admin.passwordHash = hashPasswordScrypt(nextPw);
+  state.sessions = {};
+  saveState(state);
+  console.log(`Password updated for admin user '${state.admin.username}'. All existing sessions cleared.`);
+  process.exit(0);
+}
+
+const app = express();
+app.disable('x-powered-by');
+
+// --- Security Headers Middleware ---
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader(
+    'Content-Security-Policy',
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' https://api.github.com; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+  );
+  next();
+});
+
+// --- Restricted Same-Origin / Configured Origin CORS ---
+const configuredOrigins = new Set(
+  String(process.env.HOREKI_ALLOWED_ORIGIN || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+);
+
+app.use((req, res, next) => {
+  const origin = req.headers.origin;
+  if (origin) {
+    const host = req.headers.host || '';
+    const sameOriginHttp = host ? `http://${host}` : '';
+    const sameOriginHttps = host ? `https://${host}` : '';
+    const allowed =
+      configuredOrigins.has(origin) ||
+      (host && (origin === sameOriginHttp || origin === sameOriginHttps));
+
+    if (!allowed) {
+      if (req.method === 'OPTIONS') return res.status(403).end();
+      return res.status(403).json({ error: 'CORS origin denied' });
+    }
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  }
+  if (req.method === 'OPTIONS') return res.status(204).end();
+  next();
+});
+
+// --- Tightened JSON Body Limits (2MB default, 50MB only for /api/files/upload) ---
+const defaultJsonParser = express.json({ limit: '2mb' });
+const uploadJsonParser = express.json({ limit: '50mb' });
+app.use((req, res, next) => {
+  if (req.path === '/api/files/upload') {
+    return uploadJsonParser(req, res, next);
+  }
+  return defaultJsonParser(req, res, next);
+});
+
+// Periodic session pruning
+setInterval(() => {
+  try {
+    const state = loadState();
+    if (pruneExpiredSessions(state)) saveState(state);
+  } catch {
+    // ignore
+  }
+}, 15 * 60 * 1000).unref();
+
+// --- Real Server IPv4 Detection (Cached, no shell interpolation) ---
 let cachedIps = null;
 let lastIpCheck = 0;
 function getServerIps() {
@@ -60,23 +204,30 @@ function getServerIps() {
 
   let localIpv4 = '127.0.0.1';
   const nets = os.networkInterfaces();
-  for (const name of Object.keys(nets)) {
+  outer: for (const name of Object.keys(nets)) {
     for (const net of nets[name] || []) {
       if (net.family === 'IPv4' && !net.internal) {
         localIpv4 = net.address;
-        break;
+        break outer;
       }
     }
   }
 
   let publicIpv4 = localIpv4;
-  try {
-    const out = execSync('curl -4 -s --max-time 2 https://api.ipify.org || curl -4 -s --max-time 2 https://ifconfig.me').toString().trim();
-    if (/^\d{1,3}(\.\d{1,3}){3}$/.test(out)) {
-      publicIpv4 = out;
+  for (const url of ['https://api.ipify.org', 'https://ifconfig.me']) {
+    try {
+      const out = execFileSync('curl', ['-4', '-s', '--max-time', '2', url], {
+        stdio: ['ignore', 'pipe', 'ignore'],
+        encoding: 'utf8',
+        timeout: 3000
+      }).trim();
+      if (/^\d{1,3}(\.\d{1,3}){3}$/.test(out)) {
+        publicIpv4 = out;
+        break;
+      }
+    } catch {
+      // try next
     }
-  } catch {
-    // Fallback to localIpv4 if offline/NAT without outbound
   }
 
   cachedIps = { publicIpv4, localIpv4 };
@@ -84,107 +235,192 @@ function getServerIps() {
   return cachedIps;
 }
 
-// --- Real Linux System Telemetry ---
-let prevCpu = null;
-function getCpuPercent() {
-  const cpus = os.cpus();
-  let idle = 0;
-  let total = 0;
-  for (const cpu of cpus) {
-    for (const type in cpu.times) total += cpu.times[type];
-    idle += cpu.times.idle;
-  }
-  if (!prevCpu) {
-    prevCpu = { idle, total };
-    return Number(((os.loadavg()[0] * 100) / Math.max(cpus.length, 1)).toFixed(1));
-  }
-  const idleDiff = idle - prevCpu.idle;
-  const totalDiff = total - prevCpu.total;
-  prevCpu = { idle, total };
-  return totalDiff > 0 ? Number(((1 - idleDiff / totalDiff) * 100).toFixed(1)) : 0;
+// --- Auth Helpers, Rate Limiter & Stream Tickets ---
+const loginFailures = new Map(); // ip -> { count, resetAt }
+const streamTickets = new Map(); // ticket -> { user, token, expiresAt }
+
+function getClientIp(req) {
+  const fwd = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+  return fwd || req.ip || req.socket?.remoteAddress || 'unknown';
 }
 
-function getDiskStats() {
-  try {
-    const out = execSync("df -B1 / | tail -1 | awk '{print $2,$3,$4}'").toString().trim();
-    const [total, used, free] = out.split(/\s+/).map(Number);
-    return {
-      totalBytes: total || 0,
-      usedBytes: used || 0,
-      freeBytes: free || 0,
-      percent: total ? Number(((used / total) * 100).toFixed(1)) : 0
-    };
-  } catch {
-    return { totalBytes: 0, usedBytes: 0, freeBytes: 0, percent: 0 };
-  }
-}
-
-function getNetworkStats() {
-  try {
-    const raw = fs.readFileSync('/proc/net/dev', 'utf8').split('\n').slice(2);
-    let rx = 0;
-    let tx = 0;
-    for (const line of raw) {
-      const trimmed = line.trim();
-      if (!trimmed || trimmed.startsWith('lo:')) continue;
-      const parts = trimmed.split(/[:\s]+/);
-      rx += Number(parts[1] || 0);
-      tx += Number(parts[9] || 0);
-    }
-    return { rxBytes: rx, txBytes: tx };
-  } catch {
-    return { rxBytes: 0, txBytes: 0 };
-  }
-}
-
-function getRequestToken(req) {
-  return (
-    (req.headers.authorization || '').replace('Bearer ', '').trim() ||
-    String(req.query.token || '').trim()
-  );
+function getBearerToken(req) {
+  const auth = String(req.headers.authorization || '');
+  if (!auth.toLowerCase().startsWith('bearer ')) return '';
+  return auth.slice(7).trim();
 }
 
 function isAuthedToken(token) {
   if (!token) return false;
   const state = loadState();
-  return Boolean(state.sessions && state.sessions[token]);
+  const pruned = pruneExpiredSessions(state);
+  const valid = Boolean(state.sessions && state.sessions[token]);
+  if (pruned) saveState(state);
+  return valid;
 }
 
 function requireAuth(req, res, next) {
-  const token = getRequestToken(req);
+  const token = getBearerToken(req);
   const state = loadState();
+  const pruned = pruneExpiredSessions(state);
   if (!token || !state.sessions[token]) {
+    if (pruned) saveState(state);
     return res.status(401).json({ error: 'Unauthorized' });
   }
+  if (pruned) saveState(state);
   req.user = state.sessions[token];
+  req.authToken = token;
   next();
 }
 
-// --- Public Health & Auth ---
+function pruneStreamTickets() {
+  const now = Date.now();
+  for (const [k, v] of streamTickets.entries()) {
+    if (now > v.expiresAt) streamTickets.delete(k);
+  }
+}
+
+function requireStreamAuth(req, res) {
+  pruneStreamTickets();
+  const bearer = getBearerToken(req);
+  if (bearer && isAuthedToken(bearer)) {
+    return true;
+  }
+  const ticket = String(req.query.ticket || '').trim();
+  if (ticket && streamTickets.has(ticket)) {
+    const entry = streamTickets.get(ticket);
+    streamTickets.delete(ticket); // one-time use
+    if (Date.now() <= entry.expiresAt && isAuthedToken(entry.token)) {
+      return true;
+    }
+  }
+  res.status(401).json({ error: 'Unauthorized' });
+  return false;
+}
+
+// --- Public Health (minimized) & Auth ---
 app.get('/api/health', (_req, res) => {
-  res.json({ ok: true, hostname: os.hostname(), uptime: os.uptime(), ips: getServerIps() });
+  res.json({ ok: true });
 });
 
 app.post('/api/auth/login', (req, res) => {
+  const ip = getClientIp(req);
+  const now = Date.now();
+  let failRec = loginFailures.get(ip);
+  if (failRec && now > failRec.resetAt) {
+    loginFailures.delete(ip);
+    failRec = undefined;
+  }
+  if (failRec && failRec.count >= LOGIN_MAX_FAILS) {
+    const retryAfter = Math.max(1, Math.ceil((failRec.resetAt - now) / 1000));
+    res.setHeader('Retry-After', String(retryAfter));
+    return res.status(429).json({ error: 'Too many failed login attempts. Try again in 15 minutes.' });
+  }
+
   const { username, password } = req.body || {};
   const state = loadState();
-  const hash = crypto.createHash('sha256').update(String(password || '')).digest('hex');
+  pruneExpiredSessions(state);
 
-  if ((username === state.admin.username || username === state.admin.email) && hash === state.admin.passwordHash) {
-    const token = crypto.randomBytes(24).toString('hex');
-    state.sessions[token] = { username: state.admin.username, email: state.admin.email, createdAt: Date.now() };
+  const userMatch = username === state.admin.username || username === state.admin.email;
+  const pwCheck = verifyPassword(password, state.admin.passwordHash);
+
+  if (userMatch && pwCheck.ok) {
+    loginFailures.delete(ip);
+    if (pwCheck.needsMigration) {
+      state.admin.passwordHash = hashPasswordScrypt(String(password));
+    }
+    const token = crypto.randomBytes(32).toString('hex');
+    const createdAt = Date.now();
+    state.sessions[token] = {
+      username: state.admin.username,
+      email: state.admin.email,
+      createdAt,
+      expiresAt: createdAt + SESSION_TTL_MS,
+      ip
+    };
     saveState(state);
-    return res.json({ token, user: state.sessions[token] });
+    return res.json({
+      token,
+      user: { username: state.admin.username, email: state.admin.email, createdAt, expiresAt: createdAt + SESSION_TTL_MS }
+    });
+  }
+
+  const nextCount = (failRec?.count || 0) + 1;
+  const resetAt = failRec?.resetAt || (now + LOGIN_WINDOW_MS);
+  loginFailures.set(ip, { count: nextCount, resetAt });
+  if (nextCount >= LOGIN_MAX_FAILS) {
+    const retryAfter = Math.max(1, Math.ceil((resetAt - now) / 1000));
+    res.setHeader('Retry-After', String(retryAfter));
+    return res.status(429).json({ error: 'Too many failed login attempts. Try again in 15 minutes.' });
   }
   return res.status(401).json({ error: 'Invalid credentials' });
 });
 
 app.post('/api/auth/logout', requireAuth, (req, res) => {
-  const token = (req.headers.authorization || '').replace('Bearer ', '').trim();
   const state = loadState();
-  delete state.sessions[token];
+  delete state.sessions[req.authToken];
   saveState(state);
   res.json({ ok: true });
+});
+
+app.post('/api/auth/stream-ticket', requireAuth, (req, res) => {
+  pruneStreamTickets();
+  const ticket = crypto.randomBytes(24).toString('hex');
+  streamTickets.set(ticket, {
+    user: req.user,
+    token: req.authToken,
+    expiresAt: Date.now() + STREAM_TICKET_TTL_MS
+  });
+  res.json({ ticket, expiresIn: Math.floor(STREAM_TICKET_TTL_MS / 1000) });
+});
+
+app.get('/api/auth/sessions', requireAuth, (req, res) => {
+  const state = loadState();
+  const pruned = pruneExpiredSessions(state);
+  if (pruned) saveState(state);
+  const sessions = Object.entries(state.sessions).map(([tok, s]) => ({
+    id: tok.slice(0, 8),
+    ip: s.ip || 'unknown',
+    createdAt: s.createdAt,
+    expiresAt: s.expiresAt || (s.createdAt + SESSION_TTL_MS),
+    current: tok === req.authToken
+  }));
+  res.json({ sessions });
+});
+
+app.post('/api/auth/change-password', requireAuth, (req, res) => {
+  const { currentPassword, newPassword } = req.body || {};
+  if (!currentPassword || !newPassword || String(newPassword).length < 8) {
+    return res.status(400).json({ error: 'Current password and new password (min 8 characters) required' });
+  }
+  const state = loadState();
+  const check = verifyPassword(currentPassword, state.admin.passwordHash);
+  if (!check.ok) {
+    return res.status(400).json({ error: 'Current password is incorrect' });
+  }
+  state.admin.passwordHash = hashPasswordScrypt(String(newPassword));
+  let revokedCount = 0;
+  for (const tok of Object.keys(state.sessions)) {
+    if (tok !== req.authToken) {
+      delete state.sessions[tok];
+      revokedCount++;
+    }
+  }
+  saveState(state);
+  res.json({ ok: true, revokedCount });
+});
+
+app.post('/api/auth/revoke-others', requireAuth, (req, res) => {
+  const state = loadState();
+  let revokedCount = 0;
+  for (const tok of Object.keys(state.sessions)) {
+    if (tok !== req.authToken) {
+      delete state.sessions[tok];
+      revokedCount++;
+    }
+  }
+  saveState(state);
+  res.json({ ok: true, revokedCount });
 });
 
 // --- Real Live System Stats + Real IPs ---
@@ -273,13 +509,9 @@ app.get('/api/monitoring/logs', requireAuth, async (req, res) => {
   }
 });
 
-// SSE live stream (1s). EventSource cannot set Authorization headers,
-// so the panel token is also accepted via ?token=.
+// SSE live stream (1s) — authenticated via one-time stream ticket or Bearer header.
 app.get('/api/monitoring/stream', (req, res) => {
-  const token = getRequestToken(req);
-  if (!isAuthedToken(token)) {
-    return res.status(401).json({ error: 'Unauthorized' });
-  }
+  if (!requireStreamAuth(req, res)) return;
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache, no-transform');
   res.setHeader('Connection', 'keep-alive');
@@ -296,135 +528,6 @@ app.get('/api/monitoring/stream', (req, res) => {
   send();
   const timer = setInterval(send, 1000);
   req.on('close', () => clearInterval(timer));
-});
-
-// --- Persistent Bash Web Terminal (Legacy Exec for WebTerminal widget) ---
-const shellSessions = new Map();
-
-function getOrCreateShell(sessionKey) {
-  let entry = shellSessions.get(sessionKey);
-  if (entry) return entry;
-
-  const proc = spawn('/bin/bash', ['--noprofile', '--norc', '-i'], {
-    cwd: '/root',
-    env: { ...process.env, TERM: 'xterm-256color', PS1: `${os.userInfo().username || 'root'}@${os.hostname()}:\\w# ` }
-  });
-
-  entry = { proc, cwd: '/root', lastActive: Date.now() };
-  proc.on('exit', () => shellSessions.delete(sessionKey));
-  shellSessions.set(sessionKey, entry);
-  return entry;
-}
-
-app.post('/api/shell/exec', requireAuth, (req, res) => {
-  const token = (req.headers.authorization || '').replace('Bearer ', '').trim() || 'default';
-  const { command } = req.body || {};
-  const cmd = String(command || '').trim();
-  if (!cmd) return res.status(400).json({ error: 'Empty command' });
-
-  const session = getOrCreateShell(token);
-  session.lastActive = Date.now();
-
-  const marker = `__HOREKI_END_${Date.now()}_${Math.random().toString(36).slice(2)}__`;
-  let stdout = '';
-  let stderr = '';
-  let finished = false;
-
-  const cleanupAndRespond = () => {
-    if (finished) return;
-    finished = true;
-    clearTimeout(timer);
-    session.proc.stdout.off('data', onData);
-    session.proc.stderr.off('data', onErr);
-
-    const cleaned = stdout
-      .split(marker)[0]
-      .replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '')
-      .split('\n')
-      .filter((line) => !line.includes(marker) && !line.includes('pwd;echo __HOREKI_END_'))
-      .join('\n')
-      .trim();
-
-    const lines = cleaned.split('\n');
-    const lastLine = (lines[lines.length - 1] || '').trim();
-    if (lastLine.startsWith('/')) {
-      session.cwd = lastLine;
-      lines.pop();
-    }
-
-    const userName = os.userInfo().username || 'root';
-    const hostName = os.hostname();
-    const shortDir = session.cwd === '/root' ? '~' : session.cwd;
-    const finalOut = (lines.join('\n').trim() + (stderr.trim() ? `\n${stderr.trim()}` : '')).trim();
-
-    res.json({
-      ok: !stderr.trim(),
-      output: finalOut || '(ok)',
-      cwd: session.cwd,
-      prompt: `${userName}@${hostName}:${shortDir}#`
-    });
-  };
-
-  const onData = (chunk) => {
-    stdout += chunk.toString('utf8');
-    if (stdout.includes(marker)) {
-      cleanupAndRespond();
-    }
-  };
-
-  const onErr = (chunk) => {
-    stderr += chunk.toString('utf8');
-  };
-
-  const timer = setTimeout(cleanupAndRespond, 12000);
-  session.proc.stdout.on('data', onData);
-  session.proc.stderr.on('data', onErr);
-  session.proc.stdin.write(`${cmd}; pwd; echo ${marker}\n`);
-});
-
-// --- Lightweight Live-Streaming Terminal Endpoint (Legacy Fallback) ---
-app.post('/api/shell/stream', requireAuth, (req, res) => {
-  const { command, cwd } = req.body || {};
-  const cmd = String(command || '').trim();
-  if (!cmd) return res.status(400).end('Empty command');
-
-  res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-  res.setHeader('Cache-Control', 'no-cache, no-transform');
-  res.setHeader('X-Accel-Buffering', 'no');
-  res.flushHeaders?.();
-
-  const workDir = typeof cwd === 'string' && cwd.startsWith('/') && fs.existsSync(cwd) ? cwd : '/root';
-  const wrapped = `${cmd}\n__HOREKI_RC__=$?\nprintf "\\n__HOREKI_CWD__:%s\\n" "$PWD"\nexit $__HOREKI_RC__`;
-
-  const child = spawn('/bin/bash', ['-c', wrapped], {
-    cwd: workDir,
-    env: { ...process.env, TERM: 'xterm-256color', FORCE_COLOR: '0' }
-  });
-
-  const sendChunk = (chunk) => {
-    if (!res.writableEnded) {
-      const clean = chunk.toString('utf8').replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '');
-      res.write(clean);
-    }
-  };
-
-  child.stdout.on('data', sendChunk);
-  child.stderr.on('data', sendChunk);
-
-  child.on('close', () => {
-    if (!res.writableEnded) res.end();
-  });
-
-  child.on('error', (err) => {
-    if (!res.writableEnded) {
-      res.write(`\nError: ${err.message}\n`);
-      res.end();
-    }
-  });
-
-  req.on('close', () => {
-    if (!child.killed) child.kill('SIGTERM');
-  });
 });
 
 // --- Real Persistent PTY Shell over SSE + HTTP (Zero External Dependencies) ---
@@ -557,7 +660,7 @@ let hasPython3 = null;
 function checkPython3() {
   if (hasPython3 !== null) return hasPython3;
   try {
-    execSync('python3 -c "import pty"', { stdio: 'ignore' });
+    execFileSync('python3', ['-c', 'import pty'], { stdio: 'ignore' });
     hasPython3 = true;
   } catch {
     hasPython3 = false;
@@ -707,7 +810,6 @@ function createPtySession({ cols = 100, rows = 30, cwd = '/root' }) {
     setTimeout(() => destroyPtySession(id), 5000);
   });
 
-  // Poll /proc/<pid>/cwd so tab title & status bar track `cd` live without marker hacks
   session.cwdTimer = setInterval(() => {
     if (session.exited) return;
     const nextCwd = readProcessCwd(session.shellPid, session.cwd);
@@ -719,7 +821,6 @@ function createPtySession({ cols = 100, rows = 30, cwd = '/root' }) {
     }
   }, 400);
 
-  // Auto-clean if no SSE client attaches within 30s
   session.orphanTimer = setTimeout(() => {
     if (!session.res) destroyPtySession(id);
   }, 30000);
@@ -745,10 +846,7 @@ app.post('/api/shell/pty/create', requireAuth, (req, res) => {
 });
 
 app.get('/api/shell/pty/stream', (req, res) => {
-  const token = getRequestToken(req);
-  if (!isAuthedToken(token)) {
-    return res.status(401).json({ error: 'Unauthorized' });
-  }
+  if (!requireStreamAuth(req, res)) return;
   const sessionId = String(req.query.sessionId || '').trim();
   const session = ptySessions.get(sessionId);
   if (!session) {
@@ -791,7 +889,6 @@ app.get('/api/shell/pty/stream', (req, res) => {
     return;
   }
 
-  // Keep Nginx reverse proxy connection alive while terminal is idle
   session.heartbeatTimer = setInterval(() => {
     if (!res.writableEnded) {
       try {
@@ -809,7 +906,6 @@ app.get('/api/shell/pty/stream', (req, res) => {
     }
     if (session.res === res) {
       session.res = null;
-      // Grace period before killing in case of transient reconnect
       session.orphanTimer = setTimeout(() => {
         if (!session.res) destroyPtySession(sessionId);
       }, 25000);
@@ -857,11 +953,7 @@ app.post('/api/shell/pty/resize', requireAuth, (req, res) => {
   }
 });
 
-app.post('/api/shell/pty/close', (req, res) => {
-  const token = getRequestToken(req);
-  if (!isAuthedToken(token)) {
-    return res.status(401).json({ error: 'Unauthorized' });
-  }
+app.post('/api/shell/pty/close', requireAuth, (req, res) => {
   const sessionId = String(req.body?.sessionId || req.query.sessionId || '').trim();
   if (sessionId) destroyPtySession(sessionId);
   res.json({ ok: true });
@@ -881,7 +973,78 @@ process.on('SIGINT', () => {
   process.exit(0);
 });
 
-// --- Real Domain & Nginx Management ---
+// --- File Boundary & Symlink Validation ---
+function isWithinRoot(targetPath, root) {
+  return targetPath === root || targetPath.startsWith(`${root}/`);
+}
+
+function isWithinAllowedRoots(targetPath, roots = APPROVED_FILE_ROOTS) {
+  return roots.some((r) => isWithinRoot(targetPath, r));
+}
+
+function resolveRealAncestor(targetPath) {
+  let cur = targetPath;
+  while (cur && cur !== '/') {
+    if (fs.existsSync(cur)) {
+      return fs.realpathSync(cur);
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return '/';
+}
+
+function resolveSafePath(inputPath, fallback = '/var/www', allowedRoots = APPROVED_FILE_ROOTS) {
+  const raw = String(inputPath || '').trim() || fallback;
+  if (!raw || raw.includes('\0')) {
+    const err = new Error('Invalid path');
+    err.status = 400;
+    throw err;
+  }
+  const resolved = path.resolve(raw);
+  if (!isWithinAllowedRoots(resolved, allowedRoots)) {
+    const err = new Error(`Access denied: path must stay within ${allowedRoots.join(' or ')}`);
+    err.status = 403;
+    throw err;
+  }
+
+  const realRoots = allowedRoots.map((r) => {
+    try { return fs.existsSync(r) ? fs.realpathSync(r) : r; } catch { return r; }
+  });
+
+  // Symlink boundary check against existing target or nearest existing ancestor inside allowedRoots
+  if (fs.existsSync(resolved)) {
+    const real = fs.realpathSync(resolved);
+    if (!isWithinAllowedRoots(real, realRoots)) {
+      const err = new Error('Access denied: symlink resolves outside allowed directories');
+      err.status = 403;
+      throw err;
+    }
+  } else {
+    let cur = path.dirname(resolved);
+    while (cur && isWithinAllowedRoots(cur, allowedRoots)) {
+      if (fs.existsSync(cur)) {
+        const realAncestor = fs.realpathSync(cur);
+        if (!isWithinAllowedRoots(realAncestor, realRoots)) {
+          const err = new Error('Access denied: ancestor resolves outside allowed directories');
+          err.status = 403;
+          throw err;
+        }
+        break;
+      }
+      const parent = path.dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
+    }
+  }
+  return resolved;
+}
+
+// --- Real Domain & Nginx Management (Strict Validation + Atomic Writes with Rollback) ---
+const DOMAIN_REGEX = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
+const NGINX_INJECT_RE = /[;{}\r\n\0"$']/;
+
 app.get('/api/domains', requireAuth, (_req, res) => {
   const state = loadState();
   res.json({ domains: state.domains });
@@ -889,39 +1052,65 @@ app.get('/api/domains', requireAuth, (_req, res) => {
 
 app.post('/api/domains', requireAuth, (req, res) => {
   const { domain, root, phpVersion = '8.3', proxyPort } = req.body || {};
-  const cleanDomain = String(domain || '').trim().toLowerCase().replace(/[^a-z0-9.-]/g, '');
-  if (!cleanDomain || !cleanDomain.includes('.')) {
-    return res.status(400).json({ error: 'Valid domain required' });
+  const cleanDomain = String(domain || '').trim().toLowerCase();
+  if (!DOMAIN_REGEX.test(cleanDomain) || NGINX_INJECT_RE.test(cleanDomain)) {
+    return res.status(400).json({ error: 'Valid domain name required (e.g. example.com)' });
   }
 
-  const webRoot = root ? String(root).trim() : `/var/www/${cleanDomain}`;
+  if (root !== undefined && NGINX_INJECT_RE.test(String(root))) {
+    return res.status(400).json({ error: 'Invalid characters in document root path' });
+  }
+
+  let webRoot;
+  try {
+    webRoot = resolveSafePath(root || `/var/www/${cleanDomain}`, `/var/www/${cleanDomain}`, ['/var/www']);
+  } catch (err) {
+    return res.status(err.status || 400).json({ error: err.message });
+  }
+
+  let portNum = null;
+  if (proxyPort !== undefined && proxyPort !== null && proxyPort !== '') {
+    portNum = Number(proxyPort);
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+      return res.status(400).json({ error: 'proxyPort must be an integer between 1 and 65535' });
+    }
+  }
+
   const nginxAvail = `/etc/nginx/sites-available/${cleanDomain}.conf`;
   const nginxEnabled = `/etc/nginx/sites-enabled/${cleanDomain}.conf`;
+  const tmpAvail = `${nginxAvail}.tmp.${Date.now()}`;
+
+  const hadPrevAvail = fs.existsSync(nginxAvail);
+  const prevAvailContent = hadPrevAvail ? fs.readFileSync(nginxAvail, 'utf8') : null;
+  const hadPrevEnabled = fs.existsSync(nginxEnabled);
 
   try {
     fs.mkdirSync(webRoot, { recursive: true });
-    const indexFile = `${webRoot}/index.html`;
+    const indexFile = path.join(webRoot, 'index.html');
     if (!fs.existsSync(indexFile)) {
       fs.writeFileSync(indexFile, `<h1>${cleanDomain} is live on Horeki c-Panel!</h1><p>Root: ${webRoot}</p>`);
     }
 
-    const vhost = proxyPort
-      ? `server {\n    listen 80;\n    server_name ${cleanDomain} www.${cleanDomain};\n    location / {\n        proxy_pass http://127.0.0.1:${Number(proxyPort)};\n        proxy_set_header Host $host;\n        proxy_set_header X-Real-IP $remote_addr;\n    }\n}\n`
+    const vhost = portNum
+      ? `server {\n    listen 80;\n    server_name ${cleanDomain} www.${cleanDomain};\n    location / {\n        proxy_pass http://127.0.0.1:${portNum};\n        proxy_set_header Host $host;\n        proxy_set_header X-Real-IP $remote_addr;\n    }\n}\n`
       : `server {\n    listen 80;\n    server_name ${cleanDomain} www.${cleanDomain};\n    root ${webRoot};\n    index index.html index.php;\n    location / {\n        try_files $uri $uri/ /index.html;\n    }\n}\n`;
 
-    fs.writeFileSync(nginxAvail, vhost);
-    if (!fs.existsSync(nginxEnabled)) {
+    fs.writeFileSync(tmpAvail, vhost, 'utf8');
+    fs.renameSync(tmpAvail, nginxAvail);
+    if (!hadPrevEnabled) {
       fs.symlinkSync(nginxAvail, nginxEnabled);
     }
-    execSync('nginx -t && systemctl reload nginx');
+
+    execFileSync('nginx', ['-t'], { stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8' });
+    execFileSync('systemctl', ['reload', 'nginx'], { stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8' });
 
     const state = loadState();
     const record = {
       id: crypto.randomUUID(),
       domain: cleanDomain,
       root: webRoot,
-      phpVersion,
-      proxyPort: proxyPort || null,
+      phpVersion: String(phpVersion || '8.3').replace(/[^0-9.]/g, '') || '8.3',
+      proxyPort: portNum,
       ssl: false,
       status: 'active',
       createdAt: new Date().toISOString()
@@ -930,7 +1119,22 @@ app.post('/api/domains', requireAuth, (req, res) => {
     saveState(state);
     res.json({ domain: record });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    // Rollback Nginx config and symlink on failure
+    try {
+      if (fs.existsSync(tmpAvail)) fs.unlinkSync(tmpAvail);
+      if (!hadPrevEnabled && fs.existsSync(nginxEnabled)) {
+        fs.unlinkSync(nginxEnabled);
+      }
+      if (hadPrevAvail && prevAvailContent !== null) {
+        fs.writeFileSync(nginxAvail, prevAvailContent, 'utf8');
+      } else if (!hadPrevAvail && fs.existsSync(nginxAvail)) {
+        fs.unlinkSync(nginxAvail);
+      }
+    } catch {
+      // ignore rollback errors
+    }
+    const detail = err.stderr?.toString?.() || err.message || 'Nginx configuration failed';
+    res.status(400).json({ error: detail });
   }
 });
 
@@ -940,14 +1144,17 @@ app.delete('/api/domains/:id', requireAuth, (req, res) => {
   if (idx === -1) return res.status(404).json({ error: 'Domain not found' });
 
   const [removed] = state.domains.splice(idx, 1);
-  try {
-    const avail = `/etc/nginx/sites-available/${removed.domain}.conf`;
-    const enabled = `/etc/nginx/sites-enabled/${removed.domain}.conf`;
-    if (fs.existsSync(enabled)) fs.unlinkSync(enabled);
-    if (fs.existsSync(avail)) fs.unlinkSync(avail);
-    execSync('nginx -t && systemctl reload nginx');
-  } catch {
-    // Ignore if already removed manually
+  if (DOMAIN_REGEX.test(removed.domain)) {
+    try {
+      const avail = `/etc/nginx/sites-available/${removed.domain}.conf`;
+      const enabled = `/etc/nginx/sites-enabled/${removed.domain}.conf`;
+      if (fs.existsSync(enabled)) fs.unlinkSync(enabled);
+      if (fs.existsSync(avail)) fs.unlinkSync(avail);
+      execFileSync('nginx', ['-t'], { stdio: 'ignore' });
+      execFileSync('systemctl', ['reload', 'nginx'], { stdio: 'ignore' });
+    } catch {
+      // Ignore if nginx not present or already removed
+    }
   }
   saveState(state);
   res.json({ ok: true });
@@ -962,12 +1169,15 @@ app.get('/api/mail', requireAuth, (_req, res) => {
 app.post('/api/mail', requireAuth, (req, res) => {
   const { address, quota = 1024 } = req.body || {};
   const cleanAddr = String(address || '').trim().toLowerCase();
-  if (!cleanAddr.includes('@')) return res.status(400).json({ error: 'Valid email address required' });
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanAddr)) {
+    return res.status(400).json({ error: 'Valid email address required' });
+  }
 
   const state = loadState();
   const record = {
     id: crypto.randomUUID(),
     address: cleanAddr,
+    domain: cleanAddr.split('@')[1] || '',
     quota: Number(quota) || 1024,
     used: 0,
     forwarders: [],
@@ -986,18 +1196,12 @@ app.delete('/api/mail/:id', requireAuth, (req, res) => {
   res.json({ ok: true });
 });
 
-// --- Real File Manager API ---
-function resolveSafePath(inputPath, fallback = '/var/www') {
-  const raw = String(inputPath || '').trim();
-  const base = raw || fallback;
-  return path.resolve('/', base.replace(/^\/+/, ''));
-}
-
+// --- Real File Manager API (Strictly confined to /var/www and /opt/horeki/apps) ---
 app.get('/api/files/list', requireAuth, (req, res) => {
-  const targetDir = resolveSafePath(req.query.path, '/var/www');
   try {
+    const targetDir = resolveSafePath(req.query.path, '/var/www');
     if (!fs.existsSync(targetDir)) {
-      fs.mkdirSync(targetDir, { recursive: true });
+      return res.status(404).json({ error: 'Directory not found' });
     }
     const stat = fs.statSync(targetDir);
     if (!stat.isDirectory()) {
@@ -1028,119 +1232,217 @@ app.get('/api/files/list', requireAuth, (req, res) => {
       };
     }).filter(Boolean);
 
-    res.json({ path: targetDir, items: entries });
+    res.json({ path: targetDir, roots: APPROVED_FILE_ROOTS, items: entries });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(err.status || 500).json({ error: err.message });
   }
 });
 
 app.get('/api/files/read', requireAuth, (req, res) => {
-  const filePath = resolveSafePath(req.query.path, '');
-  if (!filePath || !fs.existsSync(filePath)) {
-    return res.status(404).json({ error: 'File not found' });
+  try {
+    if (!req.query.path) return res.status(400).json({ error: 'Path required' });
+    const filePath = resolveSafePath(req.query.path, '');
+    if (!fs.existsSync(filePath)) {
+      return res.status(404).json({ error: 'File not found' });
+    }
+    const s = fs.statSync(filePath);
+    if (s.isDirectory()) return res.status(400).json({ error: 'Cannot read directory' });
+    if (s.size > 2 * 1024 * 1024) {
+      return res.status(400).json({ error: 'File larger than 2MB — download instead' });
+    }
+    const content = fs.readFileSync(filePath, 'utf8');
+    res.json({ path: filePath, content, size: s.size });
+  } catch (err) {
+    res.status(err.status || 500).json({ error: err.message });
   }
-  const s = fs.statSync(filePath);
-  if (s.isDirectory()) return res.status(400).json({ error: 'Cannot read directory' });
-  if (s.size > 2 * 1024 * 1024) {
-    return res.status(400).json({ error: 'File larger than 2MB — download instead' });
+});
+
+app.get('/api/files/download', requireAuth, (req, res) => {
+  try {
+    if (!req.query.path) return res.status(400).json({ error: 'Path required' });
+    const filePath = resolveSafePath(req.query.path, '');
+    if (!fs.existsSync(filePath)) {
+      return res.status(404).json({ error: 'File not found' });
+    }
+    const s = fs.statSync(filePath);
+    if (s.isDirectory()) return res.status(400).json({ error: 'Cannot download directory directly' });
+    res.download(filePath, path.basename(filePath));
+  } catch (err) {
+    res.status(err.status || 500).json({ error: err.message });
   }
-  const content = fs.readFileSync(filePath, 'utf8');
-  res.json({ path: filePath, content, size: s.size });
 });
 
 app.post('/api/files/save', requireAuth, (req, res) => {
-  const filePath = resolveSafePath(req.body?.path, '');
-  if (!filePath) return res.status(400).json({ error: 'Path required' });
   try {
+    if (!req.body?.path) return res.status(400).json({ error: 'Path required' });
+    const filePath = resolveSafePath(req.body.path, '');
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
     fs.writeFileSync(filePath, String(req.body?.content ?? ''), 'utf8');
     res.json({ ok: true });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(err.status || 500).json({ error: err.message });
   }
 });
 
 app.post('/api/files/upload', requireAuth, (req, res) => {
-  const filePath = resolveSafePath(req.body?.path, '');
-  const base64Data = String(req.body?.base64 ?? '');
-  if (!filePath) return res.status(400).json({ error: 'File path required' });
-  if (!base64Data) return res.status(400).json({ error: 'Empty file payload' });
   try {
+    if (!req.body?.path) return res.status(400).json({ error: 'File path required' });
+    const filePath = resolveSafePath(req.body.path, '');
+    const base64Data = String(req.body?.base64 ?? '');
+    if (!base64Data) return res.status(400).json({ error: 'Empty file payload' });
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
     const buffer = Buffer.from(base64Data, 'base64');
     fs.writeFileSync(filePath, buffer);
     res.json({ ok: true, path: filePath, size: buffer.length });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(err.status || 500).json({ error: err.message });
   }
 });
 
 app.post('/api/files/mkdir', requireAuth, (req, res) => {
-  const dirPath = resolveSafePath(req.body?.path, '');
-  if (!dirPath) return res.status(400).json({ error: 'Path required' });
   try {
+    if (!req.body?.path) return res.status(400).json({ error: 'Path required' });
+    const dirPath = resolveSafePath(req.body.path, '');
     fs.mkdirSync(dirPath, { recursive: true });
     res.json({ ok: true });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(err.status || 500).json({ error: err.message });
   }
 });
 
 app.post('/api/files/rename', requireAuth, (req, res) => {
-  const oldPath = resolveSafePath(req.body?.oldPath, '');
-  const newPath = resolveSafePath(req.body?.newPath, '');
-  if (!oldPath || !newPath) return res.status(400).json({ error: 'Both oldPath and newPath required' });
   try {
+    if (!req.body?.oldPath || !req.body?.newPath) {
+      return res.status(400).json({ error: 'Both oldPath and newPath required' });
+    }
+    const oldPath = resolveSafePath(req.body.oldPath, '');
+    const newPath = resolveSafePath(req.body.newPath, '');
     fs.renameSync(oldPath, newPath);
     res.json({ ok: true });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(err.status || 500).json({ error: err.message });
   }
 });
 
 app.post('/api/files/delete', requireAuth, (req, res) => {
-  const target = resolveSafePath(req.body?.path, '');
-  if (!target || target === '/' || target === '/var/www' || target === '/opt/horeki/app') {
-    return res.status(400).json({ error: 'Refusing to delete protected root directory' });
-  }
   try {
+    if (!req.body?.path) return res.status(400).json({ error: 'Path required' });
+    const target = resolveSafePath(req.body.path, '');
+    if (APPROVED_FILE_ROOTS.includes(target) || target === '/') {
+      return res.status(400).json({ error: 'Refusing to delete protected root directory' });
+    }
     fs.rmSync(target, { recursive: true, force: true });
     res.json({ ok: true });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(err.status || 500).json({ error: err.message });
   }
 });
 
-// --- Real SFTP / FTP User Management ---
+// --- Real SFTP User Management (Zero Shell Interpolation) ---
+const RESERVED_SYS_USERS = new Set(['root', 'horeki', 'www-data', 'ubuntu', 'admin', 'nobody', 'sshd', 'daemon', 'bin', 'sys']);
+
+function ensureSftpOnlyMatchConfig() {
+  try {
+    const sshdDropInDir = '/etc/ssh/sshd_config.d';
+    if (!fs.existsSync(sshdDropInDir)) return;
+    try {
+      execFileSync('getent', ['group', 'horeki-sftp'], { stdio: 'ignore' });
+    } catch {
+      execFileSync('groupadd', ['horeki-sftp'], { stdio: 'ignore' });
+    }
+    const confPath = path.join(sshdDropInDir, 'horeki-sftp.conf');
+    const desired = [
+      '# Managed by Horeki c-Panel — SFTP-only access for /usr/sbin/nologin accounts',
+      'Match Group horeki-sftp',
+      '    ForceCommand internal-sftp',
+      '    AllowTcpForwarding no',
+      '    X11Forwarding no',
+      '    PasswordAuthentication yes',
+      ''
+    ].join('\n');
+    if (!fs.existsSync(confPath) || fs.readFileSync(confPath, 'utf8') !== desired) {
+      fs.writeFileSync(confPath, desired, 'utf8');
+      try {
+        execFileSync('sshd', ['-t'], { stdio: 'ignore' });
+        execFileSync('systemctl', ['reload', 'ssh'], { stdio: 'ignore' });
+      } catch {
+        try { execFileSync('systemctl', ['reload', 'sshd'], { stdio: 'ignore' }); } catch {}
+      }
+    }
+  } catch {
+    // Non-fatal on containers without sshd
+  }
+}
+
 app.get('/api/ftp/users', requireAuth, (_req, res) => {
   const state = loadState();
-  if (!state.ftpUsers) state.ftpUsers = [];
   let vsftpdActive = false;
   try {
-    execSync('systemctl is-active --quiet vsftpd');
+    execFileSync('systemctl', ['is-active', '--quiet', 'vsftpd'], { stdio: 'ignore' });
     vsftpdActive = true;
   } catch {
     vsftpdActive = false;
   }
-  res.json({ users: state.ftpUsers, vsftpdActive, ips: getServerIps() });
+  res.json({ users: state.ftpUsers || [], vsftpdActive, ips: getServerIps() });
 });
 
 app.post('/api/ftp/users', requireAuth, (req, res) => {
   const { username, password, directory = '/var/www' } = req.body || {};
-  const cleanUser = String(username || '').trim().toLowerCase().replace(/[^a-z0-9_-]/g, '');
-  const cleanDir = resolveSafePath(directory, '/var/www');
-  if (!cleanUser || !password || String(password).length < 6) {
-    return res.status(400).json({ error: 'Username and password (min 6 chars) required' });
+  const cleanUser = String(username || '').trim().toLowerCase();
+  if (!/^[a-z_][a-z0-9_-]{1,30}$/.test(cleanUser) || RESERVED_SYS_USERS.has(cleanUser)) {
+    return res.status(400).json({ error: 'Valid non-system username required (lowercase letters, digits, _ or -)' });
+  }
+  const pwStr = String(password || '');
+  if (pwStr.length < 6 || /[\r\n\0]/.test(pwStr)) {
+    return res.status(400).json({ error: 'Password must be at least 6 characters and cannot contain newlines' });
+  }
+
+  let cleanDir;
+  try {
+    cleanDir = resolveSafePath(directory, '/var/www');
+  } catch (err) {
+    return res.status(err.status || 400).json({ error: err.message });
   }
 
   try {
     fs.mkdirSync(cleanDir, { recursive: true });
+    ensureSftpOnlyMatchConfig();
+
+    let exists = false;
     try {
-      execSync(`id -u ${cleanUser}`, { stdio: 'ignore' });
+      execFileSync('id', ['-u', cleanUser], { stdio: 'ignore' });
+      exists = true;
     } catch {
-      execSync(`useradd -m -d "${cleanDir}" -s /usr/sbin/nologin ${cleanUser}`);
+      exists = false;
     }
-    execSync(`echo "${cleanUser}:${password}" | chpasswd`);
+
+    if (!exists) {
+      execFileSync('useradd', ['-m', '-d', cleanDir, '-s', '/usr/sbin/nologin', cleanUser], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        encoding: 'utf8'
+      });
+    } else {
+      execFileSync('usermod', ['-d', cleanDir, '-s', '/usr/sbin/nologin', cleanUser], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        encoding: 'utf8'
+      });
+    }
+
+    try {
+      execFileSync('usermod', ['-aG', 'horeki-sftp', cleanUser], { stdio: 'ignore' });
+    } catch {
+      // group may not exist in dev environment
+    }
+
+    const pwRes = spawnSync('chpasswd', [], {
+      input: `${cleanUser}:${pwStr}\n`,
+      encoding: 'utf8',
+      stdio: ['pipe', 'pipe', 'pipe']
+    });
+    if (pwRes.error) throw pwRes.error;
+    if (pwRes.status !== 0) {
+      throw new Error(pwRes.stderr?.trim() || `chpasswd failed with exit code ${pwRes.status}`);
+    }
 
     const state = loadState();
     if (!state.ftpUsers) state.ftpUsers = [];
@@ -1148,7 +1450,7 @@ app.post('/api/ftp/users', requireAuth, (req, res) => {
     const record = {
       username: cleanUser,
       directory: cleanDir,
-      protocol: 'SFTP / SSH',
+      protocol: 'SFTP-only (OpenSSH internal-sftp, /usr/sbin/nologin)',
       port: 22,
       createdAt: new Date().toISOString()
     };
@@ -1158,20 +1460,20 @@ app.post('/api/ftp/users', requireAuth, (req, res) => {
 
     res.json({ ok: true, user: record });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ error: err.stderr?.toString?.() || err.message });
   }
 });
 
 app.delete('/api/ftp/users/:username', requireAuth, (req, res) => {
-  const cleanUser = String(req.params.username || '').trim().toLowerCase().replace(/[^a-z0-9_-]/g, '');
-  if (!cleanUser || cleanUser === 'root' || cleanUser === 'horeki') {
+  const cleanUser = String(req.params.username || '').trim().toLowerCase();
+  if (!/^[a-z_][a-z0-9_-]{1,30}$/.test(cleanUser) || RESERVED_SYS_USERS.has(cleanUser)) {
     return res.status(400).json({ error: 'Cannot remove system user' });
   }
   try {
     try {
-      execSync(`userdel ${cleanUser}`, { stdio: 'ignore' });
+      execFileSync('userdel', [cleanUser], { stdio: 'ignore' });
     } catch {
-      // Ignore if already deleted on OS
+      // Ignore if already absent on OS
     }
     const state = loadState();
     state.ftpUsers = (state.ftpUsers || []).filter((u) => u.username !== cleanUser);
@@ -1182,258 +1484,826 @@ app.delete('/api/ftp/users/:username', requireAuth, (req, res) => {
   }
 });
 
-// --- App & Module Store & Manager Backend ---
-
+// --- App & Module Store & Manager Backend (Strict Allowlist + Dynamic Detection + Rollback) ---
 const APP_CATALOG = [
-  { id:'nginx', name:'Nginx Web Server', category:'Web Server', desc:'High-performance web server & reverse proxy', icon:'server' },
-  { id:'php-fpm', name:'PHP-FPM', category:'Runtime', desc:'PHP FastCGI Process Manager', icon:'code' },
-  { id:'mysql', name:'MySQL / MariaDB', category:'Database', desc:'Relational database server', icon:'database' },
-  { id:'postgresql', name:'PostgreSQL', category:'Database', desc:'Advanced open source database', icon:'database' },
-  { id:'redis', name:'Redis', category:'Database', desc:'In-memory data store & cache', icon:'zap' },
-  { id:'nodejs', name:'Node.js', category:'Runtime', desc:'JavaScript runtime', icon:'layers' },
-  { id:'python', name:'Python 3', category:'Runtime', desc:'Python programming language', icon:'file-code' },
-  { id:'docker', name:'Docker Engine', category:'DevOps', desc:'Container platform', icon:'wrench' },
-  { id:'pm2', name:'PM2 Process Manager', category:'DevOps', desc:'Production process manager for Node.js', icon:'bot' },
-  { id:'ollama', name:'Ollama AI', category:'AI & Automation', desc:'Run local LLMs', icon:'bot' },
+  { id: 'nginx', name: 'Nginx Web Server', category: 'Web Server', desc: 'High-performance web server & reverse proxy', icon: 'server' },
+  { id: 'php-fpm', name: 'PHP-FPM', category: 'Runtime', desc: 'PHP FastCGI Process Manager', icon: 'code' },
+  { id: 'mysql', name: 'MySQL / MariaDB', category: 'Database', desc: 'Relational database server', icon: 'database' },
+  { id: 'postgresql', name: 'PostgreSQL', category: 'Database', desc: 'Advanced open source database', icon: 'database' },
+  { id: 'redis', name: 'Redis', category: 'Database', desc: 'In-memory data store & cache', icon: 'zap' },
+  { id: 'nodejs', name: 'Node.js', category: 'Runtime', desc: 'JavaScript runtime', icon: 'layers' },
+  { id: 'python', name: 'Python 3', category: 'Runtime', desc: 'Python programming language', icon: 'file-code' },
+  { id: 'docker', name: 'Docker Engine', category: 'DevOps', desc: 'Container platform', icon: 'wrench' },
+  { id: 'pm2', name: 'PM2 Process Manager', category: 'DevOps', desc: 'Production process manager for Node.js', icon: 'bot' },
+  { id: 'ollama', name: 'Ollama AI', category: 'AI & Automation', desc: 'Run local LLMs', icon: 'bot' },
 ];
 
 const SERVICES_MAP = {
-  nginx: { bin:'nginx', service:'nginx', ports:['80','443'] },
-  'php-fpm': { bin:'php-fpm', service:'php8.2-fpm', ports:['9000'] },
-  mysql: { bin:'mysqld', service:'mysql', ports:['3306'] },
-  mariadb: { bin:'mariadbd', service:'mariadb', ports:['3306'] },
-  postgresql: { bin:'postgres', service:'postgresql', ports:['5432'] },
-  redis: { bin:'redis-server', service:'redis-server', ports:['6379'] },
-  nodejs: { bin:'node', service:'node', ports:[] },
-  python: { bin:'python3', service:'python3', ports:[] },
-  docker: { bin:'dockerd', service:'docker', ports:['2375'] },
-  pm2: { bin:'pm2', service:'pm2', ports:[] },
+  nginx: { bin: 'nginx', service: 'nginx', ports: ['80', '443'] },
+  'php-fpm': { bin: 'php-fpm', service: 'php8.3-fpm', ports: ['9000'] },
+  mysql: { bin: 'mysqld', service: 'mysql', ports: ['3306'] },
+  mariadb: { bin: 'mariadbd', service: 'mariadb', ports: ['3306'] },
+  postgresql: { bin: 'postgres', service: 'postgresql', ports: ['5432'] },
+  redis: { bin: 'redis-server', service: 'redis-server', ports: ['6379'] },
+  nodejs: { bin: 'node', service: 'node', ports: [] },
+  python: { bin: 'python3', service: 'python3', ports: [] },
+  docker: { bin: 'dockerd', service: 'docker', ports: ['2375'] },
+  pm2: { bin: 'pm2', service: 'pm2', ports: [] },
+  ollama: { bin: 'ollama', service: 'ollama', ports: ['11434'] },
 };
 
-function safeShell(cmd) {
-  try { return execSync(cmd, { stdio:['ignore','pipe','pipe'], timeout:10000 }).toString().trim(); } catch(e){ return ''; }
+function runExecFile(bin, args, timeout = 8000) {
+  try {
+    return execFileSync(bin, args, { stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', timeout }).trim();
+  } catch {
+    return '';
+  }
+}
+
+function detectInstalledPhpVersion() {
+  try {
+    if (fs.existsSync('/etc/php')) {
+      const vers = fs.readdirSync('/etc/php')
+        .filter((d) => /^\d+\.\d+$/.test(d) && fs.existsSync(`/etc/php/${d}/fpm`))
+        .sort((a, b) => Number(b) - Number(a));
+      if (vers.length) return vers[0];
+    }
+  } catch { /* ignore */ }
+  for (const v of ['8.4', '8.3', '8.2', '8.1', '8.0', '7.4']) {
+    const unit = runExecFile('systemctl', ['list-unit-files', `php${v}-fpm.service`]);
+    if (unit.includes(`php${v}-fpm`)) return v;
+    if (runExecFile('which', [`php-fpm${v}`])) return v;
+  }
+  return '8.3';
+}
+
+function detectInstalledPostgresVersion() {
+  try {
+    if (fs.existsSync('/etc/postgresql')) {
+      const vers = fs.readdirSync('/etc/postgresql')
+        .filter((d) => /^\d+$/.test(d) && fs.existsSync(`/etc/postgresql/${d}/main/postgresql.conf`))
+        .sort((a, b) => Number(b) - Number(a));
+      if (vers.length) return vers[0];
+    }
+  } catch { /* ignore */ }
+  return null;
+}
+
+function resolveServiceUnit(key) {
+  if (key === 'php-fpm') {
+    const v = detectInstalledPhpVersion();
+    return {
+      bin: runExecFile('which', [`php-fpm${v}`]) ? `php-fpm${v}` : 'php-fpm',
+      service: `php${v}-fpm`,
+      ports: SERVICES_MAP['php-fpm'].ports,
+      phpVersion: v
+    };
+  }
+  if (key === 'postgresql') {
+    const v = detectInstalledPostgresVersion();
+    const unit = v ? `postgresql@${v}-main` : 'postgresql';
+    const hasInstance = runExecFile('systemctl', ['list-unit-files', `${unit}.service`]).includes(unit);
+    return {
+      bin: 'postgres',
+      service: hasInstance ? unit : 'postgresql',
+      ports: SERVICES_MAP.postgresql.ports,
+      pgVersion: v
+    };
+  }
+  return SERVICES_MAP[key] || null;
+}
+
+function appConfigPath(name) {
+  switch (name) {
+    case 'nginx':
+      return '/etc/nginx/nginx.conf';
+    case 'php-fpm': {
+      const v = detectInstalledPhpVersion();
+      return `/etc/php/${v}/fpm/php.ini`;
+    }
+    case 'mysql':
+    case 'mariadb':
+      if (fs.existsSync('/etc/mysql/my.cnf')) return '/etc/mysql/my.cnf';
+      if (fs.existsSync('/etc/mysql/mariadb.conf.d/50-server.cnf')) return '/etc/mysql/mariadb.conf.d/50-server.cnf';
+      return '/etc/mysql/my.cnf';
+    case 'postgresql': {
+      const v = detectInstalledPostgresVersion() || '16';
+      return `/etc/postgresql/${v}/main/postgresql.conf`;
+    }
+    case 'redis':
+      return '/etc/redis/redis.conf';
+    case 'ollama':
+      return '/etc/systemd/system/ollama.service';
+    case 'docker':
+      return '/etc/docker/daemon.json';
+    default:
+      return null;
+  }
+}
+
+function getListeningPortsSet() {
+  const out = runExecFile('ss', ['-tlnH']);
+  const ports = new Set();
+  for (const line of out.split('\n')) {
+    const parts = line.trim().split(/\s+/);
+    if (parts.length < 4) continue;
+    const localAddr = parts[3] || '';
+    const idx = localAddr.lastIndexOf(':');
+    if (idx !== -1) {
+      const p = localAddr.slice(idx + 1).trim();
+      if (/^\d+$/.test(p)) ports.add(p);
+    }
+  }
+  return ports;
 }
 
 function formatUptimeFromTimestamp(ts) {
-  if(!ts) return '—';
+  if (!ts) return '—';
   const d = new Date(ts);
-  if(isNaN(d.getTime())) return '—';
-  const diff = Math.floor((Date.now() - d.getTime())/1000);
-  if(diff < 60) return `${diff}s`;
-  const m = Math.floor(diff/60);
-  if(m < 60) return `${m}m`;
-  const h = Math.floor(m/60);
-  const remM = m%60;
-  if(h < 24) return `${h}h ${remM}m`;
-  const days = Math.floor(h/24);
-  const remH = h%24;
+  if (Number.isNaN(d.getTime())) return '—';
+  const diff = Math.floor((Date.now() - d.getTime()) / 1000);
+  if (diff < 60) return `${diff}s`;
+  const m = Math.floor(diff / 60);
+  if (m < 60) return `${m}m`;
+  const h = Math.floor(m / 60);
+  const remM = m % 60;
+  if (h < 24) return `${h}h ${remM}m`;
+  const days = Math.floor(h / 24);
+  const remH = h % 24;
   return `${days}d ${remH}h`;
 }
 
-function detectService(key) {
-  const cfg = SERVICES_MAP[key];
-  if(!cfg) return null;
-  const which = safeShell(`which ${cfg.bin}`);
-  let rawVersion = which ? safeShell(`${cfg.bin} --version 2>&1 | head -n1`) : '';
-  const m = rawVersion.match(/\d+\.\d+(\.\d+)?/);
-  const version = m ? m[0] : (rawVersion ? rawVersion.split(/\s+/)[0] : '');
-  let status='inactive', enabled='no', pid='-', uptime='—';
-  try {
-    const sys = safeShell(`systemctl is-active ${cfg.service} 2>/dev/null`);
-    status = sys==='active'?'active':'inactive';
-    const en = safeShell(`systemctl is-enabled ${cfg.service} 2>/dev/null`);
-    enabled = en==='enabled'?'yes':'no';
-    const pidOut = safeShell(`systemctl show -p MainPID ${cfg.service} 2>/dev/null | cut -d= -f2`);
-    if(pidOut && pidOut!=='0'){ pid=pidOut; }
-    if(status==='active'){
-      const ts = safeShell(`systemctl show -p ActiveEnterTimestamp ${cfg.service} 2>/dev/null | cut -d= -f2`);
-      uptime = formatUptimeFromTimestamp(ts);
-    }
-  } catch {}
-  if(status==='inactive' && which){
-    const proc = safeShell(`pgrep -x ${cfg.bin}`);
-    if(proc) { status='active'; pid=proc.split('\n')[0]; }
+function detectService(key, listeningSet) {
+  const cfg = resolveServiceUnit(key);
+  if (!cfg) return null;
+
+  const which = runExecFile('which', [cfg.bin]);
+  let rawVersion = which ? runExecFile(cfg.bin, ['--version']) : '';
+  if (!rawVersion && which && key === 'php-fpm') rawVersion = runExecFile('php', ['--version']);
+  const firstLine = rawVersion.split('\n')[0] || '';
+  const m = firstLine.match(/\d+\.\d+(\.\d+)?/);
+  const version = m ? m[0] : (firstLine ? firstLine.split(/\s+/)[0] : '');
+
+  let status = 'inactive';
+  let enabled = 'no';
+  let pid = '-';
+  let uptime = '—';
+
+  const sys = runExecFile('systemctl', ['is-active', cfg.service]);
+  status = sys === 'active' ? 'active' : 'inactive';
+  const en = runExecFile('systemctl', ['is-enabled', cfg.service]);
+  enabled = en === 'enabled' ? 'yes' : 'no';
+
+  const pidOut = runExecFile('systemctl', ['show', '-p', 'MainPID', '--value', cfg.service]);
+  if (pidOut && pidOut !== '0') pid = pidOut;
+
+  if (status === 'active') {
+    const ts = runExecFile('systemctl', ['show', '-p', 'ActiveEnterTimestamp', '--value', cfg.service]);
+    uptime = formatUptimeFromTimestamp(ts);
   }
-  const ports = cfg.ports.filter(p=>{
-    try { const out = safeShell(`ss -tlnp | grep ':${p} ' `); return out.length>0; } catch { return false; }
-  });
-  return { name:key, bin:cfg.bin, version, status, enabled, pid, uptime, ports };
+
+  if (status === 'inactive' && which) {
+    const proc = runExecFile('pgrep', ['-x', path.basename(cfg.bin)]);
+    if (proc) {
+      status = 'active';
+      pid = proc.split('\n')[0];
+    }
+  }
+
+  const expectedPorts = cfg.ports || [];
+  const ports = expectedPorts.filter((p) => listeningSet.has(p));
+  const portOk = expectedPorts.length === 0 || ports.length > 0;
+  const healthy = status === 'active' && portOk;
+
+  const appDir = key === 'nginx' ? '/var/www' : '/opt/horeki/apps';
+
+  return {
+    id: key,
+    name: key,
+    unit: cfg.service,
+    bin: cfg.bin,
+    version,
+    status,
+    enabled,
+    pid,
+    uptime,
+    expectedPorts,
+    ports,
+    portOk,
+    healthy,
+    configPath: appConfigPath(key),
+    appDir,
+  };
 }
 
-app.get('/api/apps/store/catalog', requireAuth, (_req,res)=>{
-  res.json({ items: APP_CATALOG.map(i=>({...i, installed:false})) });
+function getRegisteredCustomApps() {
+  const apps = [];
+  try {
+    if (fs.existsSync(APPS_BASE_DIR)) {
+      for (const entry of fs.readdirSync(APPS_BASE_DIR, { withFileTypes: true })) {
+        if (entry.isDirectory() && /^[a-z0-9][a-z0-9_-]{0,39}$/.test(entry.name)) {
+          apps.push(entry.name);
+        }
+      }
+    }
+  } catch { /* ignore */ }
+  return apps;
+}
+
+function resolveAllowedService(id) {
+  const cleanId = String(id || '').trim();
+  if (!cleanId) return null;
+  if (SERVICES_MAP[cleanId]) {
+    const resolved = resolveServiceUnit(cleanId);
+    return { id: cleanId, unit: resolved.service, isCustom: false };
+  }
+  if (/^[a-z0-9][a-z0-9_-]{0,39}$/.test(cleanId)) {
+    const appDir = path.join(APPS_BASE_DIR, cleanId);
+    if (fs.existsSync(appDir) && fs.statSync(appDir).isDirectory()) {
+      return { id: cleanId, unit: `${cleanId}.service`, isCustom: true };
+    }
+  }
+  return null;
+}
+
+app.get('/api/apps/store/catalog', requireAuth, (_req, res) => {
+  const listeningSet = getListeningPortsSet();
+  const items = APP_CATALOG.map((item) => {
+    const svc = detectService(item.id, listeningSet);
+    const installed = Boolean(svc && (svc.version || svc.status === 'active'));
+    return { ...item, installed, version: svc?.version || '' };
+  });
+  res.json({ items });
 });
 
-app.get('/api/apps/services', requireAuth, (_req,res)=>{
-  const results = Object.keys(SERVICES_MAP).map(k=>detectService(k)).filter(Boolean);
-  // also detect custom apps under /opt/horeki/apps
-  try {
-    const appsDir = '/opt/horeki/apps';
-    if(fs.existsSync(appsDir)){
-      const dirs = fs.readdirSync(appsDir);
-      dirs.forEach(d=>{
-        const svc = `${d}.service`;
-        const status = safeShell(`systemctl is-active ${svc} 2>/dev/null`)==='active'?'active':'inactive';
-        results.push({ name:d, version:'custom', status, enabled:'no', pid:'-', uptime:'-', ports:[] });
-      });
-    }
-  } catch {}
+app.get('/api/apps/services', requireAuth, (_req, res) => {
+  const listeningSet = getListeningPortsSet();
+  const results = Object.keys(SERVICES_MAP).map((k) => detectService(k, listeningSet)).filter(Boolean);
+
+  for (const dirName of getRegisteredCustomApps()) {
+    const svc = `${dirName}.service`;
+    const status = runExecFile('systemctl', ['is-active', svc]) === 'active' ? 'active' : 'inactive';
+    const enabled = runExecFile('systemctl', ['is-enabled', svc]) === 'enabled' ? 'yes' : 'no';
+    const pid = runExecFile('systemctl', ['show', '-p', 'MainPID', '--value', svc]) || '-';
+    const ts = status === 'active' ? runExecFile('systemctl', ['show', '-p', 'ActiveEnterTimestamp', '--value', svc]) : '';
+    results.push({
+      id: dirName,
+      name: dirName,
+      unit: svc,
+      version: 'custom',
+      status,
+      enabled,
+      pid: pid === '0' ? '-' : pid,
+      uptime: formatUptimeFromTimestamp(ts),
+      expectedPorts: [],
+      ports: [],
+      portOk: true,
+      healthy: status === 'active',
+      configPath: `/etc/systemd/system/${dirName}.service`,
+      appDir: path.join(APPS_BASE_DIR, dirName),
+    });
+  }
   res.json({ services: results });
 });
 
-app.post('/api/apps/service/control', requireAuth, (req,res)=>{
-  const { name, action } = req.body||{};
-  if(!name||!action) return res.status(400).json({error:'name and action required'});
-  const cfg = SERVICES_MAP[name];
-  const svc = cfg ? cfg.service : name;
+const ALLOWED_ACTIONS = new Set(['start', 'stop', 'restart', 'reload', 'enable', 'disable']);
+
+app.post('/api/apps/:id/action', requireAuth, (req, res) => {
+  const allowed = resolveAllowedService(req.params.id);
+  if (!allowed) {
+    return res.status(403).json({ error: 'Service not in allowlist' });
+  }
+  const action = String(req.body?.action || '').trim().toLowerCase();
+  if (!ALLOWED_ACTIONS.has(action)) {
+    return res.status(400).json({ error: `Invalid action. Allowed: ${Array.from(ALLOWED_ACTIONS).join(', ')}` });
+  }
   try {
-    const cmd = `systemctl ${action} ${svc}`;
-    safeShell(cmd);
-    res.json({ ok:true });
-  } catch(e){
-    res.status(500).json({error:e.message});
+    execFileSync('systemctl', [action, allowed.unit], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      encoding: 'utf8',
+      timeout: 15000
+    });
+    res.json({ ok: true, id: allowed.id, unit: allowed.unit, action });
+  } catch (err) {
+    const msg = err.stderr?.toString?.().trim() || err.message || `systemctl ${action} ${allowed.unit} failed`;
+    res.status(500).json({ error: msg });
   }
 });
 
-app.get('/api/apps/service/config', requireAuth, (req,res)=>{
-  const name = String(req.query.name||'');
-  if(!name) return res.status(400).json({error:'name required'});
-  const paths = {
-    nginx:'/etc/nginx/nginx.conf',
-    'php-fpm':'/etc/php/8.2/fpm/php.ini',
-    mysql:'/etc/mysql/my.cnf',
-    mariadb:'/etc/mysql/my.cnf',
-    postgresql:'/etc/postgresql/15/main/postgresql.conf',
-    redis:'/etc/redis/redis.conf',
-  };
-  const p = paths[name];
-  if(!p || !fs.existsSync(p)) return res.json({content:''});
-  try { res.json({content: fs.readFileSync(p,'utf8')}); } catch(e){ res.json({content:''}); }
+app.get('/api/apps/:id/config', requireAuth, (req, res) => {
+  const allowed = resolveAllowedService(req.params.id);
+  if (!allowed) return res.status(403).json({ error: 'Service not in allowlist' });
+  const cfgPath = allowed.isCustom ? `/etc/systemd/system/${allowed.id}.service` : appConfigPath(allowed.id);
+  if (!cfgPath) return res.status(400).json({ error: 'No editable config path for this service' });
+  if (!fs.existsSync(cfgPath)) return res.json({ path: cfgPath, content: '' });
+  try {
+    res.json({ path: cfgPath, content: fs.readFileSync(cfgPath, 'utf8') });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
-app.post('/api/apps/service/config/save', requireAuth, (req,res)=>{
-  const { name, content } = req.body||{};
-  if(!name||typeof content!=='string') return res.status(400).json({error:'invalid'});
-  const paths = {
-    nginx:'/etc/nginx/nginx.conf',
-    'php-fpm':'/etc/php/8.2/fpm/php.ini',
-    mysql:'/etc/mysql/my.cnf',
-    mariadb:'/etc/mysql/my.cnf',
-    postgresql:'/etc/postgresql/15/main/postgresql.conf',
-    redis:'/etc/redis/redis.conf',
-  };
-  const p = paths[name];
-  if(!p) return res.status(400).json({error:'unsupported'});
+app.put('/api/apps/:id/config', requireAuth, (req, res) => {
+  const allowed = resolveAllowedService(req.params.id);
+  if (!allowed) return res.status(403).json({ error: 'Service not in allowlist' });
+  const content = req.body?.content;
+  if (typeof content !== 'string') return res.status(400).json({ error: 'content string required' });
+
+  const cfgPath = allowed.isCustom ? `/etc/systemd/system/${allowed.id}.service` : appConfigPath(allowed.id);
+  if (!cfgPath) return res.status(400).json({ error: 'Unsupported config target' });
+
+  if (allowed.id === 'docker') {
+    try {
+      JSON.parse(content);
+    } catch (e) {
+      return res.status(400).json({ error: `Invalid JSON for daemon.json: ${e.message}` });
+    }
+  }
+
+  const hadPrev = fs.existsSync(cfgPath);
+  const prevContent = hadPrev ? fs.readFileSync(cfgPath, 'utf8') : null;
+  const backupPath = `${cfgPath}.bak`;
+  const tmpPath = `${cfgPath}.tmp.${Date.now()}`;
+
   try {
-    fs.writeFileSync(`${p}.bak`, fs.readFileSync(p,'utf8'));
-    fs.writeFileSync(p, content);
-    safeShell(`systemctl reload ${SERVICES_MAP[name]?.service||name}`);
-    res.json({ ok:true });
-  } catch(e){ res.status(500).json({error:e.message}); }
+    fs.mkdirSync(path.dirname(cfgPath), { recursive: true });
+    if (hadPrev && prevContent !== null) {
+      fs.writeFileSync(backupPath, prevContent, 'utf8');
+    }
+    fs.writeFileSync(tmpPath, content, 'utf8');
+    fs.renameSync(tmpPath, cfgPath);
+
+    if (allowed.id === 'nginx') {
+      execFileSync('nginx', ['-t'], { stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8' });
+    }
+    if (allowed.id === 'ollama' || allowed.isCustom) {
+      execFileSync('systemctl', ['daemon-reload'], { stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8' });
+    }
+    execFileSync('systemctl', ['reload-or-restart', allowed.unit], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      encoding: 'utf8',
+      timeout: 15000
+    });
+
+    res.json({ ok: true, path: cfgPath });
+  } catch (err) {
+    // Restore previous config on validation or reload failure
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+      if (hadPrev && prevContent !== null) {
+        fs.writeFileSync(cfgPath, prevContent, 'utf8');
+      } else if (!hadPrev && fs.existsSync(cfgPath)) {
+        fs.unlinkSync(cfgPath);
+      }
+    } catch {
+      // ignore rollback errors
+    }
+    const detail = err.stderr?.toString?.().trim() || err.message || 'Config validation failed';
+    res.status(400).json({ error: detail });
+  }
 });
 
-app.get('/api/apps/service/logs', requireAuth, (req,res)=>{
-  const name = String(req.query.name||'');
-  const lines = Number(req.query.lines||200);
-  if(!name) return res.status(400).json({error:'name required'});
+app.get('/api/apps/:id/logs', requireAuth, (req, res) => {
+  const allowed = resolveAllowedService(req.params.id);
+  if (!allowed) return res.status(403).json({ error: 'Service not in allowlist' });
+  const lines = Math.max(1, Math.min(1000, Number(req.query.lines || 200) || 200));
   try {
-    const svc = SERVICES_MAP[name]?.service||name;
-    const out = safeShell(`journalctl -u ${svc} -n ${lines} --no-pager 2>/dev/null | tail -n ${lines}`);
+    const out = execFileSync('journalctl', ['-u', allowed.unit, '-n', String(lines), '--no-pager'], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      encoding: 'utf8',
+      timeout: 8000
+    });
     res.json({ logs: out });
-  } catch(e){ res.json({ logs:'' }); }
+  } catch (err) {
+    res.json({ logs: err.stdout?.toString?.() || '' });
+  }
 });
 
-app.get('/api/apps/install/stream', (req,res)=>{
-  const token = getRequestToken(req);
-  if(!isAuthedToken(token)) return res.status(401).json({error:'Unauthorized'});
-  const id = String(req.query.id||'');
-  if(!id) return res.status(400).end('id required');
-  res.setHeader('Content-Type','text/event-stream');
-  res.setHeader('Cache-Control','no-cache');
-  res.setHeader('Connection','keep-alive');
+// Safe package install stream (stream ticket auth, no shell interpolation)
+app.get('/api/apps/install/stream', (req, res) => {
+  if (!requireStreamAuth(req, res)) return;
+  const id = String(req.query.id || '').trim();
+  const pkgSpec = {
+    nginx: { type: 'apt', pkg: 'nginx' },
+    'php-fpm': { type: 'apt', pkg: `php${detectInstalledPhpVersion()}-fpm` },
+    mysql: { type: 'apt', pkg: 'mysql-server' },
+    postgresql: { type: 'apt', pkg: 'postgresql' },
+    redis: { type: 'apt', pkg: 'redis-server' },
+    nodejs: { type: 'apt', pkg: 'nodejs' },
+    python: { type: 'apt', pkg: 'python3' },
+    docker: { type: 'apt', pkg: 'docker.io' },
+    pm2: { type: 'npm', pkg: 'pm2' },
+    ollama: { type: 'unsupported', pkg: 'ollama' },
+  }[id];
+
+  if (!pkgSpec) return res.status(400).json({ error: `Unknown package ${id}` });
+
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
   res.flushHeaders?.();
-  const send = (msg)=> res.write(`data: ${JSON.stringify({message:msg})}\n\n`);
-  const pkgMap = {
-    nginx:'nginx',
-    'php-fpm':'php8.2-fpm',
-    mysql:'mysql-server',
-    postgresql:'postgresql',
-    redis:'redis-server',
-    nodejs:'nodejs',
-    python:'python3',
-    docker:'docker.io',
-    pm2:'npm install -g pm2',
-    ollama:'ollama',
+
+  const send = (msg) => {
+    if (!res.writableEnded) res.write(`data: ${JSON.stringify({ message: msg })}\n\n`);
   };
-  const cmd = pkgMap[id];
-  if(!cmd) { send(`Unknown package ${id}`); res.end(); return; }
-  (async ()=>{
+
+  if (pkgSpec.type === 'unsupported') {
+    send('Ollama requires official installer review; install manually via server terminal.');
+    res.write('event: done\ndata: {}\n\n');
+    return res.end();
+  }
+
+  let closed = false;
+  req.on('close', () => { closed = true; });
+
+  const runCmd = (bin, args) => new Promise((resolve, reject) => {
+    const child = spawn(bin, args, {
+      env: { ...process.env, DEBIAN_FRONTEND: 'noninteractive' },
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+    child.stdout.on('data', (d) => send(d.toString('utf8').trimEnd()));
+    child.stderr.on('data', (d) => send(d.toString('utf8').trimEnd()));
+    child.on('error', reject);
+    child.on('close', (code) => {
+      if (code === 0) resolve();
+      else reject(new Error(`${bin} ${args.join(' ')} exited with code ${code}`));
+    });
+  });
+
+  (async () => {
     try {
       send(`Preparing installation for ${id}`);
-      send(`Running: apt-get update`);
-      safeShell('DEBIAN_FRONTEND=noninteractive apt-get update -y');
-      if(cmd.includes('npm')){
-        send(`Running: ${cmd}`);
-        safeShell(cmd);
+      if (pkgSpec.type === 'npm') {
+        send(`Running: npm install -g ${pkgSpec.pkg}`);
+        await runCmd('npm', ['install', '-g', pkgSpec.pkg]);
       } else {
-        send(`Running: apt-get install -y ${cmd}`);
-        safeShell(`DEBIAN_FRONTEND=noninteractive apt-get install -y ${cmd}`);
+        send('Running: apt-get update -y');
+        await runCmd('apt-get', ['update', '-y']);
+        send(`Running: apt-get install -y ${pkgSpec.pkg}`);
+        await runCmd('apt-get', ['install', '-y', pkgSpec.pkg]);
       }
-      send(`Enabling service`);
-      const svc = SERVICES_MAP[id]?.service;
-      if(svc) safeShell(`systemctl enable ${svc} && systemctl restart ${svc}`);
+      const resolved = resolveServiceUnit(id);
+      if (resolved?.service && id !== 'nodejs' && id !== 'python' && id !== 'pm2') {
+        send(`Enabling service ${resolved.service}`);
+        await runCmd('systemctl', ['enable', resolved.service]);
+        await runCmd('systemctl', ['restart', resolved.service]);
+      }
       send('Installation complete');
-      res.write(`event: done\ndata: {}\n\n`);
-      res.end();
-    } catch(e){
-      send(`Error: ${e.message}`);
-      res.end();
+      if (!closed && !res.writableEnded) {
+        res.write('event: done\ndata: {}\n\n');
+        res.end();
+      }
+    } catch (err) {
+      send(`Error: ${err.message}`);
+      if (!closed && !res.writableEnded) {
+        res.write('event: done\ndata: {}\n\n');
+        res.end();
+      }
     }
   })();
-  req.on('close',()=>{ try{res.end();}catch{} });
 });
 
-// GitHub install SSE
-app.get('/api/apps/github/install', (req,res)=>{
-  const token = getRequestToken(req);
-  if(!isAuthedToken(token)) return res.status(401).json({error:'Unauthorized'});
-  const repo = String(req.query.repo||'');
-  const appName = String(req.query.name||'app');
-  const branch = String(req.query.branch||'main');
-  const port = String(req.query.port||'3000');
-  if(!repo) return res.status(400).end('repo required');
-  res.setHeader('Content-Type','text/event-stream');
-  res.setHeader('Cache-Control','no-cache');
-  res.setHeader('Connection','keep-alive');
-  res.flushHeaders?.();
-  const send = (msg)=> res.write(`data: ${JSON.stringify({message:msg})}\n\n`);
-  const run = async ()=> {
-    try {
-      send(`Cloning repository ${repo}`);
-      const dir = `/opt/horeki/apps/${appName}`;
-      safeShell(`mkdir -p /opt/horeki/apps`);
-      safeShell(`rm -rf ${dir}`);
-      safeShell(`git clone --branch ${branch} ${repo} ${dir}`);
-      send('Installing dependencies');
-      safeShell(`cd ${dir} && npm install 2>&1 | head -n 200`);
-      send('Building project');
-      safeShell(`cd ${dir} && npm run build 2>&1 | head -n 200`);
-      send('Creating systemd service');
-      const unit = `[Unit]\nDescription=${appName}\nAfter=network.target\n\n[Service]\nWorkingDirectory=${dir}\nExecStart=${dir}/node_modules/.bin/npm start\nRestart=always\nEnvironment=PORT=${port}\n\n[Install]\nWantedBy=multi-user.target\n`;
-      fs.writeFileSync(`/etc/systemd/system/${appName}.service`, unit);
-      safeShell(`systemctl daemon-reload && systemctl enable ${appName} && systemctl start ${appName}`);
-      send('Verifying port & health');
-      safeShell(`sleep 3 && ss -tlnp | grep :${port}`);
-      send('Installation complete');
-      res.write(`event: done\ndata: {}\n\n`);
-      res.end();
-    } catch(e){
-      send(`Error: ${e.message}`);
+// --- Safe GitHub Deploy (POST /api/apps/github/deploy -> jobId -> SSE /api/apps/jobs/:jobId/stream) ---
+const deployJobs = new Map(); // jobId -> { id, logs: string[], done: boolean, error: string|null, createdAt, listeners: Set<res> }
+
+function pruneDeployJobs() {
+  const cutoff = Date.now() - 30 * 60 * 1000;
+  for (const [id, job] of deployJobs.entries()) {
+    if (job.done && job.createdAt < cutoff) deployJobs.delete(id);
+  }
+}
+
+function pushJobLog(job, message) {
+  const line = String(message || '').trimEnd();
+  if (!line) return;
+  job.logs.push(line);
+  if (job.logs.length > 2000) job.logs.shift();
+  for (const res of job.listeners) {
+    if (!res.writableEnded) {
+      res.write(`data: ${JSON.stringify({ message: line })}\n\n`);
+    }
+  }
+}
+
+function finishJob(job, errorMsg = null) {
+  job.done = true;
+  job.error = errorMsg;
+  for (const res of job.listeners) {
+    if (!res.writableEnded) {
+      if (errorMsg) res.write(`data: ${JSON.stringify({ message: `Error: ${errorMsg}` })}\n\n`);
+      res.write(`event: done\ndata: ${JSON.stringify({ ok: !errorMsg, error: errorMsg })}\n\n`);
       res.end();
     }
+  }
+  job.listeners.clear();
+}
+
+function runSpawnStep(job, bin, args, opts = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(bin, args, {
+      cwd: opts.cwd,
+      env: opts.env || process.env,
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+    child.stdout.on('data', (d) => pushJobLog(job, d.toString('utf8')));
+    child.stderr.on('data', (d) => pushJobLog(job, d.toString('utf8')));
+    child.on('error', reject);
+    child.on('close', (code) => {
+      if (code === 0) resolve();
+      else reject(new Error(`${bin} exited with code ${code}`));
+    });
+  });
+}
+
+app.post('/api/apps/github/deploy', requireAuth, (req, res) => {
+  pruneDeployJobs();
+  const { repo, name, branch = 'main', port = 3000, githubToken, env } = req.body || {};
+
+  const cleanRepo = String(repo || '').trim();
+  const cleanName = String(name || 'app').trim().toLowerCase();
+  const cleanBranch = String(branch || 'main').trim();
+  const portNum = Number(port || 3000);
+
+  if (!/^https:\/\/[a-zA-Z0-9._:/-]+(?:\.git)?$/.test(cleanRepo)) {
+    return res.status(400).json({ error: 'Valid https:// repository URL required' });
+  }
+  if (!/^[a-z0-9][a-z0-9-]{0,39}$/.test(cleanName)) {
+    return res.status(400).json({ error: 'App name must be lowercase alphanumeric and hyphens (max 40 chars)' });
+  }
+  if (!/^[a-zA-Z0-9._/-]{1,80}$/.test(cleanBranch) || cleanBranch.startsWith('-')) {
+    return res.status(400).json({ error: 'Invalid branch name' });
+  }
+  if (!Number.isInteger(portNum) || portNum < 80 || portNum > 65535) {
+    return res.status(400).json({ error: 'Port must be an integer between 80 and 65535' });
+  }
+
+  const jobId = crypto.randomBytes(16).toString('hex');
+  const job = {
+    id: jobId,
+    logs: [],
+    done: false,
+    error: null,
+    createdAt: Date.now(),
+    listeners: new Set()
   };
-  run();
-  req.on('close',()=>{ try{res.end();}catch{} });
+  deployJobs.set(jobId, job);
+
+  res.status(202).json({ jobId });
+
+  // Run deployment asynchronously using argument arrays (zero shell interpolation, zero secrets in URLs/logs)
+  (async () => {
+    const appDir = path.join(APPS_BASE_DIR, cleanName);
+    try {
+      pushJobLog(job, `Deploying ${cleanName} from ${cleanRepo} (branch ${cleanBranch})`);
+      fs.mkdirSync(APPS_BASE_DIR, { recursive: true });
+      fs.rmSync(appDir, { recursive: true, force: true });
+
+      const cloneArgs = ['clone', '--depth', '1', '--branch', cleanBranch];
+      const cloneEnv = { ...process.env, GIT_TERMINAL_PROMPT: '0' };
+      if (githubToken && typeof githubToken === 'string' && githubToken.trim()) {
+        const basicAuth = Buffer.from(`x-access-token:${githubToken.trim()}`).toString('base64');
+        cloneArgs.push('-c', `http.extraHeader=Authorization: Basic ${basicAuth}`);
+      }
+      cloneArgs.push(cleanRepo, appDir);
+
+      await runSpawnStep(job, 'git', cloneArgs, { env: cloneEnv });
+
+      if (env && typeof env === 'string' && env.trim()) {
+        const envPath = path.join(appDir, '.env');
+        fs.writeFileSync(envPath, env, { mode: 0o600 });
+        pushJobLog(job, 'Wrote .env configuration (0600)');
+      }
+
+      if (fs.existsSync(path.join(appDir, 'package.json'))) {
+        pushJobLog(job, 'Installing Node.js dependencies (npm install)');
+        await runSpawnStep(job, 'npm', ['install', '--no-audit', '--no-fund'], { cwd: appDir });
+
+        const pkg = JSON.parse(fs.readFileSync(path.join(appDir, 'package.json'), 'utf8'));
+        if (pkg?.scripts?.build) {
+          pushJobLog(job, 'Building project (npm run build)');
+          await runSpawnStep(job, 'npm', ['run', 'build'], { cwd: appDir });
+        }
+      }
+
+      pushJobLog(job, `Writing systemd unit /etc/systemd/system/${cleanName}.service`);
+      const npmBin = runExecFile('which', ['npm']) || '/usr/bin/npm';
+      const unit = [
+        '[Unit]',
+        `Description=Horeki App ${cleanName}`,
+        'After=network.target',
+        '',
+        '[Service]',
+        `WorkingDirectory=${appDir}`,
+        `ExecStart=${npmBin} start`,
+        'Restart=always',
+        `Environment=PORT=${portNum}`,
+        '',
+        '[Install]',
+        'WantedBy=multi-user.target',
+        ''
+      ].join('\n');
+      fs.writeFileSync(`/etc/systemd/system/${cleanName}.service`, unit, 'utf8');
+
+      await runSpawnStep(job, 'systemctl', ['daemon-reload']);
+      await runSpawnStep(job, 'systemctl', ['enable', `${cleanName}.service`]);
+      await runSpawnStep(job, 'systemctl', ['restart', `${cleanName}.service`]);
+
+      pushJobLog(job, `Deployment complete — ${cleanName} started on port ${portNum}`);
+      finishJob(job, null);
+    } catch (err) {
+      finishJob(job, err.message);
+    }
+  })();
+});
+
+app.get('/api/apps/jobs/:jobId/stream', (req, res) => {
+  if (!requireStreamAuth(req, res)) return;
+  const job = deployJobs.get(String(req.params.jobId || '').trim());
+  if (!job) return res.status(404).json({ error: 'Job not found or expired' });
+
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+
+  for (const line of job.logs) {
+    res.write(`data: ${JSON.stringify({ message: line })}\n\n`);
+  }
+
+  if (job.done) {
+    res.write(`event: done\ndata: ${JSON.stringify({ ok: !job.error, error: job.error })}\n\n`);
+    return res.end();
+  }
+
+  job.listeners.add(res);
+  req.on('close', () => {
+    job.listeners.delete(res);
+  });
+});
+
+// --- Cloudflare Integration API (prevents 404 + real CF API & cloudflared check) ---
+async function cfApi(token, apiPath, options = {}) {
+  const resp = await fetch(`https://api.cloudflare.com/client/v4${apiPath}`, {
+    ...options,
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+      ...(options.headers || {})
+    }
+  });
+  const body = await resp.json().catch(() => ({}));
+  if (!resp.ok || body.success === false) {
+    const errMsg = body?.errors?.[0]?.message || `Cloudflare API error (${resp.status})`;
+    const e = new Error(errMsg);
+    e.status = resp.status;
+    throw e;
+  }
+  return body;
+}
+
+function getCloudflaredInfo() {
+  const bin = runExecFile('which', ['cloudflared']);
+  const version = bin ? runExecFile('cloudflared', ['--version']).split('\n')[0] : null;
+  const serviceActive = runExecFile('systemctl', ['is-active', 'cloudflared']) === 'active';
+  let canWrite = false;
+  try {
+    fs.accessSync('/etc/cloudflared', fs.constants.W_OK);
+    canWrite = true;
+  } catch {
+    canWrite = false;
+  }
+  return { cloudflared: Boolean(bin), version, serviceActive, canWrite };
+}
+
+app.get('/api/cloudflare', requireAuth, async (_req, res) => {
+  const state = loadState();
+  const cfToken = state.cloudflare?.token || '';
+  const tools = getCloudflaredInfo();
+  if (!cfToken) {
+    return res.json({
+      connected: false,
+      tokenMask: null,
+      verified: false,
+      zones: [],
+      tunnels: [],
+      tunnelsConfigured: state.cloudflare?.tunnels || [],
+      tools
+    });
+  }
+
+  const tokenMask = `${cfToken.slice(0, 4)}…${cfToken.slice(-4)}`;
+  try {
+    await cfApi(cfToken, '/user/tokens/verify');
+    const zonesRes = await cfApi(cfToken, '/zones?per_page=50');
+    const zones = (zonesRes.result || []).map((z) => ({ id: z.id, name: z.name, status: z.status }));
+    return res.json({
+      connected: true,
+      tokenMask,
+      verified: true,
+      zones,
+      tunnels: state.cloudflare?.tunnels || [],
+      tunnelsConfigured: state.cloudflare?.tunnels || [],
+      tools
+    });
+  } catch (err) {
+    return res.json({
+      connected: true,
+      tokenMask,
+      verified: false,
+      verifyError: err.message,
+      zones: [],
+      tunnels: state.cloudflare?.tunnels || [],
+      tunnelsConfigured: state.cloudflare?.tunnels || [],
+      tools
+    });
+  }
+});
+
+app.post('/api/cloudflare/token', requireAuth, async (req, res) => {
+  const token = String(req.body?.token || '').trim();
+  if (!token || token.length < 12) {
+    return res.status(400).json({ error: 'Valid Cloudflare API token required' });
+  }
+  try {
+    await cfApi(token, '/user/tokens/verify');
+    const zonesRes = await cfApi(token, '/zones?per_page=50').catch(() => ({ result: [] }));
+    const state = loadState();
+    state.cloudflare = { ...(state.cloudflare || {}), token };
+    saveState(state);
+    res.json({
+      ok: true,
+      tokenMask: `${token.slice(0, 4)}…${token.slice(-4)}`,
+      zoneCount: (zonesRes.result || []).length
+    });
+  } catch (err) {
+    res.status(err.status || 400).json({ error: err.message });
+  }
+});
+
+app.post('/api/cloudflare/verify', requireAuth, async (_req, res) => {
+  const state = loadState();
+  const token = state.cloudflare?.token || '';
+  if (!token) return res.status(400).json({ error: 'No Cloudflare token stored' });
+  try {
+    await cfApi(token, '/user/tokens/verify');
+    const zonesRes = await cfApi(token, '/zones?per_page=50');
+    res.json({ ok: true, zones: (zonesRes.result || []).map((z) => ({ id: z.id, name: z.name, status: z.status })) });
+  } catch (err) {
+    res.status(err.status || 400).json({ error: err.message });
+  }
+});
+
+app.delete('/api/cloudflare/token', requireAuth, (_req, res) => {
+  const state = loadState();
+  state.cloudflare = { ...(state.cloudflare || {}), token: '' };
+  saveState(state);
+  res.json({ ok: true });
+});
+
+app.get('/api/cloudflare/zones/:zoneId/records', requireAuth, async (req, res) => {
+  const state = loadState();
+  const token = state.cloudflare?.token || '';
+  if (!token) return res.status(400).json({ error: 'Cloudflare not connected' });
+  const zoneId = String(req.params.zoneId || '').replace(/[^a-zA-Z0-9]/g, '');
+  try {
+    const body = await cfApi(token, `/zones/${zoneId}/dns_records?per_page=100`);
+    res.json({ records: body.result || [] });
+  } catch (err) {
+    res.status(err.status || 400).json({ error: err.message });
+  }
+});
+
+app.post('/api/cloudflare/zones/:zoneId/records/:recordId/proxy', requireAuth, async (req, res) => {
+  const state = loadState();
+  const token = state.cloudflare?.token || '';
+  if (!token) return res.status(400).json({ error: 'Cloudflare not connected' });
+  const zoneId = String(req.params.zoneId || '').replace(/[^a-zA-Z0-9]/g, '');
+  const recordId = String(req.params.recordId || '').replace(/[^a-zA-Z0-9]/g, '');
+  try {
+    const body = await cfApi(token, `/zones/${zoneId}/dns_records/${recordId}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ proxied: Boolean(req.body?.proxied) })
+    });
+    res.json({ ok: true, record: body.result });
+  } catch (err) {
+    res.status(err.status || 400).json({ error: err.message });
+  }
+});
+
+app.post('/api/cloudflare/tunnels', requireAuth, (_req, res) => {
+  res.status(501).json({
+    error: 'Automated tunnel provisioning requires account-level tunnel permissions and cloudflared setup on the host.'
+  });
+});
+
+app.delete('/api/cloudflare/tunnels/:id', requireAuth, (req, res) => {
+  const state = loadState();
+  const id = String(req.params.id || '');
+  state.cloudflare.tunnels = (state.cloudflare?.tunnels || []).filter((t) => t.id !== id);
+  saveState(state);
+  res.json({ ok: true });
 });
 
 app.listen(PORT, '127.0.0.1', () => {

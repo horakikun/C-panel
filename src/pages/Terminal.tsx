@@ -508,9 +508,21 @@ export function TerminalPage() {
         pty: Boolean(data.pty),
       }));
 
-      const streamUrl = `/api/shell/pty/stream?sessionId=${encodeURIComponent(sid)}${
-        token ? `&token=${encodeURIComponent(token)}` : ""
-      }`;
+      const ticketRes = await fetch("/api/auth/stream-ticket", {
+        method: "POST",
+        credentials: "include",
+        headers: {
+          "Content-Type": "application/json",
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+      });
+      if (!ticketRes.ok) {
+        const errData = await ticketRes.json().catch(() => ({}));
+        throw new Error(errData.error || `Ticket HTTP ${ticketRes.status}`);
+      }
+      const { ticket } = await ticketRes.json();
+
+      const streamUrl = `/api/shell/pty/stream?sessionId=${encodeURIComponent(sid)}&ticket=${encodeURIComponent(ticket)}`;
       const es = new EventSource(streamUrl);
       esMapRef.current[tabId] = es;
 
@@ -641,12 +653,16 @@ export function TerminalPage() {
     const handleBeforeUnload = () => {
       const token = getAuthToken();
       Object.values(sessionMapRef.current).forEach((sid) => {
-        const url = `/api/shell/pty/close?sessionId=${encodeURIComponent(sid)}${
-          token ? `&token=${encodeURIComponent(token)}` : ""
-        }`;
-        if (navigator.sendBeacon) {
-          navigator.sendBeacon(url);
-        }
+        fetch("/api/shell/pty/close", {
+          method: "POST",
+          keepalive: true,
+          credentials: "include",
+          headers: {
+            "Content-Type": "application/json",
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          },
+          body: JSON.stringify({ sessionId: sid }),
+        }).catch(() => {});
       });
     };
 

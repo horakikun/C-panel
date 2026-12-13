@@ -130,7 +130,7 @@ export function Domains() {
                       <Dropdown
                         trigger={<IconBtn icon={RefreshCw} label="More" className="rotate-90" />}
                         items={[
-                          { label: "File manager", icon: FolderOpen, onClick: () => p.navigate("files") },
+                          { label: "File manager", icon: FolderOpen, onClick: () => p.navigate("files", { path: d.root }) },
                           { label: "Create backup", icon: FileText, onClick: () => p.addBackup({ name: `files-${d.name}-${new Date().toISOString().slice(0, 10)}`, type: "files", size: d.disk, storage: "Local NVMe" }) },
                           d.status === "suspended"
                             ? { label: "Activate", icon: Power, onClick: () => { p.updateDomain(d.id, { status: "active" }); p.addActivity(`${d.name} activated`, "ok"); p.toast(`${d.name} activated`, undefined, "ok"); } }
