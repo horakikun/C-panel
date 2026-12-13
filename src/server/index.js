@@ -138,9 +138,10 @@ function getNetworkStats() {
 }
 
 function getRequestToken(req) {
+  const qToken = Array.isArray(req.query.token) ? req.query.token.find(Boolean) : req.query.token;
   return (
     (req.headers.authorization || '').replace('Bearer ', '').trim() ||
-    String(req.query.token || '').trim()
+    String(qToken || '').trim()
   );
 }
 
@@ -1198,8 +1199,8 @@ const APP_CATALOG = [
 ];
 
 const SERVICES_MAP = {
-  nginx: { bin:'nginx', service:'nginx', ports:['80','443'] },
-  'php-fpm': { bin:'php-fpm', service:'php8.2-fpm', ports:['9000'] },
+  nginx: { bin:'nginx', service:'nginx', ports:['80','443'], versionArgs:['-v'] },
+  'php-fpm': { bin:'php-fpm', service:'php-fpm', ports:['9000'] },
   mysql: { bin:'mysqld', service:'mysql', ports:['3306'] },
   mariadb: { bin:'mariadbd', service:'mariadb', ports:['3306'] },
   postgresql: { bin:'postgres', service:'postgresql', ports:['5432'] },
@@ -1208,6 +1209,7 @@ const SERVICES_MAP = {
   python: { bin:'python3', service:'python3', ports:[] },
   docker: { bin:'dockerd', service:'docker', ports:['2375'] },
   pm2: { bin:'pm2', service:'pm2', ports:[] },
+  ollama: { bin:'ollama', service:'ollama', ports:['11434'] },
 };
 
 function safeShell(cmd) {
@@ -1235,11 +1237,19 @@ function safeServiceName(name) {
   return /^[a-zA-Z0-9_.@-]+$/.test(clean) ? clean : null;
 }
 
+function phpFpmService() { return safeShell("systemctl list-unit-files 'php*-fpm.service' --no-legend 2>/dev/null | awk '{print $1}' | head -n1").replace(/\.service$/, '') || 'php-fpm'; }
+function postgresqlService() { return safeShell("systemctl list-units --type=service --all 'postgresql@*' --no-legend 2>/dev/null | awk '{print $1}' | head -n1").replace(/\.service$/, '') || 'postgresql'; }
+function serviceConfig(name) {
+  if (name === 'php-fpm') return { ...SERVICES_MAP[name], service:phpFpmService(), bin:safeShell("command -v php*-fpm 2>/dev/null | head -n1") || 'php-fpm' };
+  if (name === 'postgresql') return { ...SERVICES_MAP[name], service:postgresqlService(), bin:safeShell("ls -1 /usr/lib/postgresql/*/bin/postgres 2>/dev/null | tail -n1") || 'psql' };
+  return SERVICES_MAP[name];
+}
+
 function detectService(key) {
-  const cfg = SERVICES_MAP[key];
+  const cfg = serviceConfig(key);
   if(!cfg) return null;
-  const which = safeShell(`which ${cfg.bin}`);
-  const version = which ? safeShell(`${cfg.bin} --version 2>&1 | head -n1`) : '';
+  const which = safeShell(`command -v ${cfg.bin} 2>/dev/null`) || (cfg.bin.startsWith('/') && fs.existsSync(cfg.bin) ? cfg.bin : '');
+  const version = which ? safeShell(`${which} ${(cfg.versionArgs || ['--version']).join(' ')} 2>&1 | head -n1`) : '';
   let status='inactive', enabled='no', pid='-', uptime='-';
   try {
     const sys = safeShell(`systemctl is-active ${cfg.service} 2>/dev/null`);
@@ -1251,20 +1261,20 @@ function detectService(key) {
     const up = safeShell(`systemctl show -p ActiveEnterTimestamp ${cfg.service} 2>/dev/null | cut -d= -f2`);
     if(up && status === 'active') uptime = humanUptime(up);
   } catch {}
-  if(status==='inactive' && which){
-    const proc = safeShell(`pgrep -x ${cfg.bin}`);
+  if((pid === '-' || status==='inactive') && which){
+    const proc = safeShell(`pgrep -f '${String(which).replace(/'/g, '')}' || pgrep -x '${path.basename(cfg.bin)}'`);
     if(proc) { status='active'; pid=proc.split('\n')[0]; }
   }
   const ports = cfg.ports.filter(p=>{
     try { const out = safeShell(`ss -tlnp | grep ':${p} ' `); return out.length>0; } catch { return false; }
   });
-  return { name:key, bin:cfg.bin, version: extractVersion(version), status, enabled: enabled === 'yes', pid, uptime, ports };
+  return { name:key, bin:cfg.bin, service:cfg.service, installed:Boolean(which || safeShell(`systemctl cat ${cfg.service} 2>/dev/null`)), version: extractVersion(version), status, enabled: enabled === 'yes', pid, uptime, ports };
 }
 
 app.get('/api/apps/store/catalog', requireAuth, (_req,res)=>{
   res.json({ items: APP_CATALOG.map(i=>{
     const detected = detectService(i.id);
-    return {...i, installed: Boolean(detected?.version), version: detected?.version || '—'};
+    return {...i, installed: Boolean(detected?.installed), version: detected?.version || '—'};
   }) });
 });
 
@@ -1428,15 +1438,30 @@ function runStreaming(res, command, args, options = {}) {
 }
 function appConfigPath(name) {
   const cfg = {
-    nginx: '/etc/nginx/nginx.conf', 'php-fpm': '/etc/php/8.2/fpm/php.ini',
+    nginx: '/etc/nginx/nginx.conf',
     mysql: '/etc/mysql/my.cnf', mariadb: '/etc/mysql/my.cnf',
-    postgresql: '/etc/postgresql/15/main/postgresql.conf', redis: '/etc/redis/redis.conf'
+    redis: '/etc/redis/redis.conf'
   };
+  if (name === 'php-fpm') return safeShell("find /etc/php -path '*/fpm/php.ini' -type f 2>/dev/null | sort -V | tail -n1") || null;
+  if (name === 'postgresql') return safeShell("find /etc/postgresql -path '*/main/postgresql.conf' -type f 2>/dev/null | sort -V | tail -n1") || null;
   if (cfg[name]) return cfg[name];
   const clean = safeServiceName(name);
   return clean ? `/opt/horeki/apps/${clean}/.env` : null;
 }
-function serviceFor(name) { return SERVICES_MAP[name]?.service || safeServiceName(name); }
+function serviceFor(name) { return serviceConfig(name)?.service || safeServiceName(name); }
+function environmentPath(name) {
+  const clean = safeServiceName(name);
+  if (!clean) return null;
+  const custom = `/opt/horeki/apps/${clean}/.env`;
+  return fs.existsSync(`/opt/horeki/apps/${clean}`) ? custom : null;
+}
+function serviceEnvironment(name) {
+  const service = serviceFor(name);
+  if (!service) return { path:null, content:'' };
+  const override = `/etc/systemd/system/${service}.service.d/override.conf`;
+  if (fs.existsSync(override)) return { path:override, content:fs.readFileSync(override, 'utf8') };
+  return { path:`systemctl:${service}:Environment`, content:safeShell(`systemctl show ${service} --property=Environment --value 2>/dev/null`) };
+}
 
 app.post('/api/apps/:id/action', requireAuth, (req, res) => {
   const action = String(req.body?.action || '');
@@ -1471,8 +1496,8 @@ app.put('/api/apps/:id/config', requireAuth, (req, res) => {
     res.json({ ok:true, test });
   } catch (err) { res.status(400).json({ error:String(err.stderr || err.message || err) }); }
 });
-app.get('/api/apps/:id/environment', requireAuth, (req,res) => { req.params.id = req.params.id; const file=appConfigPath(req.params.id); res.json({ path:file, content:file && fs.existsSync(file) ? fs.readFileSync(file,'utf8') : '' }); });
-app.put('/api/apps/:id/environment', requireAuth, (req,res) => { const file=appConfigPath(req.params.id); if(!file || typeof req.body?.content !== 'string') return res.status(400).json({error:'Invalid environment'}); try { fs.mkdirSync(path.dirname(file),{recursive:true}); if(fs.existsSync(file)) fs.copyFileSync(file,`${file}.bak`); fs.writeFileSync(file,req.body.content); res.json({ok:true}); } catch(err){res.status(500).json({error:err.message});} });
+app.get('/api/apps/:id/environment', requireAuth, (req,res) => { const file=environmentPath(req.params.id); if(file) return res.json({path:file,content:fs.existsSync(file)?fs.readFileSync(file,'utf8'):''}); res.json(serviceEnvironment(req.params.id)); });
+app.put('/api/apps/:id/environment', requireAuth, (req,res) => { const content=req.body?.content; if(typeof content !== 'string') return res.status(400).json({error:'Invalid environment'}); const file=environmentPath(req.params.id); try { if(file){fs.mkdirSync(path.dirname(file),{recursive:true});if(fs.existsSync(file))fs.copyFileSync(file,`${file}.bak`);fs.writeFileSync(file,content);}else{const service=serviceFor(req.params.id);if(!service)return res.status(400).json({error:'Unknown app'});const dir=`/etc/systemd/system/${service}.service.d`;fs.mkdirSync(dir,{recursive:true});const override=path.join(dir,'override.conf');if(fs.existsSync(override))fs.copyFileSync(override,`${override}.bak`);fs.writeFileSync(override,`[Service]\nEnvironment=${content}\n`);execSync('systemctl daemon-reload',{stdio:'pipe'});}res.json({ok:true});} catch(err){res.status(500).json({error:err.message});} });
 app.get('/api/apps/:id/logs', requireAuth, (req,res) => { const service=serviceFor(req.params.id); if(!service)return res.status(400).json({error:'Unknown app'}); const logs=safeShell(`journalctl -u ${service} -n 200 --no-pager 2>/dev/null`); res.json({logs}); });
 app.get('/api/apps/:id/health-data', requireAuth, (req,res) => { const s=detectService(req.params.id) || {}; const service=serviceFor(req.params.id); const memory=s.pid && s.pid !== '-' ? safeShell(`ps -p ${s.pid} -o rss= | awk '{print $1 " KB"}'`) : '—'; const cpu=s.pid && s.pid !== '-' ? safeShell(`ps -p ${s.pid} -o %cpu= | xargs`) : '—'; res.json({...s,memory,cpu,enabled:s.enabled}); });
 
@@ -1484,9 +1509,9 @@ app.get('/api/apps/install/stream', (req, res) => {
 
 app.get('/api/apps/github/deploy/stream', (req,res) => {
   const token=getRequestToken(req); if(!isAuthedToken(token)) return res.status(401).json({error:'Unauthorized'});
-  const repo=String(req.query.repo||''); const name=String(req.query.name||'').replace(/[^a-zA-Z0-9_-]/g,''); const branch=String(req.query.branch||'main'); const port=String(req.query.port||'3000');
+  const repo=String(req.query.repo||''); const name=String(req.query.name||'').replace(/[^a-zA-Z0-9_-]/g,''); const branch=String(req.query.branch||'main'); const port=String(req.query.port||'3000'); const requestedPath=String(req.query.path||'');
   if(!/^https:\/\/(github\.com|[^/]+@github\.com)\//.test(repo)||!name||!/^[a-zA-Z0-9._/-]+$/.test(branch)||!/^[0-9]{1,5}$/.test(port)) return res.status(400).json({error:'Invalid deploy configuration'});
-  beginSse(res); (async()=>{try { const dir=`/opt/horeki/apps/${name}`; if(fs.existsSync(dir)) throw new Error('Install path already exists'); fs.mkdirSync('/opt/horeki/apps',{recursive:true}); sse(res,'Cloning repository'); await runStreaming(res,'git',['clone','--branch',branch,'--depth','1',repo,dir]); if(req.query.env) fs.writeFileSync(path.join(dir,'.env'),String(req.query.env)); const runtime=String(req.query.runtime||'Auto-detect'); const install=String(req.query.install||''); const build=String(req.query.build||''); const start=String(req.query.start||''); if(runtime==='Node.js'||(runtime==='Auto-detect'&&fs.existsSync(path.join(dir,'package.json')))){sse(res,'Installing dependencies');await runStreaming(res,'npm',['install'],{cwd:dir});if(build){sse(res,'Building project');await runStreaming(res,'sh',['-lc',build],{cwd:dir});}} const command=start || (runtime==='Python'?'python3 app.py':'npm start'); const unit=`[Unit]\nDescription=Horeki app ${name}\nAfter=network.target\n\n[Service]\nWorkingDirectory=${dir}\nExecStart=/bin/sh -lc '${command.replace(/'/g,"'\\\"'\\\"'")}'\nEnvironment=PORT=${port}\nRestart=always\n\n[Install]\nWantedBy=multi-user.target\n`; fs.writeFileSync(`/etc/systemd/system/${name}.service`,unit); await runStreaming(res,'systemctl',['daemon-reload']); await runStreaming(res,'systemctl',['enable','--now',`${name}.service`]); sse(res,'Health check complete','done');res.end();}catch(err){sse(res,err.message,'error');res.end();}})();
+  beginSse(res); (async()=>{try { const root='/opt/horeki/apps'; const relative=requestedPath.replace(/^\/opt\/horeki\/apps\/?/,'').replace(/^\/+/, ''); const dir=path.resolve(root,relative || name); if(dir!==root&&!dir.startsWith(`${root}${path.sep}`)) throw new Error('Install path must be under /opt/horeki/apps'); if(fs.existsSync(dir)) throw new Error('Install path already exists'); fs.mkdirSync(root,{recursive:true}); const saved=loadState().apps?.githubToken||''; const githubToken=String(req.query.githubToken||saved); const cloneRepo=githubToken&&repo.startsWith('https://github.com/')?repo.replace('https://github.com/',`https://x-access-token:${encodeURIComponent(githubToken)}@github.com/`):repo; sse(res,'Cloning repository'); await runStreaming(res,'git',['clone','--branch',branch,'--depth','1',cloneRepo,dir]); if(req.query.env) fs.writeFileSync(path.join(dir,'.env'),String(req.query.env)); const runtime=String(req.query.runtime||'Auto-detect'); const install=String(req.query.install||''); const build=String(req.query.build||''); const start=String(req.query.start||''); if(install){sse(res,'Running custom install command');await runStreaming(res,'sh',['-lc',install],{cwd:dir});}else if(runtime==='Node.js'||(runtime==='Auto-detect'&&fs.existsSync(path.join(dir,'package.json')))){sse(res,'Installing dependencies');await runStreaming(res,'npm',['install'],{cwd:dir});} if(build){sse(res,'Building project');await runStreaming(res,'sh',['-lc',build],{cwd:dir});} const command=start || (runtime==='Python'?'python3 app.py':'npm start'); const unit=`[Unit]\nDescription=Horeki app ${name}\nAfter=network.target\n\n[Service]\nWorkingDirectory=${dir}\nExecStart=/bin/sh -lc '${command.replace(/'/g,"'\\\"'\\\"'")}'\nEnvironment=PORT=${port}\nRestart=always\n\n[Install]\nWantedBy=multi-user.target\n`; fs.writeFileSync(`/etc/systemd/system/${name}.service`,unit); await runStreaming(res,'systemctl',['daemon-reload']); await runStreaming(res,'systemctl',['enable','--now',`${name}.service`]); sse(res,'Health check complete','done');res.end();}catch(err){sse(res,err.message,'error');res.end();}})();
 });
 app.put('/api/apps/settings', requireAuth, (req,res)=>{const state=loadState();state.apps={...(state.apps||{}),githubToken:String(req.body?.githubToken||'')};saveState(state);res.json({ok:true});});
 app.post('/api/apps/updates/check', requireAuth, (_req,res)=>res.json({ok:true,services:Object.keys(SERVICES_MAP).map(detectService)}));
