@@ -21,8 +21,19 @@ app.use((req, res, next) => {
   res.setHeader('Content-Security-Policy', "default-src 'self'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'");
   next();
 });
-app.use(cors({ origin(origin, cb) { if (!origin || (PANEL_ORIGIN && origin === PANEL_ORIGIN)) return cb(null, true); cb(new Error('Origin not allowed')); } }));
-app.use(express.json({ limit: '2mb' }));
+app.use((req, res, next) => {
+  const host = req.headers.host;
+  return cors({
+    origin(origin, cb) {
+      if (!origin) return cb(null, true);
+      if (PANEL_ORIGIN && origin === PANEL_ORIGIN) return cb(null, true);
+      try {
+        if (host && new URL(origin).host === host) return cb(null, true);
+      } catch {}
+      cb(new Error('Origin not allowed'));
+    }
+  })(req, res, next);
+});
 
 if (!fs.existsSync(DATA_DIR)) {
   fs.mkdirSync(DATA_DIR, { recursive: true });
