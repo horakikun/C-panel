@@ -364,7 +364,7 @@ export function Modal({ open, onClose, title, description, children, footer, siz
   return (
     <div className="fixed inset-0 z-[90] flex items-end sm:items-center justify-center p-0 sm:p-6">
       <div className="absolute inset-0 bg-black/55 backdrop-blur-sm anim-fade-in" onClick={onClose} />
-      <div role="dialog" className={cn("relative w-full glass-2 rounded-t-3xl sm:rounded-2xl anim-scale-in flex flex-col max-h-[92vh]", sizes[size])}>
+      <div role="dialog" aria-modal="true" aria-labelledby="panel-modal-title" className={cn("relative w-full glass-2 rounded-t-3xl sm:rounded-2xl anim-scale-in flex flex-col max-h-[92vh]", sizes[size])}>
         <div className="flex items-start justify-between gap-4 px-6 pt-5 pb-3 border-b border-line">
           <div className="flex items-start gap-3 min-w-0">
             {Icon && (
@@ -373,7 +373,7 @@ export function Modal({ open, onClose, title, description, children, footer, siz
               </span>
             )}
             <div className="min-w-0">
-              <h2 className="text-base font-semibold text-fg">{title}</h2>
+              <h2 id="panel-modal-title" className="text-base font-semibold text-fg">{title}</h2>
               {description && <p className="text-xs text-fg-3 mt-0.5">{description}</p>}
             </div>
           </div>

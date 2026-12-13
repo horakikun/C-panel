@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { execSync, spawn } from 'node:child_process';
+import { execSync, execFileSync, spawn, spawnSync } from 'node:child_process';
 import { collectMetrics, collectProcesses, collectServices, getLogSources, readLogs } from './monitoring.js';
 
 const app = express();
@@ -12,8 +12,17 @@ const PORT = process.env.HOREKI_API_PORT || 8091;
 const DATA_DIR = process.env.HOREKI_DATA_DIR || '/opt/horeki/data';
 const STATE_FILE = `${DATA_DIR}/state.json`;
 
-app.use(cors());
-app.use(express.json({ limit: '50mb' }));
+const PANEL_ORIGIN = process.env.HOREKI_PANEL_ORIGIN || '';
+app.disable('x-powered-by');
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Content-Security-Policy', "default-src 'self'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'");
+  next();
+});
+app.use(cors({ origin(origin, cb) { if (!origin || (PANEL_ORIGIN && origin === PANEL_ORIGIN)) return cb(null, true); cb(new Error('Origin not allowed')); } }));
+app.use(express.json({ limit: '2mb' }));
 
 if (!fs.existsSync(DATA_DIR)) {
   fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -25,7 +34,8 @@ function loadState() {
       admin: {
         username: 'admin',
         email: 'admin@horeki.local',
-        passwordHash: crypto.createHash('sha256').update('horeki1234').digest('hex'),
+        // A fresh install must set HOREKI_INITIAL_PASSWORD; no usable default exists.
+        passwordHash: hashPassword(process.env.HOREKI_INITIAL_PASSWORD || crypto.randomBytes(32).toString('hex')),
         googleClientId: ''
       },
       sessions: {},
@@ -49,6 +59,31 @@ function loadState() {
 
 function saveState(state) {
   fs.writeFileSync(STATE_FILE, JSON.stringify(state, null, 2));
+}
+
+const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+const LOGIN_MAX_FAILURES = 10;
+const loginFailures = new Map();
+const streamTickets = new Map();
+function hashPassword(password) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  return `scrypt$${salt}$${crypto.scryptSync(String(password), salt, 64).toString('hex')}`;
+}
+function verifyPassword(password, stored) {
+  const parts = String(stored || '').split('$');
+  if (parts.length !== 3 || parts[0] !== 'scrypt') return false;
+  const derived = crypto.scryptSync(String(password), parts[1], 64);
+  const expected = Buffer.from(parts[2], 'hex');
+  return expected.length === derived.length && crypto.timingSafeEqual(expected, derived);
+}
+function legacySha256(password) { return crypto.createHash('sha256').update(String(password)).digest('hex'); }
+function pruneSessions(state) {
+  const now = Date.now(); let changed = false;
+  for (const [token, session] of Object.entries(state.sessions || {})) {
+    if (!session?.expiresAt || session.expiresAt <= now) { delete state.sessions[token]; changed = true; }
+  }
+  if (changed) saveState(state);
 }
 
 // --- Real Server IPv4 Detection (Cached) ---
@@ -138,23 +173,27 @@ function getNetworkStats() {
 }
 
 function getRequestToken(req) {
-  const qToken = Array.isArray(req.query.token) ? req.query.token.find(Boolean) : req.query.token;
-  return (
-    (req.headers.authorization || '').replace('Bearer ', '').trim() ||
-    String(qToken || '').trim()
-  );
+  const bearer = (req.headers.authorization || '').replace('Bearer ', '').trim();
+  if (bearer) return bearer;
+  const ticket = String(req.query.ticket || '');
+  const item = streamTickets.get(ticket);
+  if (!item || item.expiresAt <= Date.now()) return '';
+  streamTickets.delete(ticket);
+  return item.token;
 }
 
 function isAuthedToken(token) {
   if (!token) return false;
   const state = loadState();
-  return Boolean(state.sessions && state.sessions[token]);
+  pruneSessions(state);
+  return Boolean(state.sessions && state.sessions[token] && state.sessions[token].expiresAt > Date.now());
 }
 
 function requireAuth(req, res, next) {
   const token = getRequestToken(req);
   const state = loadState();
-  if (!token || !state.sessions[token]) {
+  pruneSessions(state);
+  if (!token || !state.sessions[token] || state.sessions[token].expiresAt <= Date.now()) {
     return res.status(401).json({ error: 'Unauthorized' });
   }
   req.user = state.sessions[token];
@@ -163,20 +202,29 @@ function requireAuth(req, res, next) {
 
 // --- Public Health & Auth ---
 app.get('/api/health', (_req, res) => {
-  res.json({ ok: true, hostname: os.hostname(), uptime: os.uptime(), ips: getServerIps() });
+  res.json({ ok: true });
 });
 
 app.post('/api/auth/login', (req, res) => {
   const { username, password } = req.body || {};
+  const ip = req.ip || req.socket.remoteAddress || 'unknown';
+  const failures = loginFailures.get(ip) || [];
+  const recent = failures.filter((time) => time > Date.now() - LOGIN_WINDOW_MS);
+  if (recent.length >= LOGIN_MAX_FAILURES) return res.status(429).json({ error: 'Too many failed attempts. Try again later.' });
   const state = loadState();
-  const hash = crypto.createHash('sha256').update(String(password || '')).digest('hex');
+  const accountMatch = username === state.admin.username || username === state.admin.email;
+  const legacyMatch = legacySha256(password || '') === state.admin.passwordHash;
+  const passwordMatch = verifyPassword(password || '', state.admin.passwordHash) || legacyMatch;
 
-  if ((username === state.admin.username || username === state.admin.email) && hash === state.admin.passwordHash) {
+  if (accountMatch && passwordMatch) {
+    if (legacyMatch) state.admin.passwordHash = hashPassword(password);
     const token = crypto.randomBytes(24).toString('hex');
-    state.sessions[token] = { username: state.admin.username, email: state.admin.email, createdAt: Date.now() };
+    state.sessions[token] = { username: state.admin.username, email: state.admin.email, createdAt: Date.now(), expiresAt: Date.now() + SESSION_TTL_MS };
     saveState(state);
+    loginFailures.delete(ip);
     return res.json({ token, user: state.sessions[token] });
   }
+  loginFailures.set(ip, [...recent, Date.now()]);
   return res.status(401).json({ error: 'Invalid credentials' });
 });
 
@@ -186,6 +234,28 @@ app.post('/api/auth/logout', requireAuth, (req, res) => {
   delete state.sessions[token];
   saveState(state);
   res.json({ ok: true });
+});
+
+app.post('/api/auth/change-password', requireAuth, (req, res) => {
+  const { currentPassword, newPassword } = req.body || {};
+  if (typeof newPassword !== 'string' || newPassword.length < 12) return res.status(400).json({ error: 'Use a password of at least 12 characters.' });
+  const state = loadState();
+  if (!verifyPassword(currentPassword, state.admin.passwordHash) && legacySha256(currentPassword || '') !== state.admin.passwordHash) return res.status(401).json({ error: 'Current password is incorrect.' });
+  state.admin.passwordHash = hashPassword(newPassword);
+  const current = getRequestToken(req);
+  state.sessions = { [current]: { ...state.sessions[current], expiresAt: Date.now() + SESSION_TTL_MS } };
+  saveState(state);
+  res.json({ ok: true });
+});
+app.post('/api/auth/revoke-others', requireAuth, (req, res) => {
+  const state = loadState(); const current = getRequestToken(req);
+  state.sessions = state.sessions[current] ? { [current]: state.sessions[current] } : {};
+  saveState(state); res.json({ ok: true });
+});
+app.post('/api/auth/stream-ticket', requireAuth, (req, res) => {
+  const ticket = crypto.randomBytes(24).toString('hex');
+  streamTickets.set(ticket, { token: getRequestToken(req), expiresAt: Date.now() + 60_000 });
+  res.json({ ticket, expiresAt: Date.now() + 60_000 });
 });
 
 // --- Real Live System Stats + Real IPs ---
@@ -890,12 +960,14 @@ app.get('/api/domains', requireAuth, (_req, res) => {
 
 app.post('/api/domains', requireAuth, (req, res) => {
   const { domain, root, phpVersion = '8.3', proxyPort } = req.body || {};
-  const cleanDomain = String(domain || '').trim().toLowerCase().replace(/[^a-z0-9.-]/g, '');
-  if (!cleanDomain || !cleanDomain.includes('.')) {
+  const cleanDomain = String(domain || '').trim().toLowerCase();
+  if (!/^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/.test(cleanDomain)) {
     return res.status(400).json({ error: 'Valid domain required' });
   }
 
-  const webRoot = root ? String(root).trim() : `/var/www/${cleanDomain}`;
+  let webRoot;
+  try { webRoot = resolveSafePath(root || `/var/www/${cleanDomain}`, `/var/www`, { allowMissing: true }); } catch (err) { return res.status(400).json({ error: err.message }); }
+  if (/[;{}\r\n]/.test(webRoot)) return res.status(400).json({ error: 'Invalid document root' });
   const nginxAvail = `/etc/nginx/sites-available/${cleanDomain}.conf`;
   const nginxEnabled = `/etc/nginx/sites-enabled/${cleanDomain}.conf`;
 
@@ -910,11 +982,15 @@ app.post('/api/domains', requireAuth, (req, res) => {
       ? `server {\n    listen 80;\n    server_name ${cleanDomain} www.${cleanDomain};\n    location / {\n        proxy_pass http://127.0.0.1:${Number(proxyPort)};\n        proxy_set_header Host $host;\n        proxy_set_header X-Real-IP $remote_addr;\n    }\n}\n`
       : `server {\n    listen 80;\n    server_name ${cleanDomain} www.${cleanDomain};\n    root ${webRoot};\n    index index.html index.php;\n    location / {\n        try_files $uri $uri/ /index.html;\n    }\n}\n`;
 
-    fs.writeFileSync(nginxAvail, vhost);
+    const temp = `${nginxAvail}.${process.pid}.${Date.now()}.tmp`;
+    const previous = fs.existsSync(nginxAvail) ? fs.readFileSync(nginxAvail) : null;
+    fs.writeFileSync(temp, vhost, { mode: 0o640 });
+    fs.renameSync(temp, nginxAvail);
     if (!fs.existsSync(nginxEnabled)) {
       fs.symlinkSync(nginxAvail, nginxEnabled);
     }
-    execSync('nginx -t && systemctl reload nginx');
+    execFileSync('nginx', ['-t'], { stdio: 'pipe' });
+    execFileSync('systemctl', ['reload', 'nginx'], { stdio: 'pipe' });
 
     const state = loadState();
     const record = {
@@ -931,6 +1007,7 @@ app.post('/api/domains', requireAuth, (req, res) => {
     saveState(state);
     res.json({ domain: record });
   } catch (err) {
+    try { if (fs.existsSync(nginxEnabled)) fs.unlinkSync(nginxEnabled); } catch {}
     res.status(500).json({ error: err.message });
   }
 });
@@ -988,18 +1065,21 @@ app.delete('/api/mail/:id', requireAuth, (req, res) => {
 });
 
 // --- Real File Manager API ---
-function resolveSafePath(inputPath, fallback = '/var/www') {
+const FILE_ROOTS = ['/var/www', '/opt/horeki/apps'];
+function resolveSafePath(inputPath, fallback = '/var/www', { allowMissing = false } = {}) {
   const raw = String(inputPath || '').trim();
-  const base = raw || fallback;
-  return path.resolve('/', base.replace(/^\/+/, ''));
+  const target = path.resolve(raw || fallback);
+  const parent = allowMissing ? path.dirname(target) : target;
+  let real;
+  try { real = fs.realpathSync(parent); } catch { throw new Error('Path does not exist'); }
+  if (!FILE_ROOTS.some((root) => real === root || real.startsWith(`${root}${path.sep}`))) throw new Error('Path is outside approved file roots');
+  if (allowMissing && !FILE_ROOTS.some((root) => target === root || target.startsWith(`${root}${path.sep}`))) throw new Error('Path is outside approved file roots');
+  return target;
 }
 
 app.get('/api/files/list', requireAuth, (req, res) => {
-  const targetDir = resolveSafePath(req.query.path, '/var/www');
+  let targetDir; try { targetDir = resolveSafePath(req.query.path, '/var/www'); } catch (err) { return res.status(400).json({ error: err.message }); }
   try {
-    if (!fs.existsSync(targetDir)) {
-      fs.mkdirSync(targetDir, { recursive: true });
-    }
     const stat = fs.statSync(targetDir);
     if (!stat.isDirectory()) {
       return res.status(400).json({ error: 'Not a directory' });
@@ -1036,7 +1116,7 @@ app.get('/api/files/list', requireAuth, (req, res) => {
 });
 
 app.get('/api/files/read', requireAuth, (req, res) => {
-  const filePath = resolveSafePath(req.query.path, '');
+  let filePath; try { filePath = resolveSafePath(req.query.path, ''); } catch (err) { return res.status(400).json({ error: err.message }); }
   if (!filePath || !fs.existsSync(filePath)) {
     return res.status(404).json({ error: 'File not found' });
   }
@@ -1048,9 +1128,16 @@ app.get('/api/files/read', requireAuth, (req, res) => {
   const content = fs.readFileSync(filePath, 'utf8');
   res.json({ path: filePath, content, size: s.size });
 });
+app.get('/api/files/download', requireAuth, (req, res) => {
+  let filePath; try { filePath = resolveSafePath(req.query.path, ''); } catch (err) { return res.status(400).json({ error: err.message }); }
+  try {
+    if (!fs.statSync(filePath).isFile()) return res.status(400).json({ error: 'Cannot download a directory' });
+    return res.download(filePath, path.basename(filePath));
+  } catch { return res.status(404).json({ error: 'File not found' }); }
+});
 
 app.post('/api/files/save', requireAuth, (req, res) => {
-  const filePath = resolveSafePath(req.body?.path, '');
+  let filePath; try { filePath = resolveSafePath(req.body?.path, '', { allowMissing: true }); } catch (err) { return res.status(400).json({ error: err.message }); }
   if (!filePath) return res.status(400).json({ error: 'Path required' });
   try {
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
@@ -1062,7 +1149,7 @@ app.post('/api/files/save', requireAuth, (req, res) => {
 });
 
 app.post('/api/files/upload', requireAuth, (req, res) => {
-  const filePath = resolveSafePath(req.body?.path, '');
+  let filePath; try { filePath = resolveSafePath(req.body?.path, '', { allowMissing: true }); } catch (err) { return res.status(400).json({ error: err.message }); }
   const base64Data = String(req.body?.base64 ?? '');
   if (!filePath) return res.status(400).json({ error: 'File path required' });
   if (!base64Data) return res.status(400).json({ error: 'Empty file payload' });
@@ -1077,7 +1164,7 @@ app.post('/api/files/upload', requireAuth, (req, res) => {
 });
 
 app.post('/api/files/mkdir', requireAuth, (req, res) => {
-  const dirPath = resolveSafePath(req.body?.path, '');
+  let dirPath; try { dirPath = resolveSafePath(req.body?.path, '', { allowMissing: true }); } catch (err) { return res.status(400).json({ error: err.message }); }
   if (!dirPath) return res.status(400).json({ error: 'Path required' });
   try {
     fs.mkdirSync(dirPath, { recursive: true });
@@ -1088,8 +1175,7 @@ app.post('/api/files/mkdir', requireAuth, (req, res) => {
 });
 
 app.post('/api/files/rename', requireAuth, (req, res) => {
-  const oldPath = resolveSafePath(req.body?.oldPath, '');
-  const newPath = resolveSafePath(req.body?.newPath, '');
+  let oldPath; let newPath; try { oldPath = resolveSafePath(req.body?.oldPath, ''); newPath = resolveSafePath(req.body?.newPath, '', { allowMissing: true }); } catch (err) { return res.status(400).json({ error: err.message }); }
   if (!oldPath || !newPath) return res.status(400).json({ error: 'Both oldPath and newPath required' });
   try {
     fs.renameSync(oldPath, newPath);
@@ -1100,7 +1186,7 @@ app.post('/api/files/rename', requireAuth, (req, res) => {
 });
 
 app.post('/api/files/delete', requireAuth, (req, res) => {
-  const target = resolveSafePath(req.body?.path, '');
+  let target; try { target = resolveSafePath(req.body?.path, ''); } catch (err) { return res.status(400).json({ error: err.message }); }
   if (!target || target === '/' || target === '/var/www' || target === '/opt/horeki/app') {
     return res.status(400).json({ error: 'Refusing to delete protected root directory' });
   }
@@ -1129,7 +1215,7 @@ app.get('/api/ftp/users', requireAuth, (_req, res) => {
 app.post('/api/ftp/users', requireAuth, (req, res) => {
   const { username, password, directory = '/var/www' } = req.body || {};
   const cleanUser = String(username || '').trim().toLowerCase().replace(/[^a-z0-9_-]/g, '');
-  const cleanDir = resolveSafePath(directory, '/var/www');
+  let cleanDir; try { cleanDir = resolveSafePath(directory, '/var/www'); } catch (err) { return res.status(400).json({ error: err.message }); }
   if (!cleanUser || !password || String(password).length < 6) {
     return res.status(400).json({ error: 'Username and password (min 6 chars) required' });
   }
@@ -1137,11 +1223,12 @@ app.post('/api/ftp/users', requireAuth, (req, res) => {
   try {
     fs.mkdirSync(cleanDir, { recursive: true });
     try {
-      execSync(`id -u ${cleanUser}`, { stdio: 'ignore' });
+      execFileSync('id', ['-u', cleanUser], { stdio: 'ignore' });
     } catch {
-      execSync(`useradd -m -d "${cleanDir}" -s /usr/sbin/nologin ${cleanUser}`);
+      // SFTP uses sshd's internal-sftp; nologin intentionally prevents interactive SSH.
+      execFileSync('useradd', ['-m', '-d', cleanDir, '-s', '/usr/sbin/nologin', cleanUser], { stdio: 'pipe' });
     }
-    execSync(`echo "${cleanUser}:${password}" | chpasswd`);
+    execFileSync('chpasswd', [], { input: `${cleanUser}:${String(password)}\n`, stdio: ['pipe', 'pipe', 'pipe'] });
 
     const state = loadState();
     if (!state.ftpUsers) state.ftpUsers = [];
@@ -1170,7 +1257,7 @@ app.delete('/api/ftp/users/:username', requireAuth, (req, res) => {
   }
   try {
     try {
-      execSync(`userdel ${cleanUser}`, { stdio: 'ignore' });
+      execFileSync('userdel', [cleanUser], { stdio: 'ignore' });
     } catch {
       // Ignore if already deleted on OS
     }
@@ -1298,6 +1385,8 @@ app.get('/api/apps/services', requireAuth, (_req,res)=>{
 });
 
 app.post('/api/apps/service/control', requireAuth, (req,res)=>{
+  return res.status(410).json({ error: 'Legacy service route disabled. Use /api/apps/:id/action.' });
+  /* legacy implementation retained below only for upgrade compatibility */
   const { name, action } = req.body||{};
   if(!name||!action) return res.status(400).json({error:'name and action required'});
   const cfg = SERVICES_MAP[name];
@@ -1312,6 +1401,7 @@ app.post('/api/apps/service/control', requireAuth, (req,res)=>{
 });
 
 app.get('/api/apps/service/config', requireAuth, (req,res)=>{
+  return res.status(410).json({ error: 'Legacy config route disabled. Use /api/apps/:id/config.' });
   const name = String(req.query.name||'');
   if(!name) return res.status(400).json({error:'name required'});
   const paths = {
@@ -1328,6 +1418,7 @@ app.get('/api/apps/service/config', requireAuth, (req,res)=>{
 });
 
 app.post('/api/apps/service/config/save', requireAuth, (req,res)=>{
+  return res.status(410).json({ error: 'Legacy config route disabled. Use /api/apps/:id/config.' });
   const { name, content } = req.body||{};
   if(!name||typeof content!=='string') return res.status(400).json({error:'invalid'});
   const paths = {
@@ -1349,6 +1440,7 @@ app.post('/api/apps/service/config/save', requireAuth, (req,res)=>{
 });
 
 app.get('/api/apps/service/logs', requireAuth, (req,res)=>{
+  return res.status(410).json({ error: 'Legacy logs route disabled. Use /api/apps/:id/logs.' });
   const name = String(req.query.name||'');
   const lines = Number(req.query.lines||200);
   if(!name) return res.status(400).json({error:'name required'});
@@ -1361,6 +1453,7 @@ app.get('/api/apps/service/logs', requireAuth, (req,res)=>{
 
 // GitHub install SSE
 app.get('/api/apps/github/install', (req,res)=>{
+  return res.status(410).json({ error: 'Legacy GitHub install route disabled.' });
   const token = getRequestToken(req);
   if(!isAuthedToken(token)) return res.status(401).json({error:'Unauthorized'});
   const repo = String(req.query.repo||'');
@@ -1440,7 +1533,7 @@ function appConfigPath(name) {
   const cfg = {
     nginx: '/etc/nginx/nginx.conf',
     mysql: '/etc/mysql/my.cnf', mariadb: '/etc/mysql/my.cnf',
-    redis: '/etc/redis/redis.conf'
+    redis: '/etc/redis/redis.conf', ollama: '/etc/systemd/system/ollama.service', docker: '/etc/docker/daemon.json'
   };
   if (name === 'php-fpm') return safeShell("find /etc/php -path '*/fpm/php.ini' -type f 2>/dev/null | sort -V | tail -n1") || null;
   if (name === 'postgresql') return safeShell("find /etc/postgresql -path '*/main/postgresql.conf' -type f 2>/dev/null | sort -V | tail -n1") || null;
@@ -1448,7 +1541,8 @@ function appConfigPath(name) {
   const clean = safeServiceName(name);
   return clean ? `/opt/horeki/apps/${clean}/.env` : null;
 }
-function serviceFor(name) { return serviceConfig(name)?.service || safeServiceName(name); }
+function isRegisteredApp(name) { const clean = safeServiceName(name); return Boolean(clean && fs.existsSync(path.join('/opt/horeki/apps', clean))); }
+function serviceFor(name) { return serviceConfig(name)?.service || (isRegisteredApp(name) ? safeServiceName(name) : null); }
 function environmentPath(name) {
   const clean = safeServiceName(name);
   if (!clean) return null;
@@ -1477,7 +1571,8 @@ app.get('/api/apps/:id/health', requireAuth, (req, res) => {
   const active = safeShell(`systemctl is-active ${service} 2>/dev/null`) === 'active';
   const binary = SERVICES_MAP[req.params.id]?.bin;
   const binaryFound = binary ? Boolean(safeShell(`command -v ${binary}`)) : true;
-  const portOk = !serviceData.ports?.length || serviceData.ports.length > 0;
+  const expectedPorts = SERVICES_MAP[req.params.id]?.ports || [];
+  const portOk = expectedPorts.length === 0 || expectedPorts.every((port) => serviceData.ports?.includes(port));
   const ok = active && binaryFound && portOk;
   res.json({ ok, message: ok ? 'Health check passed: service, binary, and configured ports are available.' : `Health check failed: ${!active ? 'service is not active' : !binaryFound ? 'binary is not installed' : 'configured port is not listening'}.` });
 });
@@ -1489,12 +1584,14 @@ app.get('/api/apps/:id/config', requireAuth, (req, res) => {
 app.put('/api/apps/:id/config', requireAuth, (req, res) => {
   const file = appConfigPath(req.params.id); const content = req.body?.content;
   if (!file || typeof content !== 'string') return res.status(400).json({ error: 'Invalid config content' });
+  let original = null;
   try {
-    fs.mkdirSync(path.dirname(file), { recursive:true }); if (fs.existsSync(file)) fs.copyFileSync(file, `${file}.bak`); fs.writeFileSync(file, content, 'utf8');
+    fs.mkdirSync(path.dirname(file), { recursive:true }); original = fs.existsSync(file) ? fs.readFileSync(file) : null;
+    const temp = `${file}.${process.pid}.${Date.now()}.tmp`; fs.writeFileSync(temp, content, 'utf8'); fs.renameSync(temp, file);
     let test = 'Saved with .bak backup.';
     if (req.params.id === 'nginx') { execSync('nginx -t', { stdio:'pipe' }); execSync('systemctl reload nginx', { stdio:'pipe' }); test = 'Nginx configuration tested and reloaded.'; }
     res.json({ ok:true, test });
-  } catch (err) { res.status(400).json({ error:String(err.stderr || err.message || err) }); }
+  } catch (err) { try { if (original === null) fs.rmSync(file, { force: true }); else fs.writeFileSync(file, original); } catch {} res.status(400).json({ error:String(err.stderr || err.message || err) }); }
 });
 app.get('/api/apps/:id/environment', requireAuth, (req,res) => { const file=environmentPath(req.params.id); if(file) return res.json({path:file,content:fs.existsSync(file)?fs.readFileSync(file,'utf8'):''}); res.json(serviceEnvironment(req.params.id)); });
 app.put('/api/apps/:id/environment', requireAuth, (req,res) => { const content=req.body?.content; if(typeof content !== 'string') return res.status(400).json({error:'Invalid environment'}); const file=environmentPath(req.params.id); try { if(file){fs.mkdirSync(path.dirname(file),{recursive:true});if(fs.existsSync(file))fs.copyFileSync(file,`${file}.bak`);fs.writeFileSync(file,content);}else{const service=serviceFor(req.params.id);if(!service)return res.status(400).json({error:'Unknown app'});const dir=`/etc/systemd/system/${service}.service.d`;fs.mkdirSync(dir,{recursive:true});const override=path.join(dir,'override.conf');if(fs.existsSync(override))fs.copyFileSync(override,`${override}.bak`);fs.writeFileSync(override,`[Service]\nEnvironment=${content}\n`);execSync('systemctl daemon-reload',{stdio:'pipe'});}res.json({ok:true});} catch(err){res.status(500).json({error:err.message});} });
@@ -1515,6 +1612,9 @@ app.get('/api/apps/github/deploy/stream', (req,res) => {
 });
 app.put('/api/apps/settings', requireAuth, (req,res)=>{const state=loadState();state.apps={...(state.apps||{}),githubToken:String(req.body?.githubToken||'')};saveState(state);res.json({ok:true});});
 app.post('/api/apps/updates/check', requireAuth, (_req,res)=>res.json({ok:true,services:Object.keys(SERVICES_MAP).map(detectService)}));
+
+// The integration is intentionally absent until a configured provider exists; the page stays honest.
+app.get('/api/cloudflare', requireAuth, (_req, res) => res.json({ configured: false, status: 'Not configured' }));
 
 app.listen(PORT, '127.0.0.1', () => {
   console.log(`Horeki Backend Agent listening on 127.0.0.1:${PORT}`);

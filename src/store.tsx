@@ -106,6 +106,10 @@ const defaultPrefs: Prefs = {
   twoFactor: false,
   ipWhitelist: [],
 };
+const pathToPage: Record<string, Page> = {
+  '/': 'overview', '/domains': 'domains', '/databases': 'databases', '/files': 'files', '/ai': 'ai', '/email': 'email', '/ssl': 'ssl', '/backups': 'backups', '/apps': 'apps', '/software': 'software', '/cron': 'cron', '/logs': 'logs', '/terminal': 'terminal', '/cloudflare': 'cloudflare', '/deploy': 'deploy', '/settings': 'settings',
+};
+const pageToPath = Object.fromEntries(Object.entries(pathToPage).map(([url, page]) => [page, url])) as Record<Page, string>;
 
 export function PanelProvider({ children }: { children: ReactNode }) {
   const [loggedIn, setLoggedIn] = useState<boolean>(() => !!getToken());
@@ -133,7 +137,7 @@ export function PanelProvider({ children }: { children: ReactNode }) {
     }
   }, [theme]);
 
-  const [page, setPage] = useState<Page>("overview");
+  const [page, setPage] = useState<Page>(() => pathToPage[window.location.pathname] || "overview");
   const [params, setParams] = useState<NavParams>({});
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
@@ -166,7 +170,7 @@ export function PanelProvider({ children }: { children: ReactNode }) {
       setToken(data.token);
       setUser({ ...M.user, username: data.user.username, email: data.user.email, plan: "Self-Hosted Node" });
       setLoggedIn(true);
-      setPage("overview");
+      setPage(pathToPage[window.location.pathname] || "overview");
       setParams({});
       try {
         if (remember) localStorage.setItem("horeki-user", data.user.username);
@@ -193,6 +197,7 @@ export function PanelProvider({ children }: { children: ReactNode }) {
   const navigate = useCallback((p: Page, pr: NavParams = {}) => {
     setPage(p);
     setParams(pr);
+    window.history.pushState({ page: p, params: pr }, "", pageToPath[p] || "/");
     setMobileNavOpen(false);
     try {
       window.scrollTo({ top: 0 });
@@ -200,6 +205,16 @@ export function PanelProvider({ children }: { children: ReactNode }) {
       /* ignore */
     }
   }, []);
+
+  useEffect(() => {
+    const onPopState = () => { setPage(pathToPage[window.location.pathname] || "overview"); setParams({}); };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, []);
+  useEffect(() => {
+    const label = page === "overview" ? "Overview" : page.replace(/(^|-)\w/g, (m) => m.toUpperCase()).replace("-", " ");
+    document.title = `Horeki c-Panel — ${label}`;
+  }, [page]);
 
   /* real live server telemetry */
   const [metrics, setMetrics] = useState<Metrics>({ cpu: [], mem: [], rx: [], tx: [], cores: [] }); // real samples only — filled by /api/stats, never seeded

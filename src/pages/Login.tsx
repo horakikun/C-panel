@@ -181,21 +181,8 @@ export function Login() {
                   </>
                 )}
               </Button>
-            <p className="mt-3 text-center text-[11px] text-fg-3">Preview demo account (Supabase Auth): <span className="font-mono text-fg-2">admin@horeki.local</span> · <span className="font-mono text-fg-2">password123</span><br/>On your Ubuntu server, use the horeki-api admin you configured.</p>
+            <p className="mt-3 text-center text-[11px] text-fg-3">Use the administrator credentials configured for this panel.</p>
           </form>
-
-            <div className="divider-text my-6">default credentials</div>
-            <button
-              type="button"
-              onClick={() => {
-                setUsername("admin");
-                setPassword("horeki1234");
-                setErrors({});
-              }}
-              className="w-full rounded-xl border border-dashed border-line-2 p-3 text-xs text-fg-2 hover:border-accent/60 hover:text-fg transition"
-            >
-              Tap to fill default <span className="font-mono text-fg">admin</span> · <span className="font-mono text-fg">horeki1234</span>
-            </button>
 
             <div className="mt-6 grid grid-cols-3 gap-2 text-[11px] text-fg-3">
               <span className="flex items-center gap-1.5 justify-center">
@@ -234,8 +221,8 @@ export function Login() {
         footer={<Button onClick={() => setResetOpen(false)}>Close</Button>}
       >
         <div className="rounded-xl border border-line bg-field p-4 text-xs text-fg-2 space-y-2">
-          <p>Run this command inside your server terminal to reset state:</p>
-          <code className="block rounded bg-black/40 p-2 font-mono text-fg">rm -f /opt/horeki/data/state.json && systemctl restart horeki-api</code>
+          <p>Reset only the administrator password; do not delete panel state:</p>
+          <code className="block rounded bg-black/40 p-2 font-mono text-fg">HOREKI_INITIAL_PASSWORD='choose-a-new-password' node /opt/horeki/app/src/server/reset-password.js</code>
         </div>
       </Modal>
     </div>

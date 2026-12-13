@@ -104,8 +104,9 @@ export function Files() {
   };
 
   useEffect(() => {
-    loadDir("/var/www");
-  }, []);
+    const requested = typeof p.params.path === "string" ? p.params.path : "/var/www";
+    loadDir(requested.startsWith("/var/www") || requested.startsWith("/opt/horeki/apps") ? requested : "/var/www");
+  }, [p.params.path]);
 
   const loadFtp = async () => {
     try {
