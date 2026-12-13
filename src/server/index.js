@@ -1214,12 +1214,30 @@ function safeShell(cmd) {
   try { return execSync(cmd, { stdio:['ignore','pipe','pipe'], timeout:10000 }).toString().trim(); } catch(e){ return ''; }
 }
 
+function formatUptimeFromTimestamp(ts) {
+  if(!ts) return '—';
+  const d = new Date(ts);
+  if(isNaN(d.getTime())) return '—';
+  const diff = Math.floor((Date.now() - d.getTime())/1000);
+  if(diff < 60) return `${diff}s`;
+  const m = Math.floor(diff/60);
+  if(m < 60) return `${m}m`;
+  const h = Math.floor(m/60);
+  const remM = m%60;
+  if(h < 24) return `${h}h ${remM}m`;
+  const days = Math.floor(h/24);
+  const remH = h%24;
+  return `${days}d ${remH}h`;
+}
+
 function detectService(key) {
   const cfg = SERVICES_MAP[key];
   if(!cfg) return null;
   const which = safeShell(`which ${cfg.bin}`);
-  const version = which ? safeShell(`${cfg.bin} --version 2>&1 | head -n1`) : '';
-  let status='inactive', enabled='no', pid='-', uptime='-';
+  let rawVersion = which ? safeShell(`${cfg.bin} --version 2>&1 | head -n1`) : '';
+  const m = rawVersion.match(/\d+\.\d+(\.\d+)?/);
+  const version = m ? m[0] : (rawVersion ? rawVersion.split(/\s+/)[0] : '');
+  let status='inactive', enabled='no', pid='-', uptime='—';
   try {
     const sys = safeShell(`systemctl is-active ${cfg.service} 2>/dev/null`);
     status = sys==='active'?'active':'inactive';
@@ -1227,8 +1245,10 @@ function detectService(key) {
     enabled = en==='enabled'?'yes':'no';
     const pidOut = safeShell(`systemctl show -p MainPID ${cfg.service} 2>/dev/null | cut -d= -f2`);
     if(pidOut && pidOut!=='0'){ pid=pidOut; }
-    const up = safeShell(`systemctl show -p ActiveEnterTimestamp ${cfg.service} 2>/dev/null | cut -d= -f2`);
-    if(up) uptime = up.split(' ')[0];
+    if(status==='active'){
+      const ts = safeShell(`systemctl show -p ActiveEnterTimestamp ${cfg.service} 2>/dev/null | cut -d= -f2`);
+      uptime = formatUptimeFromTimestamp(ts);
+    }
   } catch {}
   if(status==='inactive' && which){
     const proc = safeShell(`pgrep -x ${cfg.bin}`);
@@ -1237,7 +1257,7 @@ function detectService(key) {
   const ports = cfg.ports.filter(p=>{
     try { const out = safeShell(`ss -tlnp | grep ':${p} ' `); return out.length>0; } catch { return false; }
   });
-  return { name:key, bin:cfg.bin, version: version.split(/\s+/)[0]||version, status, enabled, pid, uptime, ports };
+  return { name:key, bin:cfg.bin, version, status, enabled, pid, uptime, ports };
 }
 
 app.get('/api/apps/store/catalog', requireAuth, (_req,res)=>{
@@ -1321,6 +1341,56 @@ app.get('/api/apps/service/logs', requireAuth, (req,res)=>{
     const out = safeShell(`journalctl -u ${svc} -n ${lines} --no-pager 2>/dev/null | tail -n ${lines}`);
     res.json({ logs: out });
   } catch(e){ res.json({ logs:'' }); }
+});
+
+app.get('/api/apps/install/stream', (req,res)=>{
+  const token = getRequestToken(req);
+  if(!isAuthedToken(token)) return res.status(401).json({error:'Unauthorized'});
+  const id = String(req.query.id||'');
+  if(!id) return res.status(400).end('id required');
+  res.setHeader('Content-Type','text/event-stream');
+  res.setHeader('Cache-Control','no-cache');
+  res.setHeader('Connection','keep-alive');
+  res.flushHeaders?.();
+  const send = (msg)=> res.write(`data: ${JSON.stringify({message:msg})}\n\n`);
+  const pkgMap = {
+    nginx:'nginx',
+    'php-fpm':'php8.2-fpm',
+    mysql:'mysql-server',
+    postgresql:'postgresql',
+    redis:'redis-server',
+    nodejs:'nodejs',
+    python:'python3',
+    docker:'docker.io',
+    pm2:'npm install -g pm2',
+    ollama:'ollama',
+  };
+  const cmd = pkgMap[id];
+  if(!cmd) { send(`Unknown package ${id}`); res.end(); return; }
+  (async ()=>{
+    try {
+      send(`Preparing installation for ${id}`);
+      send(`Running: apt-get update`);
+      safeShell('DEBIAN_FRONTEND=noninteractive apt-get update -y');
+      if(cmd.includes('npm')){
+        send(`Running: ${cmd}`);
+        safeShell(cmd);
+      } else {
+        send(`Running: apt-get install -y ${cmd}`);
+        safeShell(`DEBIAN_FRONTEND=noninteractive apt-get install -y ${cmd}`);
+      }
+      send(`Enabling service`);
+      const svc = SERVICES_MAP[id]?.service;
+      if(svc) safeShell(`systemctl enable ${svc} && systemctl restart ${svc}`);
+      send('Installation complete');
+      res.write(`event: done\ndata: {}\n\n`);
+      res.end();
+    } catch(e){
+      send(`Error: ${e.message}`);
+      res.end();
+    }
+  })();
+  req.on('close',()=>{ try{res.end();}catch{} });
 });
 
 // GitHub install SSE
