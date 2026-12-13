@@ -13,6 +13,7 @@ import { BackupsPage, CronPage, EmailPage, SettingsPage, SoftwarePage } from "./
 import { LogsPage } from "./pages/Monitoring";
 import { CloudflarePage } from "./pages/Cloudflare";
 import { TerminalPage } from "./pages/Terminal";
+import { AppsPage } from "./pages/Apps";
 import { AIChatDrawer } from "./components/ai";
 import { Button, Logo, ToneIcon } from "./components/ui";
 
@@ -116,6 +117,9 @@ function Root() {
       break;
     case "deploy":
       page = <DeployPage />;
+      break;
+    case "apps":
+      page = <AppsPage />;
       break;
     default:
       page = <Overview />;

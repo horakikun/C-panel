@@ -13,7 +13,8 @@ export type Page =
   | "terminal"
   | "cloudflare"
   | "deploy"
-  | "settings";
+  | "settings"
+  | "apps";
 
 export type DomainStatus = "active" | "provisioning" | "suspended";
 

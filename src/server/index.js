@@ -1182,6 +1182,190 @@ app.delete('/api/ftp/users/:username', requireAuth, (req, res) => {
   }
 });
 
+// --- App & Module Store & Manager Backend ---
+
+const APP_CATALOG = [
+  { id:'nginx', name:'Nginx Web Server', category:'Web Server', desc:'High-performance web server & reverse proxy', icon:'server' },
+  { id:'php-fpm', name:'PHP-FPM', category:'Runtime', desc:'PHP FastCGI Process Manager', icon:'code' },
+  { id:'mysql', name:'MySQL / MariaDB', category:'Database', desc:'Relational database server', icon:'database' },
+  { id:'postgresql', name:'PostgreSQL', category:'Database', desc:'Advanced open source database', icon:'database' },
+  { id:'redis', name:'Redis', category:'Database', desc:'In-memory data store & cache', icon:'zap' },
+  { id:'nodejs', name:'Node.js', category:'Runtime', desc:'JavaScript runtime', icon:'layers' },
+  { id:'python', name:'Python 3', category:'Runtime', desc:'Python programming language', icon:'file-code' },
+  { id:'docker', name:'Docker Engine', category:'DevOps', desc:'Container platform', icon:'wrench' },
+  { id:'pm2', name:'PM2 Process Manager', category:'DevOps', desc:'Production process manager for Node.js', icon:'bot' },
+  { id:'ollama', name:'Ollama AI', category:'AI & Automation', desc:'Run local LLMs', icon:'bot' },
+];
+
+const SERVICES_MAP = {
+  nginx: { bin:'nginx', service:'nginx', ports:['80','443'] },
+  'php-fpm': { bin:'php-fpm', service:'php8.2-fpm', ports:['9000'] },
+  mysql: { bin:'mysqld', service:'mysql', ports:['3306'] },
+  mariadb: { bin:'mariadbd', service:'mariadb', ports:['3306'] },
+  postgresql: { bin:'postgres', service:'postgresql', ports:['5432'] },
+  redis: { bin:'redis-server', service:'redis-server', ports:['6379'] },
+  nodejs: { bin:'node', service:'node', ports:[] },
+  python: { bin:'python3', service:'python3', ports:[] },
+  docker: { bin:'dockerd', service:'docker', ports:['2375'] },
+  pm2: { bin:'pm2', service:'pm2', ports:[] },
+};
+
+function safeShell(cmd) {
+  try { return execSync(cmd, { stdio:['ignore','pipe','pipe'], timeout:10000 }).toString().trim(); } catch(e){ return ''; }
+}
+
+function detectService(key) {
+  const cfg = SERVICES_MAP[key];
+  if(!cfg) return null;
+  const which = safeShell(`which ${cfg.bin}`);
+  const version = which ? safeShell(`${cfg.bin} --version 2>&1 | head -n1`) : '';
+  let status='inactive', enabled='no', pid='-', uptime='-';
+  try {
+    const sys = safeShell(`systemctl is-active ${cfg.service} 2>/dev/null`);
+    status = sys==='active'?'active':'inactive';
+    const en = safeShell(`systemctl is-enabled ${cfg.service} 2>/dev/null`);
+    enabled = en==='enabled'?'yes':'no';
+    const pidOut = safeShell(`systemctl show -p MainPID ${cfg.service} 2>/dev/null | cut -d= -f2`);
+    if(pidOut && pidOut!=='0'){ pid=pidOut; }
+    const up = safeShell(`systemctl show -p ActiveEnterTimestamp ${cfg.service} 2>/dev/null | cut -d= -f2`);
+    if(up) uptime = up.split(' ')[0];
+  } catch {}
+  if(status==='inactive' && which){
+    const proc = safeShell(`pgrep -x ${cfg.bin}`);
+    if(proc) { status='active'; pid=proc.split('\n')[0]; }
+  }
+  const ports = cfg.ports.filter(p=>{
+    try { const out = safeShell(`ss -tlnp | grep ':${p} ' `); return out.length>0; } catch { return false; }
+  });
+  return { name:key, bin:cfg.bin, version: version.split(/\s+/)[0]||version, status, enabled, pid, uptime, ports };
+}
+
+app.get('/api/apps/store/catalog', requireAuth, (_req,res)=>{
+  res.json({ items: APP_CATALOG.map(i=>({...i, installed:false})) });
+});
+
+app.get('/api/apps/services', requireAuth, (_req,res)=>{
+  const results = Object.keys(SERVICES_MAP).map(k=>detectService(k)).filter(Boolean);
+  // also detect custom apps under /opt/horeki/apps
+  try {
+    const appsDir = '/opt/horeki/apps';
+    if(fs.existsSync(appsDir)){
+      const dirs = fs.readdirSync(appsDir);
+      dirs.forEach(d=>{
+        const svc = `${d}.service`;
+        const status = safeShell(`systemctl is-active ${svc} 2>/dev/null`)==='active'?'active':'inactive';
+        results.push({ name:d, version:'custom', status, enabled:'no', pid:'-', uptime:'-', ports:[] });
+      });
+    }
+  } catch {}
+  res.json({ services: results });
+});
+
+app.post('/api/apps/service/control', requireAuth, (req,res)=>{
+  const { name, action } = req.body||{};
+  if(!name||!action) return res.status(400).json({error:'name and action required'});
+  const cfg = SERVICES_MAP[name];
+  const svc = cfg ? cfg.service : name;
+  try {
+    const cmd = `systemctl ${action} ${svc}`;
+    safeShell(cmd);
+    res.json({ ok:true });
+  } catch(e){
+    res.status(500).json({error:e.message});
+  }
+});
+
+app.get('/api/apps/service/config', requireAuth, (req,res)=>{
+  const name = String(req.query.name||'');
+  if(!name) return res.status(400).json({error:'name required'});
+  const paths = {
+    nginx:'/etc/nginx/nginx.conf',
+    'php-fpm':'/etc/php/8.2/fpm/php.ini',
+    mysql:'/etc/mysql/my.cnf',
+    mariadb:'/etc/mysql/my.cnf',
+    postgresql:'/etc/postgresql/15/main/postgresql.conf',
+    redis:'/etc/redis/redis.conf',
+  };
+  const p = paths[name];
+  if(!p || !fs.existsSync(p)) return res.json({content:''});
+  try { res.json({content: fs.readFileSync(p,'utf8')}); } catch(e){ res.json({content:''}); }
+});
+
+app.post('/api/apps/service/config/save', requireAuth, (req,res)=>{
+  const { name, content } = req.body||{};
+  if(!name||typeof content!=='string') return res.status(400).json({error:'invalid'});
+  const paths = {
+    nginx:'/etc/nginx/nginx.conf',
+    'php-fpm':'/etc/php/8.2/fpm/php.ini',
+    mysql:'/etc/mysql/my.cnf',
+    mariadb:'/etc/mysql/my.cnf',
+    postgresql:'/etc/postgresql/15/main/postgresql.conf',
+    redis:'/etc/redis/redis.conf',
+  };
+  const p = paths[name];
+  if(!p) return res.status(400).json({error:'unsupported'});
+  try {
+    fs.writeFileSync(`${p}.bak`, fs.readFileSync(p,'utf8'));
+    fs.writeFileSync(p, content);
+    safeShell(`systemctl reload ${SERVICES_MAP[name]?.service||name}`);
+    res.json({ ok:true });
+  } catch(e){ res.status(500).json({error:e.message}); }
+});
+
+app.get('/api/apps/service/logs', requireAuth, (req,res)=>{
+  const name = String(req.query.name||'');
+  const lines = Number(req.query.lines||200);
+  if(!name) return res.status(400).json({error:'name required'});
+  try {
+    const svc = SERVICES_MAP[name]?.service||name;
+    const out = safeShell(`journalctl -u ${svc} -n ${lines} --no-pager 2>/dev/null | tail -n ${lines}`);
+    res.json({ logs: out });
+  } catch(e){ res.json({ logs:'' }); }
+});
+
+// GitHub install SSE
+app.get('/api/apps/github/install', (req,res)=>{
+  const token = getRequestToken(req);
+  if(!isAuthedToken(token)) return res.status(401).json({error:'Unauthorized'});
+  const repo = String(req.query.repo||'');
+  const appName = String(req.query.name||'app');
+  const branch = String(req.query.branch||'main');
+  const port = String(req.query.port||'3000');
+  if(!repo) return res.status(400).end('repo required');
+  res.setHeader('Content-Type','text/event-stream');
+  res.setHeader('Cache-Control','no-cache');
+  res.setHeader('Connection','keep-alive');
+  res.flushHeaders?.();
+  const send = (msg)=> res.write(`data: ${JSON.stringify({message:msg})}\n\n`);
+  const run = async ()=> {
+    try {
+      send(`Cloning repository ${repo}`);
+      const dir = `/opt/horeki/apps/${appName}`;
+      safeShell(`mkdir -p /opt/horeki/apps`);
+      safeShell(`rm -rf ${dir}`);
+      safeShell(`git clone --branch ${branch} ${repo} ${dir}`);
+      send('Installing dependencies');
+      safeShell(`cd ${dir} && npm install 2>&1 | head -n 200`);
+      send('Building project');
+      safeShell(`cd ${dir} && npm run build 2>&1 | head -n 200`);
+      send('Creating systemd service');
+      const unit = `[Unit]\nDescription=${appName}\nAfter=network.target\n\n[Service]\nWorkingDirectory=${dir}\nExecStart=${dir}/node_modules/.bin/npm start\nRestart=always\nEnvironment=PORT=${port}\n\n[Install]\nWantedBy=multi-user.target\n`;
+      fs.writeFileSync(`/etc/systemd/system/${appName}.service`, unit);
+      safeShell(`systemctl daemon-reload && systemctl enable ${appName} && systemctl start ${appName}`);
+      send('Verifying port & health');
+      safeShell(`sleep 3 && ss -tlnp | grep :${port}`);
+      send('Installation complete');
+      res.write(`event: done\ndata: {}\n\n`);
+      res.end();
+    } catch(e){
+      send(`Error: ${e.message}`);
+      res.end();
+    }
+  };
+  run();
+  req.on('close',()=>{ try{res.end();}catch{} });
+});
+
 app.listen(PORT, '127.0.0.1', () => {
   console.log(`Horeki Backend Agent listening on 127.0.0.1:${PORT}`);
 });

@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import {
   Activity, Archive, Bell, Boxes, Check, ChevronRight, Clock, Command, CornerDownLeft, Database, FolderOpen, Globe, Home, LayoutDashboard, LogOut, Mail, Menu,
   Moon, PanelLeftClose, PanelLeftOpen, Plus, Rocket, Search, Settings, ShieldCheck, Sparkles, Sun, Terminal, User as UserIcon, X,
-  Cloud } from "lucide-react";
+  Cloud, Package } from "lucide-react";
 import { usePanel } from "../store";
 import type { Page } from "../types";
 import { relTime } from "../data/mock";
@@ -25,12 +25,13 @@ export const PAGE_META: Record<Page, { label: string; icon: IconType; hint: stri
   cloudflare: { label: "Cloudflare", icon: Cloud, hint: "cloudflare dns cdn proxy" },
   deploy: { label: "Deploy & updates", icon: Rocket, hint: "install update github ubuntu server deploy rollback docker" },
   settings: { label: "Settings", icon: Settings, hint: "profile security 2fa theme preferences api token" },
+  apps: { label: "App & Module Store", icon: Package, hint: "apps modules runtimes databases devops ai install from github" },
 };
 
 const NAV: { section: string; items: Page[] }[] = [
   { section: "Workspace", items: ["overview", "domains", "databases", "files", "ai", "email"] },
   { section: "Security", items: ["ssl", "backups"] },
-  { section: "Server", items: ["software", "cron", "logs", "terminal", "deploy", "settings"] },
+  { section: "Server", items: ["apps", "software", "cron", "logs", "terminal", "deploy", "settings"] },
 ];
 
 export function Shell({ children }: { children: React.ReactNode }) {
