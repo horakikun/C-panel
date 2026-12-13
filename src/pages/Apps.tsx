@@ -1,333 +1,37 @@
-import { useEffect, useMemo, useState } from "react";
-import { Package, Search, Grid3X3, List, RefreshCw, Play, Square, RotateCw, Trash2, Settings2, FolderOpen, Terminal as TerminalIcon, Pin, Github, Download, ShieldCheck, Zap, Database, Server, Wrench, Bot, Layers, FileCode, ChevronDown, X, Check, AlertTriangle } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { Activity, Bot, Box, Code2, Copy, Database, Download, FolderOpen, GitBranch, Package, Play, RefreshCw, RotateCw, Search, Server, Settings2, ShieldCheck, Square, Terminal as TerminalIcon, X, Zap } from "lucide-react";
 import { usePanel } from "../store";
-import { apiFetch } from "../utils/api";
-import { Badge, Button, Card, CardHeader, IconBtn } from "../components/ui";
+import { apiFetch, copyText, errorMessage, getToken } from "../utils/api";
+import { Badge, Button, Card, IconBtn, Stat } from "../components/ui";
 import { cn } from "../utils/cn";
 
+type Service = { name:string; version?:string; status:string; enabled?:boolean; pid?:string; uptime?:string; ports?:string[]; directory?:string; category?:string };
+type Stream = { title:string; endpoint:string };
+const appIcons:Record<string,typeof Server> = { "Web Server":Server, Runtime:Code2, Database, DevOps:Box, "AI & Automation":Bot, Tools:Zap };
+
 export function AppsPage() {
-  const [tab, setTab] = useState<'store'|'installed'|'github'|'settings'>('installed');
-  return (
-    <div className="space-y-5">
-      <div className="flex flex-col gap-4 md:flex-row md:items-end md:justify-between">
-        <div>
-          <p className="text-[11px] font-semibold text-accent uppercase tracking-[0.14em] mb-1.5">App & Module Control</p>
-          <h1 className="text-2xl font-semibold tracking-tight text-fg">App & Module Store</h1>
-          <p className="text-sm text-fg-3 mt-1">Install runtimes, databases, DevOps tools and custom apps from GitHub with real service control.</p>
-        </div>
-        <div className="flex items-center gap-2">
-          <Badge tone="ok" dot pulse>Live detection</Badge>
-          <Button size="sm" variant="ghost" icon={RefreshCw} onClick={() => window.location.reload()}>Refresh</Button>
-        </div>
-      </div>
-
-      <div className="glass rounded-2xl border border-line">
-        <div className="flex items-center gap-1 p-2 border-b border-line overflow-x-auto">
-          {[
-            {k:'store', label:'Store (Catalog)', icon:Package},
-            {k:'installed', label:'Installed / Manager', icon:Grid3X3},
-            {k:'github', label:'GitHub Deploy', icon:Github},
-            {k:'settings', label:'Updates & Settings', icon:Settings2},
-          ].map((t) => (
-            <button key={t.k} onClick={() => setTab(t.k as any)} className={cn("flex items-center gap-2 px-3 h-9 rounded-xl text-sm font-medium transition", tab===t.k ? "bg-accent text-white" : "text-fg-2 hover:text-fg hover:bg-hover")}>
-              <t.icon className="h-4 w-4" />{t.label}
-            </button>
-          ))}
-        </div>
-        <div className="p-4">
-          {tab==='store' && <StoreTab />}
-          {tab==='installed' && <InstalledTab />}
-          {tab==='github' && <GitHubTab />}
-          {tab==='settings' && <SettingsTab />}
-        </div>
-      </div>
-    </div>
-  );
+  const [tab,setTab] = useState("installed"); const [services,setServices] = useState<Service[]>([]); const [catalog,setCatalog] = useState<any[]>([]);
+  const [loading,setLoading] = useState(true); const [manager,setManager] = useState<Service|null>(null); const [stream,setStream] = useState<Stream|null>(null);
+  const refresh = async () => { setLoading(true); try { const [a,b] = await Promise.all([apiFetch<any>("/api/apps/services"),apiFetch<any>("/api/apps/store/catalog")]); setServices(a.services || []); setCatalog(b.items || []); } finally { setLoading(false); } };
+  useEffect(()=>{void refresh();},[]);
+  const stats = { installed:services.filter(s=>s.version&&s.version!=="—").length, running:services.filter(s=>s.status==="active").length, stopped:services.filter(s=>s.status!=="active").length, github:services.filter(s=>s.category==="GitHub App").length };
+  const tabs = [["store",`Store (${catalog.length})`],["installed",`Installed / Manager (${stats.installed})`],["github","GitHub Deploy"],["settings","Updates & Settings"]];
+  return <div className="space-y-5">
+    <header className="flex flex-col gap-3 md:flex-row md:items-end md:justify-between"><div><p className="mb-1 text-[11px] font-semibold uppercase tracking-[.14em] text-accent">App & module control</p><h1 className="text-2xl font-semibold tracking-tight text-fg">App & Module Store</h1><p className="mt-1 text-sm text-fg-3">Services, runtimes, and GitHub apps in one control plane.</p></div><Button size="sm" variant="ghost" icon={RefreshCw} loading={loading} onClick={refresh}>Rescan</Button></header>
+    <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4"><Stat label="Installed Modules" value={stats.installed} icon={Package}/><Stat label="Running Services" value={stats.running} tone="ok" icon={Activity}/><Stat label="Stopped / Inactive" value={stats.stopped} tone="warn" icon={Square}/><Stat label="GitHub Apps" value={stats.github} tone="info" icon={GitBranch}/></div>
+    <section className="rounded-2xl border border-line bg-[#0d1117]/65 shadow-[0_18px_60px_-30px_rgba(86,61,180,.7)]"><nav className="flex gap-1 overflow-x-auto border-b border-line px-2 pt-2">{tabs.map(([key,label])=><button key={key} onClick={()=>setTab(key)} className={cn("relative h-10 whitespace-nowrap rounded-t-lg px-3 text-sm font-medium",tab===key?"bg-accent/12 text-accent":"text-fg-3 hover:bg-hover hover:text-fg")}>{label}{tab===key&&<i className="absolute inset-x-3 bottom-0 h-0.5 bg-accent"/>}</button>)}</nav><div className="p-4">{tab==="store"&&<Store catalog={catalog} install={(id,name)=>setStream({title:`Installing ${name}`,endpoint:`/api/apps/install/stream?id=${encodeURIComponent(id)}`})}/>} {tab==="installed"&&<Installed services={services} loading={loading} refresh={refresh} manage={setManager}/>} {tab==="github"&&<Deploy deploy={(q,name)=>setStream({title:`Deploying ${name}`,endpoint:`/api/apps/github/deploy/stream?${q}`})}/>} {tab==="settings"&&<Settings/>}</div></section>
+    {manager&&<Manager service={manager} close={()=>setManager(null)} refresh={refresh}/>} {stream&&<Console stream={stream} close={()=>setStream(null)} complete={refresh}/>}</div>;
 }
 
-function StoreTab() {
-  const [q, setQ] = useState('');
-  const [view, setView] = useState<'grid'|'list'>('grid');
-  const [cats, setCats] = useState<string>('All');
-  const [items, setItems] = useState<any[]>([]);
-  const [loading, setLoading] = useState(true);
+function Store({catalog,install}:{catalog:any[];install:(id:string,name:string)=>void}) { const [query,setQuery]=useState(""); const [category,setCategory]=useState("All"); const categories=["All",...new Set(catalog.map(x=>x.category))]; const apps=catalog.filter(x=>(category==="All"||x.category===category)&&`${x.name} ${x.desc}`.toLowerCase().includes(query.toLowerCase())); return <div className="space-y-4"><div className="flex gap-3"><label className="relative flex-1"><Search className="absolute left-3 top-3 h-4 w-4 text-fg-3"/><input aria-label="Search catalog" value={query} onChange={e=>setQuery(e.target.value)} className="h-10 w-full rounded-xl border border-line bg-field pl-9 pr-3 text-sm"/></label><select aria-label="Category" value={category} onChange={e=>setCategory(e.target.value)} className="h-10 rounded-xl border border-line bg-field px-3 text-sm">{categories.map(x=><option key={x}>{x}</option>)}</select></div><div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">{apps.map(item=>{const I=appIcons[item.category]||Package;return <Card key={item.id} className="border border-[#30363d] bg-[#161b22]/80 p-4"><div className="flex gap-3"><span className="grid h-10 w-10 place-items-center rounded-xl bg-accent/15 text-accent"><I className="h-5 w-5"/></span><div className="min-w-0 flex-1"><div className="flex justify-between gap-2"><p className="truncate font-medium">{item.name}</p><code className="text-xs">v{item.version||"—"}</code></div><p className="mt-1 text-xs text-fg-3">{item.desc}</p><Badge tone={item.installed?"ok":"neutral"} dot className="mt-2 text-[10px]">{item.installed?"Installed":"Not Installed"}</Badge></div></div><div className="mt-4 flex gap-2"><Button size="sm" icon={Download} onClick={()=>install(item.id,item.name)}>{item.installed?"Reinstall":"Install"}</Button><Button size="sm" variant="ghost" onClick={()=>install(item.id,item.name)}>Details</Button></div></Card>})}</div></div> }
 
-  useEffect(()=>{
-    setLoading(true);
-    apiFetch('/api/apps/store/catalog').then((d:any)=>setItems(d.items||[])).catch(()=>setItems([])).finally(()=>setLoading(false));
-  },[]);
+function Installed({services,loading,refresh,manage}:{services:Service[];loading:boolean;refresh:()=>void;manage:(s:Service)=>void}) { const panel=usePanel(); const [notice,setNotice]=useState(""); const action=async(s:Service,a:string)=>{try{await apiFetch(`/api/apps/${encodeURIComponent(s.name)}/action`,{method:"POST",body:JSON.stringify({action:a})});setNotice(`${s.name}: ${a} requested`);refresh()}catch(e){setNotice(errorMessage(e))}}; return <div className="space-y-4"><div className="flex justify-between"><p className="text-sm text-fg-3">Live systemd state, ports, process IDs, and uptime.</p><Button size="sm" variant="ghost" icon={RefreshCw} onClick={refresh}>Refresh</Button></div>{notice&&<p className="rounded-xl bg-accent/10 px-3 py-2 text-xs">{notice}</p>}<div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">{loading?<p className="col-span-full py-12 text-center text-fg-3">Scanning services…</p>:services.map(s=><Card key={s.name} className="border border-[#30363d] bg-[#161b22]/80 p-4"><div className="flex gap-3"><span className="grid h-10 w-10 place-items-center rounded-xl bg-violet-500/15 text-violet-300"><Server className="h-5 w-5"/></span><div className="min-w-0"><div className="flex gap-2"><p className="truncate font-medium">{s.name}</p><Badge tone={s.status==="active"?"ok":"warn"} dot className="text-[10px]">{s.status==="active"?"Running":"Stopped"}</Badge></div><p className="mt-1 font-mono text-xs text-fg-3">v{s.version||"—"} · {s.ports?.map(p=>`:${p}`).join(" ")||"no listening port"}</p><p className="mt-1 text-[11px] text-fg-3">PID {s.pid||"—"} · Uptime {s.uptime||"—"}</p></div></div><div className="mt-4 flex gap-1"><IconBtn icon={Play} label="Start" onClick={()=>action(s,"start")}/><IconBtn icon={Square} label="Stop" onClick={()=>action(s,"stop")}/><IconBtn icon={RotateCw} label="Restart" onClick={()=>action(s,"restart")}/><IconBtn icon={FolderOpen} label="Open Directory" onClick={()=>panel.navigate("files",{path:s.directory||"/opt/horeki/apps"})}/><IconBtn icon={TerminalIcon} label="Open Terminal" onClick={()=>panel.navigate("terminal")}/><IconBtn icon={Settings2} label="Manage" onClick={()=>manage(s)}/></div></Card>)}</div></div> }
 
-  const categories = ['All','Web Server','Runtime','Database','DevOps','AI & Automation','App Projects','Security','Tools'];
-  const filtered = useMemo(()=>{
-    return items.filter(i => (cats==='All' || i.category===cats) && (i.name.toLowerCase().includes(q.toLowerCase()) || i.desc.toLowerCase().includes(q.toLowerCase())));
-  },[items,q,cats]);
+function Console({stream,close,complete}:{stream:Stream;close:()=>void;complete:()=>void}) { const [lines,setLines]=useState<string[]>([]); const [finished,setFinished]=useState(false); const bottom=useRef<HTMLDivElement>(null); useEffect(()=>bottom.current?.scrollIntoView(),[lines]); useEffect(()=>{const es=new EventSource(`${stream.endpoint}&token=${encodeURIComponent(getToken()||"")}`); es.onmessage=e=>{try{setLines(x=>[...x,JSON.parse(e.data).message||e.data])}catch{setLines(x=>[...x,e.data])}}; es.addEventListener("done",()=>{setFinished(true);complete();es.close()}); es.onerror=()=>{setFinished(true);es.close()}; return()=>es.close()},[]); return <div className="fixed inset-0 z-50 grid place-items-center p-4"><div className="absolute inset-0 bg-black/75"/><div className="relative flex h-[min(650px,85vh)] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-[#30363d] bg-[#0d1117]"><header className="flex justify-between border-b border-[#30363d] p-4"><div><p className="font-medium">{stream.title}</p><p className="text-xs text-fg-3">{finished?"Stream finished":"Running installation steps…"}</p></div><Button size="sm" variant="ghost" onClick={close}>Close</Button></header><pre className="flex-1 overflow-auto p-4 text-xs leading-6 text-slate-300">{lines.join("\n")||"Connecting to installer…"}<div ref={bottom}/></pre><footer className="border-t border-[#30363d] p-3 text-xs text-accent">{finished?"Exit status received":"Live SSE stream"}</footer></div></div> }
 
-  return (
-    <div className="space-y-4">
-      <div className="flex flex-col md:flex-row gap-3 md:items-center">
-        <div className="flex-1 relative">
-          <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-fg-3" />
-          <input value={q} onChange={e=>setQ(e.target.value)} placeholder="Search apps & modules..." className="w-full h-10 pl-9 pr-3 rounded-xl border border-line bg-field text-sm outline-none focus:border-accent" />
-        </div>
-        <div className="flex items-center gap-2">
-          <select value={cats} onChange={e=>setCats(e.target.value)} className="h-10 rounded-xl border border-line bg-field px-3 text-sm">
-            {categories.map(c=><option key={c}>{c}</option>)}
-          </select>
-          <div className="flex rounded-xl border border-line overflow-hidden">
-            <button onClick={()=>setView('grid')} className={cn('p-2', view==='grid'?'bg-hover':'')}><Grid3X3 className="h-4 w-4"/></button>
-            <button onClick={()=>setView('list')} className={cn('p-2', view==='list'?'bg-hover':'')}><List className="h-4 w-4"/></button>
-          </div>
-        </div>
-      </div>
+function Manager({service,close,refresh}:{service:Service;close:()=>void;refresh:()=>void}) { const [tab,setTab]=useState("health"); const [data,setData]=useState<any>({}); const [text,setText]=useState(""); const [message,setMessage]=useState(""); const load=async(t:string)=>{try{const end=t==="health"?"health-data":t;const d=await apiFetch<any>(`/api/apps/${encodeURIComponent(service.name)}/${end}`);setData(d);if(t==="config"||t==="environment")setText(d.content||"")}catch(e){setMessage(errorMessage(e))}}; useEffect(()=>{void load(tab)},[tab]); const save=async()=>{try{const r=await apiFetch<any>(`/api/apps/${encodeURIComponent(service.name)}/${tab}`,{method:"PUT",body:JSON.stringify({content:text})});setMessage(r.test||"Saved with backup")}catch(e){setMessage(errorMessage(e))}}; const control=async(a:string)=>{try{await apiFetch(`/api/apps/${encodeURIComponent(service.name)}/action`,{method:"POST",body:JSON.stringify({action:a})});refresh();void load("health")}catch(e){setMessage(errorMessage(e))}}; return <div className="fixed inset-0 z-50 grid place-items-center p-3"><div className="absolute inset-0 bg-black/75" onClick={close}/><div className="relative flex h-[min(720px,92vh)] w-full max-w-6xl overflow-hidden rounded-2xl border border-[#30363d] bg-[#0d1117]"><aside className="w-44 border-r border-[#30363d] p-3"><div className="mb-5 flex justify-between"><Server className="text-accent"/><button onClick={close}><X className="h-4 w-4"/></button></div><p className="mb-3 truncate font-medium">{service.name}</p>{["health","config","environment","logs"].map(x=><button key={x} onClick={()=>setTab(x)} className={cn("mb-1 w-full rounded-lg px-3 py-2 text-left text-sm capitalize",tab===x?"bg-accent/15 text-accent":"text-fg-3")}>{x==="health"?"Service & Health":x}</button>)}</aside><main className="min-w-0 flex-1 overflow-auto p-5"><div className="mb-4 flex justify-between"><h2 className="font-semibold capitalize">{tab==="health"?"Service & Health":tab}</h2><span className="text-xs text-accent">{message}</span></div>{tab==="health"?<><div className="grid gap-3 sm:grid-cols-3">{[["Status",data.status||service.status],["PID",data.pid||service.pid||"—"],["Uptime",data.uptime||service.uptime||"—"],["Ports",(data.ports||service.ports||[]).join(", ")||"—"],["Memory",data.memory||"—"],["CPU",data.cpu||"—"]].map(([k,v])=><div key={String(k)} className="rounded-xl border border-line p-3"><p className="text-[10px] uppercase text-fg-3">{k}</p><p className="font-mono text-sm">{v}</p></div>)}</div><div className="mt-4 flex flex-wrap gap-2">{["start","stop","restart","reload"].map(a=><Button size="sm" key={a} variant={a==="stop"?"danger":"outline"} onClick={()=>control(a)}>{a}</Button>)}<Button size="sm" variant="ghost" onClick={()=>control(data.enabled?"disable":"enable")}>{data.enabled?"Disable boot":"Enable boot"}</Button><Button size="sm" icon={ShieldCheck} onClick={async()=>{const r=await apiFetch<any>(`/api/apps/${encodeURIComponent(service.name)}/health`);setMessage(r.message)}}>Verify Health</Button></div></>:tab==="logs"?<Logs data={data}/>:<><div className="mb-2 flex justify-between text-xs text-fg-3"><span>{data.path||"Configuration"} · Ctrl+S saves a .bak backup</span><Button size="sm" onClick={save}>Save & Test</Button></div><textarea value={text} onChange={e=>setText(e.target.value)} className="h-[52vh] w-full rounded-xl border border-line bg-[#0d1117] p-4 font-mono text-xs"/></>}</main></div></div> }
 
-      {loading ? <div className="py-12 text-center text-fg-3">Loading catalog...</div> : (
-        <div className={cn(view==='grid'?'grid sm:grid-cols-2 xl:grid-cols-3 gap-4':'space-y-3') }>
-          {filtered.map((it)=>(
-            <Card key={it.id} className="p-4">
-              <div className="flex items-start gap-3">
-                <div className="h-10 w-10 rounded-xl bg-accent/12 grid place-items-center text-accent"><Package className="h-5 w-5"/></div>
-                <div className="min-w-0 flex-1">
-                  <p className="font-medium text-fg truncate">{it.name}</p>
-                  <p className="text-xs text-fg-3 truncate">{it.desc}</p>
-                  <div className="flex items-center gap-2 mt-2">
-                    <Badge tone="neutral" className="text-[10px]">{it.category}</Badge>
-                    <Badge tone={it.installed?'ok':'neutral'} className="text-[10px]">{it.installed?'Installed':'Available'}</Badge>
-                  </div>
-                </div>
-              </div>
-              <div className="mt-3 flex items-center gap-2">
-                <Button size="sm" icon={Download} onClick={()=>alert('Install flow placeholder')}>Install</Button>
-                <Button size="sm" variant="ghost" icon={Settings2}>Details</Button>
-              </div>
-            </Card>
-          ))}
-          {filtered.length===0 && <div className="py-12 text-center text-fg-3">No apps match your filter.</div>}
-        </div>
-      )}
-    </div>
-  );
-}
+function Logs({data}:{data:any}) { const [filter,setFilter]=useState(""); const logs=String(data.logs||"").split("\n").filter((x:string)=>x.toLowerCase().includes(filter.toLowerCase())).join("\n"); return <div><div className="mb-2 flex gap-2"><input aria-label="Filter logs" value={filter} onChange={e=>setFilter(e.target.value)} className="h-9 flex-1 rounded-lg border border-line bg-field px-3 text-sm"/><Button size="sm" variant="ghost" icon={Copy} onClick={()=>void copyText(logs)}>Copy</Button><a className="inline-flex h-8 items-center rounded-xl border border-line px-3 text-xs" href={`data:text/plain;charset=utf-8,${encodeURIComponent(logs)}`} download="service.log">Export</a></div><pre className="h-[50vh] overflow-auto rounded-xl border border-line bg-[#0d1117] p-4 text-xs">{logs||"No journal entries."}</pre></div> }
 
-function InstalledTab() {
-  const [services, setServices] = useState<any[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [modal, setModal] = useState<any>(null);
-
-  const refresh = async () => {
-    setLoading(true);
-    try {
-      const d = await apiFetch('/api/apps/services');
-      setServices(d.services||[]);
-    } catch {
-      setServices([]);
-    } finally { setLoading(false); }
-  };
-
-  useEffect(()=>{ refresh(); },[]);
-
-  const control = async (name:string, action:string) => {
-    await apiFetch('/api/apps/service/control',{method:'POST', body:JSON.stringify({name, action})});
-    refresh();
-  };
-
-  return (
-    <div className="space-y-4">
-      <div className="flex items-center justify-between">
-        <p className="text-sm text-fg-2">Real Linux detection · systemd services, ports, versions</p>
-        <Button size="sm" icon={RefreshCw} onClick={refresh}>Rescan</Button>
-      </div>
-      {loading ? <div className="py-12 text-center text-fg-3">Scanning system...</div> : (
-        <div className="grid sm:grid-cols-2 xl:grid-cols-3 gap-4">
-          {services.map(s=>(
-            <Card key={s.name} className="p-4">
-              <div className="flex items-start gap-3">
-                <div className="h-10 w-10 rounded-xl bg-field grid place-items-center"><Server className="h-5 w-5 text-fg-2"/></div>
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-2">
-                    <p className="font-medium text-fg truncate">{s.name}</p>
-                    <Badge tone={s.status==='active'?'ok':s.status==='inactive'?'warn':'bad'} className="text-[10px]">{s.status}</Badge>
-                  </div>
-                  <p className="text-xs text-fg-3">v{s.version||'unknown'} · {s.ports?.join(', ')||'—'}</p>
-                  <p className="text-[11px] text-fg-3 mt-0.5">Uptime {s.uptime||'—'} · PID {s.pid||'—'}</p>
-                </div>
-              </div>
-              <div className="mt-3 flex flex-wrap items-center gap-1.5">
-                <IconBtn icon={Play} label="Start" onClick={()=>control(s.name,'start')} />
-                <IconBtn icon={Square} label="Stop" onClick={()=>control(s.name,'stop')} />
-                <IconBtn icon={RotateCw} label="Restart" onClick={()=>control(s.name,'restart')} />
-                <IconBtn icon={FolderOpen} label="Open dir" onClick={()=>alert('Open dir')} />
-                <IconBtn icon={TerminalIcon} label="Terminal" onClick={()=>alert('Terminal')} />
-                <IconBtn icon={Pin} label="Pin" onClick={()=>alert('Pin')} />
-                <IconBtn icon={Settings2} label="Manage" onClick={()=>setModal(s)} />
-              </div>
-            </Card>
-          ))}
-          {services.length===0 && <div className="col-span-full py-12 text-center text-fg-3">No services detected. Run Rescan.</div>}
-        </div>
-      )}
-      {modal && <ManageModal service={modal} onClose={()=>setModal(null)} onChanged={refresh} />}
-    </div>
-  );
-}
-
-function ManageModal({service, onClose, onChanged}:{service:any; onClose:()=>void; onChanged:()=>void}) {
-  const [tab, setTab] = useState('service');
-  const [log, setLog] = useState('');
-  const [cfg, setCfg] = useState('');
-  const [loadingCfg, setLoadingCfg] = useState(false);
-  const [busy, setBusy] = useState(false);
-
-  const loadCfg = async () => {
-    setLoadingCfg(true);
-    try {
-      const d = await apiFetch(`/api/apps/service/config?name=${encodeURIComponent(service.name)}`);
-      setCfg(d.content||'');
-    } catch { setCfg('// config not available'); }
-    finally { setLoadingCfg(false); }
-  };
-
-  const saveCfg = async () => {
-    setBusy(true);
-    await apiFetch('/api/apps/service/config/save',{method:'POST', body:JSON.stringify({name:service.name, content:cfg})});
-    setBusy(false);
-    alert('Config saved (backup created)');
-  };
-
-  const tailLog = async () => {
-    const d = await apiFetch(`/api/apps/service/logs?name=${encodeURIComponent(service.name)}&lines=200`);
-    setLog(d.logs||'');
-  };
-
-  useEffect(()=>{ if(tab==='config') loadCfg(); if(tab==='logs') tailLog(); },[tab]);
-
-  return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
-      <div className="absolute inset-0 bg-black/60 backdrop-blur-sm" onClick={onClose} />
-      <div className="relative w-full max-w-5xl glass rounded-2xl border border-line overflow-hidden">
-        <div className="flex items-center justify-between p-4 border-b border-line">
-          <div className="flex items-center gap-3">
-            <Server className="h-5 w-5 text-accent"/>
-            <div>
-              <p className="font-semibold text-fg">{service.name}</p>
-              <p className="text-xs text-fg-3">v{service.version||'—'} · {service.status}</p>
-            </div>
-          </div>
-          <button onClick={onClose} className="p-2 hover:bg-hover rounded-lg"><X className="h-4 w-4"/></button>
-        </div>
-        <div className="flex border-b border-line">
-          {['service','config','env','version','logs'].map(t=>(
-            <button key={t} onClick={()=>setTab(t)} className={cn('px-4 h-10 text-sm capitalize', tab===t?'text-accent border-b-2 border-accent':'text-fg-3 hover:text-fg')}>{t}</button>
-          ))}
-        </div>
-        <div className="p-4 h-[60vh] overflow-auto">
-          {tab==='service' && (
-            <div className="space-y-4">
-              <div className="grid sm:grid-cols-3 gap-3 text-sm">
-                <KV k="Status" v={service.status} />
-                <KV k="PID" v={service.pid||'—'} />
-                <KV k="Uptime" v={service.uptime||'—'} />
-                <KV k="Ports" v={service.ports?.join(', ')||'—'} />
-                <KV k="Version" v={service.version||'—'} />
-                <KV k="Enabled on boot" v={service.enabled?'Yes':'No'} />
-              </div>
-              <div className="flex gap-2">
-                <Button size="sm" icon={Play} onClick={async()=>{await apiFetch('/api/apps/service/control',{method:'POST',body:JSON.stringify({name:service.name,action:'start'})}); onChanged();}}>Start</Button>
-                <Button size="sm" icon={Square} onClick={async()=>{await apiFetch('/api/apps/service/control',{method:'POST',body:JSON.stringify({name:service.name,action:'stop'})}); onChanged();}}>Stop</Button>
-                <Button size="sm" icon={RotateCw} onClick={async()=>{await apiFetch('/api/apps/service/control',{method:'POST',body:JSON.stringify({name:service.name,action:'restart'})}); onChanged();}}>Restart</Button>
-                <Button size="sm" variant="ghost" onClick={async()=>{await apiFetch('/api/apps/service/control',{method:'POST',body:JSON.stringify({name:service.name,action:'enable'})}); onChanged();}}>Enable boot</Button>
-              </div>
-              <div className="rounded-xl border border-line p-3 text-xs text-fg-3">Health check: Service {service.status==='active'?'is responding':'is not active'}. Real check via systemctl and port listening.</div>
-            </div>
-          )}
-          {tab==='config' && (
-            <div className="space-y-2">
-              <div className="flex items-center justify-between">
-                <p className="text-sm font-medium">Config file editor</p>
-                <div className="flex gap-2">
-                  <Button size="sm" variant="ghost" onClick={loadCfg} disabled={loadingCfg}>Reload</Button>
-                  <Button size="sm" onClick={saveCfg} disabled={busy}>Save & Backup</Button>
-                </div>
-              </div>
-              <textarea value={cfg} onChange={e=>setCfg(e.target.value)} className="w-full h-[48vh] bg-field border border-line rounded-xl p-3 font-mono text-xs" />
-            </div>
-          )}
-          {tab==='env' && <div className="text-sm text-fg-3">Environment variables editor placeholder. Edit .env key-values here.</div>}
-          {tab==='version' && <div className="text-sm text-fg-3">Version & optimization settings placeholder.</div>}
-          {tab==='logs' && (
-            <div className="space-y-2">
-              <div className="flex items-center justify-between">
-                <p className="text-sm font-medium">Live logs</p>
-                <Button size="sm" variant="ghost" onClick={tailLog}>Refresh</Button>
-              </div>
-              <pre className="w-full h-[48vh] bg-field border border-line rounded-xl p-3 font-mono text-xs overflow-auto whitespace-pre-wrap">{log}</pre>
-            </div>
-          )}
-        </div>
-      </div>
-    </div>
-  );
-}
-
-function KV({k,v}:{k:string;v:any}){
-  return <div className="rounded-xl border border-line p-3 bg-field/50"><p className="text-[10px] uppercase tracking-wide text-fg-3">{k}</p><p className="text-sm font-mono text-fg">{String(v)}</p></div>;
-}
-
-function GitHubTab() {
-  const [url, setUrl] = useState('');
-  const [name, setName] = useState('');
-  const [branch, setBranch] = useState('main');
-  const [runtime, setRuntime] = useState('Auto-detect');
-  const [port, setPort] = useState('3000');
-  const [running, setRunning] = useState(false);
-  const [log, setLog] = useState('');
-
-  const startInstall = async () => {
-    if(!url) return alert('Paste GitHub repo URL');
-    setRunning(true); setLog('');
-    const token = localStorage.getItem('horeki_auth_token')||'';
-    const es = new EventSource(`/api/apps/github/install?token=${encodeURIComponent(token)}&repo=${encodeURIComponent(url)}&name=${encodeURIComponent(name||'app')}&branch=${encodeURIComponent(branch)}&runtime=${encodeURIComponent(runtime)}&port=${encodeURIComponent(port)}`);
-    es.onmessage = (e)=>{ const data = JSON.parse(e.data); setLog(prev=>prev+data.message+'\n'); };
-    es.onerror = ()=>{ es.close(); setRunning(false); };
-    es.addEventListener('done',()=>{ es.close(); setRunning(false); alert('Install complete'); });
-  };
-
-  return (
-    <div className="space-y-4 max-w-3xl">
-      <div className="grid sm:grid-cols-2 gap-3">
-        <label className="block text-sm"><span className="text-fg-2">GitHub Repo URL</span><input value={url} onChange={e=>setUrl(e.target.value)} placeholder="https://github.com/owner/repo" className="mt-1 w-full h-10 rounded-xl border border-line bg-field px-3 text-sm"/></label>
-        <label className="block text-sm"><span className="text-fg-2">App Name</span><input value={name} onChange={e=>setName(e.target.value)} placeholder="my-app" className="mt-1 w-full h-10 rounded-xl border border-line bg-field px-3 text-sm"/></label>
-        <label className="block text-sm"><span className="text-fg-2">Branch</span><input value={branch} onChange={e=>setBranch(e.target.value)} className="mt-1 w-full h-10 rounded-xl border border-line bg-field px-3 text-sm"/></label>
-        <label className="block text-sm"><span className="text-fg-2">Runtime / Preset</span>
-          <select value={runtime} onChange={e=>setRuntime(e.target.value)} className="mt-1 w-full h-10 rounded-xl border border-line bg-field px-3 text-sm">
-            {['Auto-detect','Node.js','Python','PHP','Static','Custom'].map(r=><option key={r}>{r}</option>)}
-          </select>
-        </label>
-        <label className="block text-sm sm:col-span-2"><span className="text-fg-2">Port</span><input value={port} onChange={e=>setPort(e.target.value)} className="mt-1 w-full h-10 rounded-xl border border-line bg-field px-3 text-sm"/></label>
-      </div>
-      <Button onClick={startInstall} disabled={running} icon={Github}>Install from Repo</Button>
-      <div className="rounded-xl border border-line bg-field p-3 font-mono text-xs h-64 overflow-auto whitespace-pre-wrap">{log||'Ready...'}</div>
-      <p className="text-xs text-fg-3">Steps: Cloning → Installing deps → Building → Creating systemd service → Verifying port & health. Live streaming via SSE.</p>
-    </div>
-  );
-}
-
-function SettingsTab() {
-  return (
-    <div className="space-y-4 max-w-2xl">
-      <Card className="p-4">
-        <h3 className="font-medium mb-2">Install Directory</h3>
-        <input defaultValue="/opt/horeki/apps" className="w-full h-10 rounded-xl border border-line bg-field px-3 text-sm" />
-      </Card>
-      <Card className="p-4">
-        <h3 className="font-medium mb-2">Store & GitHub Settings</h3>
-        <p className="text-sm text-fg-3">GitHub Personal Access Token can be saved securely for private repos.</p>
-        <input type="password" placeholder="ghp_..." className="mt-2 w-full h-10 rounded-xl border border-line bg-field px-3 text-sm" />
-      </Card>
-      <Card className="p-4">
-        <h3 className="font-medium mb-2">Updates</h3>
-        <p className="text-sm text-fg-3">Check for version updates for installed modules.</p>
-        <Button size="sm" className="mt-2" icon={RefreshCw}>Check Updates</Button>
-      </Card>
-    </div>
-  );
-}
+function Deploy({deploy}:{deploy:(query:string,name:string)=>void}) { const [f,setF]=useState<any>({repo:"",token:"",branch:"main",name:"",path:"/opt/horeki/apps/",runtime:"Auto-detect",install:"",build:"",start:"",port:"3000",env:""}); const field=(k:string,l:string)=><label className="text-xs text-fg-2" key={k}>{l}<input type={k==="token"?"password":"text"} value={f[k]} onChange={e=>setF((x:any)=>({...x,[k]:e.target.value}))} className="mt-1 h-10 w-full rounded-xl border border-line bg-field px-3 text-sm"/></label>; return <div className="max-w-4xl"><div className="mb-4 flex gap-3"><GitBranch className="text-[#3fb950]"/><div><h2 className="font-semibold">Deploy repository</h2><p className="text-xs text-fg-3">Clone, build, create a systemd app, and run a health check.</p></div></div><div className="grid gap-3 sm:grid-cols-2">{field("repo","Repository URL")}{field("token","GitHub PAT (optional)")}{field("branch","Branch")}{field("name","App name")}{field("path","Install path")}{field("port","Port")}{field("install","Install command")}{field("build","Build command")}{field("start","Start command")}<label className="text-xs text-fg-2">Runtime preset<select value={f.runtime} onChange={e=>setF((x:any)=>({...x,runtime:e.target.value}))} className="mt-1 h-10 w-full rounded-xl border border-line bg-field px-3">{["Auto-detect","Node.js","Python","PHP","Static","Custom"].map(x=><option key={x}>{x}</option>)}</select></label><label className="text-xs text-fg-2 sm:col-span-2">.env<textarea value={f.env} onChange={e=>setF((x:any)=>({...x,env:e.target.value}))} className="mt-1 h-28 w-full rounded-xl border border-line bg-field p-3 font-mono text-xs"/></label></div><Button className="mt-4" icon={GitBranch} disabled={!f.repo||!f.name} onClick={()=>deploy(new URLSearchParams(f).toString(),f.name)}>Deploy from GitHub</Button></div> }
+function Settings(){const[token,setToken]=useState(""),[message,setMessage]=useState("");const save=async()=>{try{await apiFetch("/api/apps/settings",{method:"PUT",body:JSON.stringify({githubToken:token})});setMessage("Settings saved")}catch(e){setMessage(errorMessage(e))}};return <div className="max-w-2xl space-y-3"><Card className="p-4"><h3 className="font-medium">GitHub credentials</h3><p className="mt-1 text-xs text-fg-3">A token enables private repository cloning and is retained only in panel state.</p><input aria-label="GitHub token" type="password" value={token} onChange={e=>setToken(e.target.value)} className="mt-3 h-10 w-full rounded-xl border border-line bg-field px-3"/><Button size="sm" className="mt-3" onClick={save}>Save settings</Button>{message&&<p className="mt-2 text-xs text-accent">{message}</p>}</Card><Card className="p-4"><h3 className="font-medium">Module updates</h3><Button size="sm" variant="outline" className="mt-3" icon={RefreshCw} onClick={()=>apiFetch("/api/apps/updates/check",{method:"POST"})}>Check updates</Button></Card></div>}

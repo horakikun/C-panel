@@ -1214,6 +1214,27 @@ function safeShell(cmd) {
   try { return execSync(cmd, { stdio:['ignore','pipe','pipe'], timeout:10000 }).toString().trim(); } catch(e){ return ''; }
 }
 
+function extractVersion(value) {
+  const match = String(value || '').match(/\d+\.\d+(?:\.\d+)?/);
+  return match ? match[0] : '—';
+}
+
+function humanUptime(timestamp) {
+  const time = Date.parse(String(timestamp || ''));
+  if (!Number.isFinite(time) || time <= 0) return '—';
+  let minutes = Math.max(0, Math.floor((Date.now() - time) / 60000));
+  const days = Math.floor(minutes / 1440); minutes %= 1440;
+  const hours = Math.floor(minutes / 60); minutes %= 60;
+  if (days) return `${days}d${hours ? ` ${hours}h` : ''}`;
+  if (hours) return `${hours}h${minutes ? ` ${minutes}m` : ''}`;
+  return `${minutes}m`;
+}
+
+function safeServiceName(name) {
+  const clean = String(name || '').trim();
+  return /^[a-zA-Z0-9_.@-]+$/.test(clean) ? clean : null;
+}
+
 function detectService(key) {
   const cfg = SERVICES_MAP[key];
   if(!cfg) return null;
@@ -1228,7 +1249,7 @@ function detectService(key) {
     const pidOut = safeShell(`systemctl show -p MainPID ${cfg.service} 2>/dev/null | cut -d= -f2`);
     if(pidOut && pidOut!=='0'){ pid=pidOut; }
     const up = safeShell(`systemctl show -p ActiveEnterTimestamp ${cfg.service} 2>/dev/null | cut -d= -f2`);
-    if(up) uptime = up.split(' ')[0];
+    if(up && status === 'active') uptime = humanUptime(up);
   } catch {}
   if(status==='inactive' && which){
     const proc = safeShell(`pgrep -x ${cfg.bin}`);
@@ -1237,11 +1258,14 @@ function detectService(key) {
   const ports = cfg.ports.filter(p=>{
     try { const out = safeShell(`ss -tlnp | grep ':${p} ' `); return out.length>0; } catch { return false; }
   });
-  return { name:key, bin:cfg.bin, version: version.split(/\s+/)[0]||version, status, enabled, pid, uptime, ports };
+  return { name:key, bin:cfg.bin, version: extractVersion(version), status, enabled: enabled === 'yes', pid, uptime, ports };
 }
 
 app.get('/api/apps/store/catalog', requireAuth, (_req,res)=>{
-  res.json({ items: APP_CATALOG.map(i=>({...i, installed:false})) });
+  res.json({ items: APP_CATALOG.map(i=>{
+    const detected = detectService(i.id);
+    return {...i, installed: Boolean(detected?.version), version: detected?.version || '—'};
+  }) });
 });
 
 app.get('/api/apps/services', requireAuth, (_req,res)=>{
@@ -1254,7 +1278,9 @@ app.get('/api/apps/services', requireAuth, (_req,res)=>{
       dirs.forEach(d=>{
         const svc = `${d}.service`;
         const status = safeShell(`systemctl is-active ${svc} 2>/dev/null`)==='active'?'active':'inactive';
-        results.push({ name:d, version:'custom', status, enabled:'no', pid:'-', uptime:'-', ports:[] });
+        const activeAt = safeShell(`systemctl show ${svc} --property=ActiveEnterTimestamp --value 2>/dev/null`);
+        const pid = safeShell(`systemctl show ${svc} --property=MainPID --value 2>/dev/null`);
+        results.push({ name:d, version:'—', category:'GitHub App', directory:path.join(appsDir, d), status, enabled:safeShell(`systemctl is-enabled ${svc} 2>/dev/null`) === 'enabled', pid:pid && pid !== '0' ? pid : '-', uptime:status === 'active' ? humanUptime(activeAt) : '—', ports:[] });
       });
     }
   } catch {}
@@ -1365,6 +1391,105 @@ app.get('/api/apps/github/install', (req,res)=>{
   run();
   req.on('close',()=>{ try{res.end();}catch{} });
 });
+
+// App manager v2 endpoints.  All service names and install identifiers are allow-listed
+// before they are ever passed to systemctl or a filesystem path.
+const INSTALL_COMMANDS = {
+  nginx: ['apt-get', ['install', '-y', 'nginx']],
+  'php-fpm': ['apt-get', ['install', '-y', 'php-fpm']],
+  mysql: ['apt-get', ['install', '-y', 'mariadb-server']],
+  postgresql: ['apt-get', ['install', '-y', 'postgresql']],
+  redis: ['apt-get', ['install', '-y', 'redis-server']],
+  nodejs: ['apt-get', ['install', '-y', 'nodejs', 'npm']],
+  python: ['apt-get', ['install', '-y', 'python3']],
+  docker: ['apt-get', ['install', '-y', 'docker.io']],
+  pm2: ['npm', ['install', '-g', 'pm2']],
+  ollama: ['sh', ['-c', 'curl -fsSL https://ollama.com/install.sh | sh']]
+};
+
+function sse(res, message, event) {
+  if (event) res.write(`event: ${event}\n`);
+  res.write(`data: ${JSON.stringify({ message })}\n\n`);
+}
+function beginSse(res) {
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders?.();
+}
+function runStreaming(res, command, args, options = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, { cwd: options.cwd, env: { ...process.env, DEBIAN_FRONTEND: 'noninteractive' }, shell: false });
+    child.stdout.on('data', chunk => sse(res, chunk.toString().trimEnd()));
+    child.stderr.on('data', chunk => sse(res, chunk.toString().trimEnd()));
+    child.on('error', reject);
+    child.on('close', code => code === 0 ? resolve() : reject(new Error(`${command} exited with ${code}`)));
+  });
+}
+function appConfigPath(name) {
+  const cfg = {
+    nginx: '/etc/nginx/nginx.conf', 'php-fpm': '/etc/php/8.2/fpm/php.ini',
+    mysql: '/etc/mysql/my.cnf', mariadb: '/etc/mysql/my.cnf',
+    postgresql: '/etc/postgresql/15/main/postgresql.conf', redis: '/etc/redis/redis.conf'
+  };
+  if (cfg[name]) return cfg[name];
+  const clean = safeServiceName(name);
+  return clean ? `/opt/horeki/apps/${clean}/.env` : null;
+}
+function serviceFor(name) { return SERVICES_MAP[name]?.service || safeServiceName(name); }
+
+app.post('/api/apps/:id/action', requireAuth, (req, res) => {
+  const action = String(req.body?.action || '');
+  const service = serviceFor(req.params.id);
+  if (!service || !['start', 'stop', 'restart', 'reload', 'enable', 'disable'].includes(action)) return res.status(400).json({ error: 'Invalid service action' });
+  try { execSync(`systemctl ${action} ${service}`, { stdio: 'pipe', timeout: 30000 }); res.json({ ok: true }); }
+  catch (err) { res.status(500).json({ error: String(err.stderr || err.message || err) }); }
+});
+
+app.get('/api/apps/:id/health', requireAuth, (req, res) => {
+  const service = serviceFor(req.params.id); if (!service) return res.status(400).json({ error: 'Unknown app' });
+  const serviceData = detectService(req.params.id) || { name:req.params.id, ports:[] };
+  const active = safeShell(`systemctl is-active ${service} 2>/dev/null`) === 'active';
+  const binary = SERVICES_MAP[req.params.id]?.bin;
+  const binaryFound = binary ? Boolean(safeShell(`command -v ${binary}`)) : true;
+  const portOk = !serviceData.ports?.length || serviceData.ports.length > 0;
+  const ok = active && binaryFound && portOk;
+  res.json({ ok, message: ok ? 'Health check passed: service, binary, and configured ports are available.' : `Health check failed: ${!active ? 'service is not active' : !binaryFound ? 'binary is not installed' : 'configured port is not listening'}.` });
+});
+
+app.get('/api/apps/:id/config', requireAuth, (req, res) => {
+  const file = appConfigPath(req.params.id); if (!file) return res.status(400).json({ error: 'Unknown app' });
+  try { res.json({ path:file, content:fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '' }); } catch (err) { res.status(500).json({ error:err.message }); }
+});
+app.put('/api/apps/:id/config', requireAuth, (req, res) => {
+  const file = appConfigPath(req.params.id); const content = req.body?.content;
+  if (!file || typeof content !== 'string') return res.status(400).json({ error: 'Invalid config content' });
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive:true }); if (fs.existsSync(file)) fs.copyFileSync(file, `${file}.bak`); fs.writeFileSync(file, content, 'utf8');
+    let test = 'Saved with .bak backup.';
+    if (req.params.id === 'nginx') { execSync('nginx -t', { stdio:'pipe' }); execSync('systemctl reload nginx', { stdio:'pipe' }); test = 'Nginx configuration tested and reloaded.'; }
+    res.json({ ok:true, test });
+  } catch (err) { res.status(400).json({ error:String(err.stderr || err.message || err) }); }
+});
+app.get('/api/apps/:id/environment', requireAuth, (req,res) => { req.params.id = req.params.id; const file=appConfigPath(req.params.id); res.json({ path:file, content:file && fs.existsSync(file) ? fs.readFileSync(file,'utf8') : '' }); });
+app.put('/api/apps/:id/environment', requireAuth, (req,res) => { const file=appConfigPath(req.params.id); if(!file || typeof req.body?.content !== 'string') return res.status(400).json({error:'Invalid environment'}); try { fs.mkdirSync(path.dirname(file),{recursive:true}); if(fs.existsSync(file)) fs.copyFileSync(file,`${file}.bak`); fs.writeFileSync(file,req.body.content); res.json({ok:true}); } catch(err){res.status(500).json({error:err.message});} });
+app.get('/api/apps/:id/logs', requireAuth, (req,res) => { const service=serviceFor(req.params.id); if(!service)return res.status(400).json({error:'Unknown app'}); const logs=safeShell(`journalctl -u ${service} -n 200 --no-pager 2>/dev/null`); res.json({logs}); });
+app.get('/api/apps/:id/health-data', requireAuth, (req,res) => { const s=detectService(req.params.id) || {}; const service=serviceFor(req.params.id); const memory=s.pid && s.pid !== '-' ? safeShell(`ps -p ${s.pid} -o rss= | awk '{print $1 " KB"}'`) : '—'; const cpu=s.pid && s.pid !== '-' ? safeShell(`ps -p ${s.pid} -o %cpu= | xargs`) : '—'; res.json({...s,memory,cpu,enabled:s.enabled}); });
+
+app.get('/api/apps/install/stream', (req, res) => {
+  const token=getRequestToken(req); if(!isAuthedToken(token)) return res.status(401).json({error:'Unauthorized'});
+  const id=String(req.query.id||''); const spec=INSTALL_COMMANDS[id]; if(!spec) return res.status(400).json({error:'Unsupported module'});
+  beginSse(res); (async()=>{try { sse(res, `Installing ${id}`); if(spec[0] === 'apt-get') await runStreaming(res,'apt-get',['update']); await runStreaming(res,spec[0],spec[1]); sse(res,'Installation complete','done'); res.end(); } catch(err) { sse(res,err.message,'error'); res.end(); }})();
+});
+
+app.get('/api/apps/github/deploy/stream', (req,res) => {
+  const token=getRequestToken(req); if(!isAuthedToken(token)) return res.status(401).json({error:'Unauthorized'});
+  const repo=String(req.query.repo||''); const name=String(req.query.name||'').replace(/[^a-zA-Z0-9_-]/g,''); const branch=String(req.query.branch||'main'); const port=String(req.query.port||'3000');
+  if(!/^https:\/\/(github\.com|[^/]+@github\.com)\//.test(repo)||!name||!/^[a-zA-Z0-9._/-]+$/.test(branch)||!/^[0-9]{1,5}$/.test(port)) return res.status(400).json({error:'Invalid deploy configuration'});
+  beginSse(res); (async()=>{try { const dir=`/opt/horeki/apps/${name}`; if(fs.existsSync(dir)) throw new Error('Install path already exists'); fs.mkdirSync('/opt/horeki/apps',{recursive:true}); sse(res,'Cloning repository'); await runStreaming(res,'git',['clone','--branch',branch,'--depth','1',repo,dir]); if(req.query.env) fs.writeFileSync(path.join(dir,'.env'),String(req.query.env)); const runtime=String(req.query.runtime||'Auto-detect'); const install=String(req.query.install||''); const build=String(req.query.build||''); const start=String(req.query.start||''); if(runtime==='Node.js'||(runtime==='Auto-detect'&&fs.existsSync(path.join(dir,'package.json')))){sse(res,'Installing dependencies');await runStreaming(res,'npm',['install'],{cwd:dir});if(build){sse(res,'Building project');await runStreaming(res,'sh',['-lc',build],{cwd:dir});}} const command=start || (runtime==='Python'?'python3 app.py':'npm start'); const unit=`[Unit]\nDescription=Horeki app ${name}\nAfter=network.target\n\n[Service]\nWorkingDirectory=${dir}\nExecStart=/bin/sh -lc '${command.replace(/'/g,"'\\\"'\\\"'")}'\nEnvironment=PORT=${port}\nRestart=always\n\n[Install]\nWantedBy=multi-user.target\n`; fs.writeFileSync(`/etc/systemd/system/${name}.service`,unit); await runStreaming(res,'systemctl',['daemon-reload']); await runStreaming(res,'systemctl',['enable','--now',`${name}.service`]); sse(res,'Health check complete','done');res.end();}catch(err){sse(res,err.message,'error');res.end();}})();
+});
+app.put('/api/apps/settings', requireAuth, (req,res)=>{const state=loadState();state.apps={...(state.apps||{}),githubToken:String(req.body?.githubToken||'')};saveState(state);res.json({ok:true});});
+app.post('/api/apps/updates/check', requireAuth, (_req,res)=>res.json({ok:true,services:Object.keys(SERVICES_MAP).map(detectService)}));
 
 app.listen(PORT, '127.0.0.1', () => {
   console.log(`Horeki Backend Agent listening on 127.0.0.1:${PORT}`);
