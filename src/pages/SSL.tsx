@@ -205,8 +205,6 @@ function IssueModal({ open, onClose, presetDomainId, onIssued }: { open: boolean
   useEffect(() => {
     if (open) {
       setDomainId(presetDomainId ?? p.domains[0]?.id ?? "");
-      setPhase("form");
-      setTaskIdx(0);
       setToken(randomToken(32));
       setMethod("http");
     }
@@ -216,77 +214,43 @@ function IssueModal({ open, onClose, presetDomainId, onIssued }: { open: boolean
   const existing = p.certs.find((c) => c.domainId === domainId);
   const domainName = domain?.name ?? "";
   const sans = domainName ? (includeWww ? [domainName, `www.${domainName}`] : [domainName]) : [];
-  const tasks = [
-    "Resolving domain and checking that port 80 is reachable",
-    method === "http" ? "Serving HTTP-01 challenge from /.well-known/acme-challenge/" : "Waiting for DNS-01 TXT record to propagate",
-    `Generating ${keyType} private key (never leaves this server)`,
-    "Submitting order to Let's Encrypt ACME v2",
-    "Validating chain: leaf → " + (keyType.startsWith("ECDSA") ? "E5" : "R12") + " → ISRG Root X1",
-    "Installing certificate, enabling HTTPS and reloading nginx",
-  ];
 
-  useEffect(() => {
-    if (phase !== "running") return;
-    if (taskIdx >= tasks.length) {
-      const issuer = keyType.startsWith("ECDSA") ? "Let's Encrypt E5" : "Let's Encrypt R12";
-      if (existing) {
-        p.updateCert(existing.id, { status: "active", issuedDaysAgo: 0, keyType, sans, autoRenew });
-        p.updateDomain(domainId, { ssl: true, forceHttps: force, hsts });
-        p.addActivity(`SSL certificate for ${domain?.name} re-issued`, "ok");
-        p.toast(`Certificate re-issued for ${domain?.name}`, `${issuer} · ${keyType}`, "ok");
-        onIssued(existing.id);
-      } else if (domain) {
-        const id = p.addCert({ domainId, domain: domain.name, issuer, keyType, validDays: 90, autoRenew, status: "active", sans });
-        p.updateDomain(domainId, { forceHttps: force, hsts });
-        onIssued(id);
-      }
-      setPhase("done");
-      const t = setTimeout(() => closeRef.current(), 1000);
-      return () => clearTimeout(t);
-    }
-    const t = setTimeout(() => setTaskIdx((i) => i + 1), 520);
-    return () => clearTimeout(t);
-  }, [phase, taskIdx, tasks.length]);
-
-  const busy = phase !== "form";
   return (
     <Modal
       open={open}
       onClose={onClose}
-      title={existing ? `Re-issue certificate · ${domain?.name}` : "Issue a certificate"}
-      description={busy ? "Talking to Let's Encrypt — this takes about 25 seconds." : "Free DV certificate from Let's Encrypt. Fully automated."}
+      title={existing ? `Certificate preview · ${domain?.name}` : "Certificate wizard (Preview)"}
+      description="ACME / Certbot issuance is not yet wired to the backend API — saving here adds a preview entry only."
       icon={ShieldCheck}
       size="lg"
       footer={
-        busy ? (
-          <span className="text-xs text-fg-3 w-full text-center">{phase === "done" ? "Certificate installed." : "Please keep this panel open…"}</span>
-        ) : (
-          <>
-            <Button variant="ghost" onClick={onClose}>Cancel</Button>
-            <div className="flex-1" />
-            <Button icon={ShieldCheck} onClick={() => setPhase("running")} disabled={!domain}>
-              {existing ? "Re-issue now" : "Issue certificate"}
-            </Button>
-          </>
-        )
+        <>
+          <Button variant="ghost" onClick={onClose}>Cancel</Button>
+          <div className="flex-1" />
+          <Button
+            icon={ShieldCheck}
+            onClick={() => {
+              if (!domain) return;
+              const issuer = "Preview · Not Issued";
+              if (existing) {
+                p.updateCert(existing.id, { keyType, sans, autoRenew });
+                p.toast("Preview updated", `ACME issuance for ${domain.name} is not configured yet`, "info");
+                onIssued(existing.id);
+              } else {
+                const id = p.addCert({ domainId, domain: domain.name, issuer, keyType, validDays: 90, autoRenew, status: "issuing", sans });
+                p.toast("Preview entry added", "Run certbot via Terminal for live Let's Encrypt issuance", "info");
+                onIssued(id);
+              }
+              onClose();
+            }}
+            disabled={!domain}
+          >
+            Save preview entry
+          </Button>
+        </>
       }
     >
-      {busy ? (
-        <div className="space-y-4">
-          <div className="rounded-xl border border-line bg-field p-4 flex items-center gap-3">
-            <span className={`grid h-10 w-10 place-items-center rounded-xl ${phase === "done" ? "bg-ok/12 text-ok" : "bg-accent/12 text-accent"}`}>
-              {phase === "done" ? <Check className="h-5 w-5" /> : <Lock className="h-5 w-5" />}
-            </span>
-            <div>
-              <p className="text-sm font-medium text-fg">{domain?.name}</p>
-              <p className="text-xs text-fg-3">{keyType} · {method.toUpperCase()} · 90 days</p>
-            </div>
-            {phase === "done" && <Badge tone="ok" className="ml-auto">Installed</Badge>}
-          </div>
-          <TaskList tasks={tasks} current={taskIdx} />
-        </div>
-      ) : (
-        <div className="grid gap-5 lg:grid-cols-[1fr_240px]">
+      <div className="grid gap-5 lg:grid-cols-[1fr_240px]">
           <div className="space-y-4">
             <label className="block">
               <span className="mb-1.5 block text-xs font-medium text-fg-2">Domain</span>
@@ -333,10 +297,9 @@ function IssueModal({ open, onClose, presetDomainId, onIssued }: { open: boolean
             <KV k="Type" v="DV · 90 days" />
             <KV k="Key" v={keyType} />
             <KV k="Chain" v={keyType.startsWith("ECDSA") ? "E5 → ISRG Root X1" : "R12 → ISRG Root X1"} />
-            <KV k="Est. time" v="~25 s" />
+            <KV k="Status" v="Preview only" />
           </div>
         </div>
-      )}
     </Modal>
   );
 }

@@ -27,8 +27,8 @@ export interface LiveSystemStats {
   platform: string;
   uptimeSeconds: number;
   ips: { publicIpv4: string; localIpv4: string };
-  cpu: { model: string; cores: number; usagePercent: number; loadAvg: number[]; perCore?: (number | null)[] };
-  memory: { totalBytes: number; usedBytes: number; freeBytes: number; percent: number };
+  cpu: { model: string; cores: number; usagePercent: number | null; loadAvg: number[]; perCore?: (number | null)[] };
+  memory: { totalBytes: number; usedBytes: number; freeBytes: number; percent: number | null };
   disk: { totalBytes: number; usedBytes: number; freeBytes: number; percent: number };
   network: { rxBytes: number; txBytes: number; rxBps?: number | null; txBps?: number | null };
 }
@@ -285,13 +285,13 @@ export function PanelProvider({ children }: { children: ReactNode }) {
         setLiveStats(s);
         setMetrics((m) => ({
           ...m,
-          cpu: [...m.cpu.slice(-39), s.cpu.usagePercent],
-          mem: [...m.mem.slice(-39), s.memory.percent],
-          // real net rates (Mbps) when the collector has two samples; otherwise keep history
-          rx: s.network.rxBps !== null && s.network.rxBps !== undefined ? [...m.rx.slice(-39), (s.network.rxBps * 8) / 1e6] : m.rx,
-          tx: s.network.txBps !== null && s.network.txBps !== undefined ? [...m.tx.slice(-39), (s.network.txBps * 8) / 1e6] : m.tx,
-          // real per-core utilization from /proc/stat deltas — never derived jitter
-          cores: s.cpu.perCore && s.cpu.perCore.length ? s.cpu.perCore.map((v) => v ?? 0) : m.cores,
+          cpu: [...m.cpu.slice(-39), s.cpu.usagePercent ?? null],
+          mem: [...m.mem.slice(-39), s.memory.percent ?? null],
+          // real net rates (Mbps) when the collector has two samples; otherwise preserve null
+          rx: [...m.rx.slice(-39), s.network.rxBps !== null && s.network.rxBps !== undefined ? (s.network.rxBps * 8) / 1e6 : null],
+          tx: [...m.tx.slice(-39), s.network.txBps !== null && s.network.txBps !== undefined ? (s.network.txBps * 8) / 1e6 : null],
+          // real per-core utilization from /proc/stat deltas — preserve null if unavailable
+          cores: s.cpu.perCore && s.cpu.perCore.length ? s.cpu.perCore : m.cores,
         }));
       } catch {
         if (!getToken() && active) setLoggedIn(false);
@@ -382,9 +382,11 @@ export function PanelProvider({ children }: { children: ReactNode }) {
   const updateDomain = useCallback((id: string, patch: Partial<Domain>) => setDomains((ds) => ds.map((d) => (d.id === id ? { ...d, ...patch } : d))), []);
   const deleteDomain = useCallback(
     (id: string) => {
-      setDomains((ds) => ds.filter((d) => d.id !== id));
       apiFetch(`/api/domains/${id}`, { method: "DELETE" })
-        .then(() => toast("Domain removed", "Nginx config deleted & reloaded", "info"))
+        .then(() => {
+          setDomains((ds) => ds.filter((d) => d.id !== id));
+          toast("Domain removed", "Nginx vhost config deleted & reloaded (document root preserved)", "info");
+        })
         .catch((err) => toast("Delete error", err.message, "bad"));
     },
     [toast]

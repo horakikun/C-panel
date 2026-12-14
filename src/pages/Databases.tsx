@@ -398,28 +398,19 @@ function DbDrawer({ dbId, tab, onTab, onClose }: { dbId: string | null; tab: DbT
   const run = () => {
     const text = sql.trim();
     if (!text || running) return;
-    setRunning(true);
-    timer.current = window.setTimeout(() => {
-      const s = text.toLowerCase();
-      const ms = 2 + Math.floor(Math.random() * 38);
-      if (s.startsWith("select") || s.startsWith("show") || s.startsWith("desc") || s.startsWith("with")) {
-        if (s.includes("show tables")) setResult({ cols: [`Tables_in_${db.name}`], rows: db.tables.map((t) => [t.name]), msg: `${db.tables.length} rows`, ms });
-        else {
-          const t = db.tables.find((x) => s.includes(x.name)) ?? db.tables[0];
-          setResult(t ? { cols: [`${t.name}_id`, "name", "status", "created_at"], rows: [["1", "alpha", "active", "2026-02-14 10:12:44"], ["2", "beta", "pending", "2026-02-17 16:40:03"], ["3", "gamma", "active", "2026-02-28 09:05:19"], ["4", "delta", "archived", "2026-03-01 11:21:07"]], msg: `4 rows in set · from ${t.name}`, ms } : { cols: [], rows: [], msg: "Empty set", ms });
-        }
-      } else {
-        const n = Math.floor(Math.random() * 3);
-        setResult({ cols: [], rows: [], msg: `Query OK, ${n} row${n === 1 ? "" : "s"} affected`, ms });
-      }
-      setHistory((h) => [text, ...h.filter((x) => x !== text)].slice(0, 6));
-      setRunning(false);
-    }, 320);
+    setResult({
+      cols: [],
+      rows: [],
+      msg: "SQL execution backend is not connected (Preview / Not Configured). Use Terminal for mysql / psql.",
+      ms: 0,
+    });
+    setHistory((h) => [text, ...h.filter((x) => x !== text)].slice(0, 6));
   };
 
+  const serverHost = p.liveStats?.ips?.publicIpv4 || p.liveStats?.ips?.localIpv4 || "<server-ip>";
   const isPg = db.kind.startsWith("PostgreSQL");
-  const cli = isPg ? `psql -h ${SPECS.ipv4} -p ${k.port} -U ${u} -d ${db.name}` : `mysql -h ${SPECS.ipv4} -P ${k.port} -u ${u} -p ${db.name}`;
-  const dsn = isPg ? `pgsql:host=${SPECS.ipv4};port=${k.port};dbname=${db.name}` : `mysql:host=${SPECS.ipv4};port=${k.port};dbname=${db.name}`;
+  const cli = isPg ? `psql -h ${serverHost} -p ${k.port} -U ${u} -d ${db.name}` : `mysql -h ${serverHost} -P ${k.port} -u ${u} -p ${db.name}`;
+  const dsn = isPg ? `pgsql:host=${serverHost};port=${k.port};dbname=${db.name}` : `mysql:host=${serverHost};port=${k.port};dbname=${db.name}`;
   const php = `<?php\n$pdo = new PDO('${dsn}', '${u}', '<password>');\n$pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);`;
   const wp = `define( 'DB_NAME', '${db.name}' );\ndefine( 'DB_USER', '${u}' );\ndefine( 'DB_PASSWORD', '<password>' );\ndefine( 'DB_HOST', 'localhost' );\ndefine( 'DB_CHARSET', 'utf8mb4' );`;
 
@@ -450,18 +441,12 @@ function DbDrawer({ dbId, tab, onTab, onClose }: { dbId: string | null; tab: DbT
           </>
         ) : tab === "connect" ? (
           <>
-            <Button variant="outline" icon={Download} onClick={() => p.toast("Export started", `${db.name}.sql.gz will appear in Backups`, "info")}>
-              Export .sql
-            </Button>
-            <Button icon={Download} onClick={() => p.addBackup({ name: `db-${db.name}-${new Date().toISOString().slice(0, 10)}`, type: "database", size: db.size, storage: "S3 · ap-south-1" })}>
-              Backup now
+            <Button variant="outline" icon={Download} disabled title="SQL dump not configured">
+              Export .sql (Not Configured)
             </Button>
           </>
         ) : (
           <>
-            <Button variant="outline" icon={Play} onClick={() => p.toast("Optimised", `${db.tables.length} tables checked · 0 fragmented`, "ok")}>
-              Optimise tables
-            </Button>
             <Button icon={Braces} onClick={() => onTab("console")}>
               Open console
             </Button>

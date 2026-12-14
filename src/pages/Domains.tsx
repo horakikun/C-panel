@@ -131,10 +131,10 @@ export function Domains() {
                         trigger={<IconBtn icon={RefreshCw} label="More" className="rotate-90" />}
                         items={[
                           { label: "File manager", icon: FolderOpen, onClick: () => p.navigate("files", { path: d.root }) },
-                          { label: "Create backup", icon: FileText, onClick: () => p.addBackup({ name: `files-${d.name}-${new Date().toISOString().slice(0, 10)}`, type: "files", size: d.disk, storage: "Local NVMe" }) },
+                          { label: "Create backup draft", icon: FileText, onClick: () => { p.addBackup({ name: `files-${d.name}-${new Date().toISOString().slice(0, 10)}`, type: "files", size: 0, storage: "Preview (Not Configured)" }); p.toast("Backup draft added", "Automated backup runner is not configured yet", "info"); } },
                           d.status === "suspended"
-                            ? { label: "Activate", icon: Power, onClick: () => { p.updateDomain(d.id, { status: "active" }); p.addActivity(`${d.name} activated`, "ok"); p.toast(`${d.name} activated`, undefined, "ok"); } }
-                            : { label: "Suspend", icon: Power, onClick: () => { p.updateDomain(d.id, { status: "suspended" }); p.addActivity(`${d.name} suspended`, "warn"); p.toast(`${d.name} suspended`, "Web server returns 503 for this domain", "warn"); } },
+                            ? { label: "Mark active (UI)", icon: Power, onClick: () => { p.updateDomain(d.id, { status: "active" }); p.addActivity(`${d.name} marked active in UI`, "info"); p.toast(`${d.name} marked active`, "UI preview state updated (Nginx config unchanged)", "info"); } }
+                            : { label: "Mark suspended (UI)", icon: Power, onClick: () => { p.updateDomain(d.id, { status: "suspended" }); p.addActivity(`${d.name} marked suspended in UI`, "warn"); p.toast(`${d.name} marked suspended`, "UI preview state only (Nginx vhost unchanged)", "warn"); } },
                           { label: "Delete domain", icon: Trash2, danger: true, onClick: () => setConfirmDel(d) },
                         ]}
                       />
@@ -156,14 +156,13 @@ export function Domains() {
         onConfirm={() => {
           if (confirmDel) {
             p.deleteDomain(confirmDel.id);
-            p.addActivity(`${confirmDel.name} deleted`, "warn");
-            p.toast(`${confirmDel.name} deleted`, "vhost, document root and certificate removed", "info");
+            p.addActivity(`${confirmDel.name} vhost removed`, "warn");
             if (selected === confirmDel.id) setSelected(null);
           }
           setConfirmDel(null);
         }}
         title={`Delete ${confirmDel?.name ?? "domain"}?`}
-        description="This removes the virtual host, the document root and any certificate issued for it."
+        description="This removes the Nginx virtual host config and enabled symlink, then reloads Nginx. Your document root files are preserved."
       />
     </div>
   );
@@ -387,18 +386,7 @@ function DomainDrawer({ domainId, onClose }: { domainId: string | null; onClose:
   const daysLeft = cert ? cert.validDays - cert.issuedDaysAgo : 0;
 
   const issueOrRenew = () => {
-    setBusy(true);
-    setTimeout(() => {
-      if (cert) {
-        p.updateCert(cert.id, { status: "active", issuedDaysAgo: 0 });
-        p.toast(`SSL renewed for ${d.name}`, "New certificate valid for 90 days", "ok");
-      } else {
-        p.addCert({ domainId: d.id, domain: d.name, issuer: "Let's Encrypt R12", keyType: "ECDSA P-256", validDays: 90, autoRenew: true, status: "active", sans: [d.name, `www.${d.name}`] });
-        p.updateDomain(d.id, { ssl: true });
-        p.toast(`SSL enabled for ${d.name}`, "Certificate configured", "ok");
-      }
-      setBusy(false);
-    }, 900);
+    p.toast("ACME / Certbot not wired", `Automated SSL issuance for ${d.name} is not configured in /api/domains yet`, "info");
   };
 
   const updateDns = (dns: DnsRecord[]) => p.updateDomain(d.id, { dns });
@@ -452,10 +440,10 @@ function DomainDrawer({ domainId, onClose }: { domainId: string | null; onClose:
                 onClick={() => {
                   const next = d.status === "suspended" ? "active" : "suspended";
                   p.updateDomain(d.id, { status: next });
-                  p.toast(`${d.name} ${next === "active" ? "activated" : "suspended"}`, undefined, next === "active" ? "ok" : "warn");
+                  p.toast(`${d.name} marked ${next} (UI preview)`, "Nginx vhost config unchanged", "info");
                 }}
               >
-                {d.status === "suspended" ? "Activate domain" : "Suspend domain"}
+                {d.status === "suspended" ? "Mark active (UI)" : "Mark suspended (UI)"}
               </Button>
               <Button variant="danger" icon={Trash2} onClick={() => setDel(true)}>
                 Delete domain

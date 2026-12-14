@@ -175,26 +175,28 @@ export function Files() {
     try {
       for (const file of Array.from(files)) {
         if (file.size > 35 * 1024 * 1024) {
-          p.toast("File too large", `${file.name} exceeds 35MB upload limit`, "warn");
+          p.toast("File too large", `${file.name} exceeds 35 MB upload limit`, "warn");
           continue;
         }
-        const buf = await file.arrayBuffer();
-        const base64 = arrayBufferToBase64(buf);
-        await apiFetch("/api/files/upload", {
-          method: "POST",
-          body: JSON.stringify({
-            path: joinPath(currentDir, file.name),
-            base64,
-          }),
-        });
-        uploadedCount++;
+        try {
+          const buf = await file.arrayBuffer();
+          const base64 = arrayBufferToBase64(buf);
+          await apiFetch("/api/files/upload", {
+            method: "POST",
+            body: JSON.stringify({
+              path: joinPath(currentDir, file.name),
+              base64,
+            }),
+          });
+          uploadedCount++;
+        } catch (err: any) {
+          p.toast(`Upload failed (${file.name})`, err?.message || "Payload limit or server error", "bad");
+        }
       }
       if (uploadedCount > 0) {
         p.toast(`Uploaded ${uploadedCount} file${uploadedCount > 1 ? "s" : ""}`, currentDir, "ok");
         await loadDir(currentDir);
       }
-    } catch (err: any) {
-      p.toast("Upload failed", err.message || "Check connection or file size", "bad");
     } finally {
       setUploading(false);
     }

@@ -24,14 +24,14 @@ const HIST_WS = 80;
 
 interface Hist {
   times: number[];
-  cpu: number[]; user: number[]; system: number[]; iowait: number[];
-  memPct: number[];
+  cpu: (number | null)[]; user: (number | null)[]; system: (number | null)[]; iowait: (number | null)[];
+  memPct: (number | null)[];
   rx: (number | null)[]; tx: (number | null)[];
   diskRead: Record<string, (number | null)[]>;
   diskWrite: Record<string, (number | null)[]>;
 }
 const emptyHist = (): Hist => ({ times: [], cpu: [], user: [], system: [], iowait: [], memPct: [], rx: [], tx: [], diskRead: {}, diskWrite: {} });
-const pushN = (arr: (number | null)[], v: number | null): number[] => [...arr.slice(-(HIST_WS - 1)).map((x) => x ?? 0), v ?? 0];
+const pushN = (arr: (number | null)[], v: number | null): (number | null)[] => [...arr.slice(-(HIST_WS - 1)), v];
 const diskKey = (d: DiskData) => `${d.mount}|${d.source}`;
 
 function statusTone(s: number | null): string {
@@ -247,22 +247,25 @@ export function LogsPage() {
   const mem = metrics?.memory;
   const collecting = Boolean(metrics && !metrics.deltaValid);
 
-  const railItem = (id: View, Icon: typeof Cpu, label: string, value: string, sub: string, spark: number[]) => (
-    <button
-      key={id} onClick={() => setView(id)}
-      className={`w-full rounded-xl px-3 py-3 text-left transition border ${view === id ? "bg-accent/12 border-accent/50" : "border-transparent hover:bg-hover"}`}
-    >
-      <span className="flex items-center gap-2.5">
-        <span className={`grid h-8 w-8 shrink-0 place-items-center rounded-lg ${view === id ? "bg-accent text-white" : "bg-accent/12 text-accent"}`}><Icon className="h-4 w-4" /></span>
-        <span className="min-w-0 flex-1">
-          <span className="block text-[13px] font-medium text-fg truncate">{label}</span>
-          <span className="block text-[11px] text-fg-3 truncate">{sub}</span>
+  const railItem = (id: View, Icon: typeof Cpu, label: string, value: string, sub: string, spark: (number | null)[]) => {
+    const cleanSpark = spark.filter((v): v is number => v !== null && Number.isFinite(v));
+    return (
+      <button
+        key={id} onClick={() => setView(id)}
+        className={`w-full rounded-xl px-3 py-3 text-left transition border ${view === id ? "bg-accent/12 border-accent/50" : "border-transparent hover:bg-hover"}`}
+      >
+        <span className="flex items-center gap-2.5">
+          <span className={`grid h-8 w-8 shrink-0 place-items-center rounded-lg ${view === id ? "bg-accent text-white" : "bg-accent/12 text-accent"}`}><Icon className="h-4 w-4" /></span>
+          <span className="min-w-0 flex-1">
+            <span className="block text-[13px] font-medium text-fg truncate">{label}</span>
+            <span className="block text-[11px] text-fg-3 truncate">{sub}</span>
+          </span>
+          <span className="text-sm font-semibold text-fg tabular shrink-0">{value}</span>
         </span>
-        <span className="text-sm font-semibold text-fg tabular shrink-0">{value}</span>
-      </span>
-      {spark.length > 1 && <Sparkline data={spark} height={28} className="mt-2" />}
-    </button>
-  );
+        {cleanSpark.length > 1 && <Sparkline data={cleanSpark} height={28} className="mt-2" />}
+      </button>
+    );
+  };
 
   return (
     <div className="space-y-5">
@@ -305,8 +308,8 @@ export function LogsPage() {
         <Card className="p-2 flex lg:flex-col gap-1 overflow-x-auto anim-fade-up">
           {railItem("cpu", Cpu, "CPU", cpu ? fmtPct(cpu.usagePercent) : "—", cpu?.model || "—", hist.cpu)}
           {railItem("memory", MemoryStick, "Memory", mem ? fmtPct(mem.usedPercent) : "—", mem ? `${fmtBytes(mem.usedBytes)} / ${fmtBytes(mem.totalBytes)}` : "—", hist.memPct)}
-          {railItem("disk", HardDrive, "Disk", primaryDisk ? fmtPct(primaryDisk.usedPercent) : "—", primaryDisk ? `${primaryDisk.driveType} · ${primaryDisk.mount}` : "—", primaryDisk ? (hist.diskRead[diskKey(primaryDisk)] || []).map((v) => v ?? 0) : [])}
-          {railItem("network", Network, "Network", metrics ? fmtBitrate(metrics.network.rxBps) : "—", metrics?.network.selectedInterface || "—", hist.rx.map((v) => v ?? 0))}
+          {railItem("disk", HardDrive, "Disk", primaryDisk ? fmtPct(primaryDisk.usedPercent) : "—", primaryDisk ? `${primaryDisk.driveType} · ${primaryDisk.mount}` : "—", primaryDisk ? (hist.diskRead[diskKey(primaryDisk)] || []) : [])}
+          {railItem("network", Network, "Network", metrics ? fmtBitrate(metrics.network.rxBps) : "—", metrics?.network.selectedInterface || "—", hist.rx)}
           {railItem("processes", List, "Processes & Services", procData ? String(procData.totalProcesses) : "—", procData ? `${procData.services.filter((s) => s.status === "running").length} services running` : "—", [])}
         </Card>
 
@@ -415,8 +418,8 @@ export function LogsPage() {
                   </div>
                   <div className="px-3 pt-2 pb-2">
                     <LineChart labels={labels} height={190} unit={diskScale.unit} series={[
-                      { name: "Read", color: "#34d399", data: diskHistRead.map((v) => (v ?? 0) / diskScale.divisor) },
-                      { name: "Write", color: "#a78bfa", data: diskHistWrite.map((v) => (v ?? 0) / diskScale.divisor) },
+                      { name: "Read", color: "#34d399", data: diskHistRead.map((v) => (v === null ? null : v / diskScale.divisor)) },
+                      { name: "Write", color: "#a78bfa", data: diskHistWrite.map((v) => (v === null ? null : v / diskScale.divisor)) },
                     ]} />
                   </div>
                   <div className="grid grid-cols-2 xl:grid-cols-5 gap-3 px-5 pb-3">
@@ -457,8 +460,8 @@ export function LogsPage() {
                   options={metrics.network.interfaces.map((i) => ({ value: i.name, label: i.name }))} />} />
               <div className="px-3 pb-2">
                 <LineChart labels={labels} height={200} unit={netScale.unit} series={[
-                  { name: "RX download", color: "#38bdf8", data: hist.rx.map((v) => (v ?? 0) * 8 / netScale.divisor) },
-                  { name: "TX upload", color: "#a78bfa", data: hist.tx.map((v) => (v ?? 0) * 8 / netScale.divisor) },
+                  { name: "RX download", color: "#38bdf8", data: hist.rx.map((v) => (v === null ? null : (v * 8) / netScale.divisor)) },
+                  { name: "TX upload", color: "#a78bfa", data: hist.tx.map((v) => (v === null ? null : (v * 8) / netScale.divisor)) },
                 ]} />
                 <p className="px-2 text-[10px] text-fg-3">Y-axis auto-scales to the real traffic magnitude ({netScale.unit.trim() || "b/s"}) — no fixed 0–120 Mb/s window.</p>
               </div>

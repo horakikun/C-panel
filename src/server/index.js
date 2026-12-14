@@ -1100,8 +1100,14 @@ app.post('/api/domains', requireAuth, (req, res) => {
     const phpSockVer = usePhp
       ? (fs.existsSync(`/run/php/php${phpClean}-fpm.sock`) ? phpClean : detectInstalledPhpVersion())
       : null;
+    const phpSockPath = phpSockVer ? `/run/php/php${phpSockVer}-fpm.sock` : '';
+    if (usePhp && !portNum && fs.existsSync('/etc/nginx') && !fs.existsSync(phpSockPath)) {
+      return res.status(400).json({
+        error: `PHP-FPM socket not found (${phpSockPath}). Install/start PHP-FPM or choose "None" for static hosting.`
+      });
+    }
     const phpBlock = usePhp
-      ? `    location ~ \\.php$ {\n        include fastcgi_params;\n        fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;\n        fastcgi_pass unix:/run/php/php${phpSockVer}-fpm.sock;\n    }\n`
+      ? `    location ~ \\.php$ {\n        include fastcgi_params;\n        fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;\n        fastcgi_pass unix:${phpSockPath};\n    }\n`
       : `    location ~ \\.php$ {\n        return 404;\n    }\n`;
 
     const vhost = portNum
@@ -1156,21 +1162,39 @@ app.delete('/api/domains/:id', requireAuth, (req, res) => {
   const idx = state.domains.findIndex((d) => d.id === req.params.id);
   if (idx === -1) return res.status(404).json({ error: 'Domain not found' });
 
-  const [removed] = state.domains.splice(idx, 1);
+  const removed = state.domains[idx];
   if (DOMAIN_REGEX.test(removed.domain)) {
+    const avail = `/etc/nginx/sites-available/${removed.domain}.conf`;
+    const enabled = `/etc/nginx/sites-enabled/${removed.domain}.conf`;
+    const hadAvail = fs.existsSync(avail);
+    const prevAvail = hadAvail ? fs.readFileSync(avail, 'utf8') : null;
+    const hadEnabled = fs.existsSync(enabled);
+
     try {
-      const avail = `/etc/nginx/sites-available/${removed.domain}.conf`;
-      const enabled = `/etc/nginx/sites-enabled/${removed.domain}.conf`;
-      if (fs.existsSync(enabled)) fs.unlinkSync(enabled);
-      if (fs.existsSync(avail)) fs.unlinkSync(avail);
-      execFileSync('nginx', ['-t'], { stdio: 'ignore' });
-      execFileSync('systemctl', ['reload', 'nginx'], { stdio: 'ignore' });
-    } catch {
-      // Ignore if nginx not present or already removed
+      if (hadEnabled) fs.unlinkSync(enabled);
+      if (hadAvail) fs.unlinkSync(avail);
+      if (fs.existsSync('/etc/nginx')) {
+        execFileSync('nginx', ['-t'], { stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8' });
+        execFileSync('systemctl', ['reload', 'nginx'], { stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8' });
+      }
+    } catch (err) {
+      try {
+        if (hadAvail && prevAvail !== null && !fs.existsSync(avail)) {
+          fs.writeFileSync(avail, prevAvail, 'utf8');
+        }
+        if (hadEnabled && !fs.existsSync(enabled) && fs.existsSync(avail)) {
+          fs.symlinkSync(avail, enabled);
+        }
+      } catch {
+        // ignore rollback failure
+      }
+      const detail = err.stderr?.toString?.() || err.message || 'Nginx reload failed after removing vhost';
+      return res.status(500).json({ error: detail });
     }
   }
+  state.domains.splice(idx, 1);
   saveState(state);
-  res.json({ ok: true });
+  res.json({ ok: true, removedVhost: true, keptDocumentRoot: true, root: removed.root });
 });
 
 // --- Real Mailbox Accounts ---
@@ -1261,9 +1285,13 @@ app.get('/api/files/read', requireAuth, (req, res) => {
     const s = fs.statSync(filePath);
     if (s.isDirectory()) return res.status(400).json({ error: 'Cannot read directory' });
     if (s.size > 2 * 1024 * 1024) {
-      return res.status(400).json({ error: 'File larger than 2MB — download instead' });
+      return res.status(400).json({ error: 'File larger than 2MB — use Download instead' });
     }
-    const content = fs.readFileSync(filePath, 'utf8');
+    const rawBuf = fs.readFileSync(filePath);
+    if (rawBuf.includes(0)) {
+      return res.status(400).json({ error: 'Binary file — use Download instead' });
+    }
+    const content = rawBuf.toString('utf8');
     res.json({ path: filePath, content, size: s.size });
   } catch (err) {
     res.status(err.status || 500).json({ error: err.message });
@@ -2317,6 +2345,17 @@ app.delete('/api/cloudflare/tunnels/:id', requireAuth, (req, res) => {
   state.cloudflare.tunnels = (state.cloudflare?.tunnels || []).filter((t) => t.id !== id);
   saveState(state);
   res.json({ ok: true });
+});
+
+// Clean JSON error handler (prevents Express HTML error pages / stack traces on 413/400/500)
+app.use((err, _req, res, _next) => {
+  if (err?.type === 'entity.too.large' || err?.status === 413) {
+    return res.status(413).json({ error: 'Payload too large (2 MB default API limit; 35 MB file / 50 MB encoded upload limit)' });
+  }
+  if (err?.type === 'entity.parse.failed') {
+    return res.status(400).json({ error: 'Malformed JSON request body' });
+  }
+  res.status(err?.status || 500).json({ error: err?.message || 'Internal server error' });
 });
 
 app.listen(PORT, '127.0.0.1', () => {

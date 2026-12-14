@@ -108,7 +108,7 @@ export function buildReply(q: string, p: PanelValue, a: Assistant): Reply {
     if (!cx.metrics) return noAccess("live server metrics");
     const cpu = Math.round(p.metrics.cpu[p.metrics.cpu.length - 1] ?? 0);
     const mem = Math.round(p.metrics.mem[p.metrics.mem.length - 1] ?? 0);
-    const hot = p.metrics.cores.map((v, i) => ({ v, i })).filter((c) => c.v > 70).map((c) => `core ${c.i + 1}`);
+    const hot = p.metrics.cores.map((v, i) => ({ v, i })).filter((c) => c.v !== null && c.v > 70).map((c) => `core ${c.i + 1}`);
     return {
       text: [
         `Live telemetry on **${liveHost}**: **CPU is at ${cpu}%** across ${liveCores} vCPU${hot.length ? ` (${hot.join(", ")} busiest)` : ""} and **memory at ${mem}%** (of ${liveRamGb} GB total).`,

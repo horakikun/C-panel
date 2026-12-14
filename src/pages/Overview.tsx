@@ -32,18 +32,18 @@ export function Overview() {
   const m = p.metrics;
   const live = p.liveStats;
 
-  const cpu = live ? live.cpu.usagePercent : (m.cpu[m.cpu.length - 1] ?? 0);
-  const mem = live ? live.memory.percent : (m.mem[m.mem.length - 1] ?? 0);
-  const memUsedGB = live ? fmtBytesGB(live.memory.usedBytes) : "0.0";
-  const memTotalGB = live ? fmtBytesGB(live.memory.totalBytes) : "0.0";
+  const cpu = live?.cpu.usagePercent ?? m.cpu[m.cpu.length - 1] ?? null;
+  const mem = live?.memory.percent ?? m.mem[m.mem.length - 1] ?? null;
+  const memUsedGB = live ? fmtBytesGB(live.memory.usedBytes) : "—";
+  const memTotalGB = live ? fmtBytesGB(live.memory.totalBytes) : "—";
 
-  const diskUsedGB = live ? fmtBytesGB(live.disk.usedBytes) : "0.0";
-  const diskTotalGB = live ? fmtBytesGB(live.disk.totalBytes) : "0.0";
-  const diskFreeGB = live ? fmtBytesGB(live.disk.freeBytes) : "0.0";
-  const diskPercent = live ? live.disk.percent : 0;
+  const diskUsedGB = live ? fmtBytesGB(live.disk.usedBytes) : "—";
+  const diskTotalGB = live ? fmtBytesGB(live.disk.totalBytes) : "—";
+  const diskFreeGB = live ? fmtBytesGB(live.disk.freeBytes) : "—";
+  const diskPercent = live ? live.disk.percent : null;
 
-  const rxMB = live ? (live.network.rxBytes / (1024 * 1024)).toFixed(1) : "0.0";
-  const txMB = live ? (live.network.txBytes / (1024 * 1024)).toFixed(1) : "0.0";
+  const rxMB = live ? (live.network.rxBytes / (1024 * 1024)).toFixed(1) : "—";
+  const txMB = live ? (live.network.txBytes / (1024 * 1024)).toFixed(1) : "—";
 
   const hostname = live?.hostname || "—";
   const cpuModel = live?.cpu.model || "Detecting CPU...";
@@ -82,11 +82,11 @@ export function Overview() {
         <Kpi
           icon={<Cpu className="h-4 w-4" />}
           label="CPU load"
-          value={cpu.toFixed(1)}
-          unit="%"
+          value={cpu !== null ? cpu.toFixed(1) : "—"}
+          unit={cpu !== null ? "%" : ""}
           sub={`${cpuCores} vCPU · ${cpuModel}`}
-          chip={cpu > 80 ? "High" : "Optimal"}
-          chipTone={cpu > 80 ? "warn" : "ok"}
+          chip={cpu === null ? "Collecting" : cpu > 80 ? "High" : "Optimal"}
+          chipTone={cpu === null ? "neutral" : cpu > 80 ? "warn" : "ok"}
           onClick={() => p.navigate("logs")}
         >
           <CoresBars values={m.cores} />
@@ -96,16 +96,16 @@ export function Overview() {
           icon={<MemoryStick className="h-4 w-4" />}
           label="Memory (RAM)"
           value={memUsedGB}
-          unit={` / ${memTotalGB} GB`}
-          sub={`Live Linux memory · ${mem.toFixed(1)}%`}
-          chip={mem > 85 ? "High" : "Healthy"}
-          chipTone={mem > 85 ? "warn" : "ok"}
+          unit={live ? ` / ${memTotalGB} GB` : ""}
+          sub={mem !== null ? `Live Linux memory · ${mem.toFixed(1)}%` : "Collecting memory sample…"}
+          chip={mem === null ? "Collecting" : mem > 85 ? "High" : "Healthy"}
+          chipTone={mem === null ? "neutral" : mem > 85 ? "warn" : "ok"}
           onClick={() => p.navigate("logs")}
           delay={60}
         >
           <div className="w-28 shrink-0">
-            <Progress value={mem} tone={mem > 85 ? "warn" : "accent"} size="sm" />
-            <p className="text-[11px] text-fg-3 mt-1.5 tabular">{mem.toFixed(1)}% in use</p>
+            <Progress value={mem ?? 0} tone={mem !== null && mem > 85 ? "warn" : "accent"} size="sm" />
+            <p className="text-[11px] text-fg-3 mt-1.5 tabular">{mem !== null ? `${mem.toFixed(1)}% in use` : "—"}</p>
           </div>
         </Kpi>
 
@@ -113,16 +113,16 @@ export function Overview() {
           icon={<HardDrive className="h-4 w-4" />}
           label="Root storage"
           value={diskUsedGB}
-          unit={` / ${diskTotalGB} GB`}
-          sub={`${diskFreeGB} GB available on /`}
-          chip={diskPercent > 85 ? "Low space" : "Healthy"}
-          chipTone={diskPercent > 85 ? "warn" : "ok"}
+          unit={live ? ` / ${diskTotalGB} GB` : ""}
+          sub={live ? `${diskFreeGB} GB available on /` : "Collecting disk stats…"}
+          chip={diskPercent === null ? "Collecting" : diskPercent > 85 ? "Low space" : "Healthy"}
+          chipTone={diskPercent === null ? "neutral" : diskPercent > 85 ? "warn" : "ok"}
           onClick={() => p.navigate("files")}
           delay={120}
         >
           <div className="w-28 shrink-0">
-            <Progress value={diskPercent} size="sm" tone="info" />
-            <p className="text-[11px] text-fg-3 mt-1.5 tabular">{diskPercent}% used</p>
+            <Progress value={diskPercent ?? 0} size="sm" tone="info" />
+            <p className="text-[11px] text-fg-3 mt-1.5 tabular">{diskPercent !== null ? `${diskPercent}% used` : "—"}</p>
           </div>
         </Kpi>
 
@@ -130,10 +130,10 @@ export function Overview() {
           icon={<Network className="h-4 w-4" />}
           label="Network I/O"
           value={rxMB}
-          unit=" MB RX"
-          sub={`TX: ${txMB} MB · Active interfaces`}
-          chip="Online"
-          chipTone="ok"
+          unit={live ? " MB RX" : ""}
+          sub={live ? `TX: ${txMB} MB · Active interfaces` : "Collecting network stats…"}
+          chip={live ? "Online" : "Collecting"}
+          chipTone={live ? "ok" : "neutral"}
           onClick={() => p.navigate("logs")}
           delay={180}
         >

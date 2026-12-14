@@ -148,11 +148,11 @@ export interface Toast {
 }
 
 export interface Metrics {
-  cpu: number[];
-  mem: number[];
-  rx: number[];
-  tx: number[];
-  cores: number[];
+  cpu: (number | null)[];
+  mem: (number | null)[];
+  rx: (number | null)[];
+  tx: (number | null)[];
+  cores: (number | null)[];
 }
 
 export interface Activity {

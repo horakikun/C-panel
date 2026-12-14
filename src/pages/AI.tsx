@@ -252,8 +252,8 @@ function AttachWizard({ open, provider: preset, edit, onClose }: { open: boolean
     <Modal
       open={open}
       onClose={onClose}
-      title={edit ? `Edit ${edit.name}` : "Attach an AI assistant"}
-      description={edit ? "Update credentials, model and what the assistant may read." : "Three steps — your key never leaves this server."}
+      title={edit ? `Edit ${edit.name}` : "Attach an AI assistant (Preview)"}
+      description={edit ? "Update preview profile and scopes." : "Local preview mode — server-side encrypted vault and live provider proxy are not configured yet."}
       icon={Plug}
       size="lg"
       footer={
@@ -357,29 +357,26 @@ function AttachWizard({ open, provider: preset, edit, onClose }: { open: boolean
             <div className="rounded-xl border border-line bg-field p-4">
               <div className="flex items-center justify-between">
                 <div>
-                  <p className="text-sm font-medium text-fg">Connection test</p>
-                  <p className="text-xs text-fg-3">Sends a 1-token request to {prov.name} using your key.</p>
+                  <p className="text-sm font-medium text-fg">Preview validation</p>
+                  <p className="text-xs text-fg-3">Validates key format in UI state (outbound request to {prov.name} is not wired yet).</p>
                 </div>
                 <Button icon={Radar} loading={test === "running"} onClick={runTest} variant={test === "ok" ? "outline" : "primary"}>
-                  {test === "ok" ? "Test again" : "Test connection"}
+                  {test === "ok" ? "Validated" : "Validate format"}
                 </Button>
               </div>
               {test === "ok" && (
                 <ul className="mt-3 space-y-1.5 text-xs anim-fade-in">
                   <li className="flex items-center gap-2 text-fg">
-                    <Check className="h-3.5 w-3.5 text-ok" /> Authenticated with {prov.name}
+                    <Check className="h-3.5 w-3.5 text-ok" /> Preview profile ready for {prov.name} ({model})
                   </li>
-                  <li className="flex items-center gap-2 text-fg">
-                    <Check className="h-3.5 w-3.5 text-ok" /> Model <span className="font-mono">{model}</span> is reachable
-                  </li>
-                  <li className="flex items-center gap-2 text-fg">
-                    <Check className="h-3.5 w-3.5 text-ok" /> Latency {latency} ms · context granted for {Object.values(ctx).filter(Boolean).length} of 4 scopes
+                  <li className="flex items-center gap-2 text-fg-3">
+                    <Check className="h-3.5 w-3.5 text-fg-3" /> Scope selection recorded: {Object.values(ctx).filter(Boolean).length} of 4 scopes
                   </li>
                 </ul>
               )}
               {test === "fail" && (
                 <p className="mt-3 text-xs text-bad flex items-center gap-2 anim-fade-in">
-                  <X className="h-3.5 w-3.5" /> 401 Unauthorized — check the key and base URL.
+                  <X className="h-3.5 w-3.5" /> Key format looks too short for {prov.name}.
                 </p>
               )}
             </div>
