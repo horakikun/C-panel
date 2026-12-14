@@ -1783,7 +1783,7 @@ function resolveAllowedService(id) {
 const DOCKER_APPS_DIR = '/opt/horeki/docker';
 const REGISTRY_URL = process.env.HOREKI_REGISTRY_URL ||
   'https://raw.githubusercontent.com/horakikun/C-panel/hotaro-2nd/apps-registry.json';
-const LOCAL_REGISTRY_FILE = path.resolve(__dirname, '../../apps-registry.json');
+const LOCAL_REGISTRY_FILE = new URL('../../apps-registry.json', import.meta.url);
 
 let cachedRegistry = null;
 let registryFetchedAt = 0;
