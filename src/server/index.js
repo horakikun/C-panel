@@ -5,6 +5,8 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFileSync, execSync, spawn, spawnSync } from 'node:child_process';
 import { collectMetrics, collectProcesses, collectServices, getLogSources, readLogs } from './monitoring.js';
+import { sanitizeToken, validateToken, cfFetch } from './lib/cloudflare.js';
+import { detectDropCaches, dropPageCaches } from './lib/dropCaches.js';
 
 const PORT = Number(process.env.HOREKI_API_PORT || 8091);
 const DATA_DIR = process.env.HOREKI_DATA_DIR || '/opt/horeki/data';
@@ -471,23 +473,20 @@ app.get('/api/stats', requireAuth, async (_req, res) => {
 // --- Real Linux / LXC Monitoring (ZERO synthetic data — /proc + /sys only) ---
 app.get('/api/monitoring/metrics', requireAuth, async (req, res) => {
   try {
-    res.json(await collectMetrics(req.query.iface || undefined));
+    const [data, dropCaches] = await Promise.all([
+      collectMetrics(req.query.iface || undefined),
+      detectDropCaches(),
+    ]);
+    res.json({ ...data, dropCaches });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
 
-app.post('/api/monitoring/clear-cache', requireAuth, (_req, res) => {
-  try {
-    runExecFile('sync', [], 5000);
-    fs.writeFileSync('/proc/sys/vm/drop_caches', '3\n');
-    return res.json({ ok: true, message: 'Linux page-cache cleared successfully.' });
-  } catch {
-    return res.status(403).json({
-      ok: false,
-      error: 'Kernel page-cache drop requires host root (restricted in unprivileged LXC).'
-    });
-  }
+app.post('/api/monitoring/clear-cache', requireAuth, async (_req, res) => {
+  const result = await dropPageCaches();
+  const status = result.ok ? 200 : result.restricted ? 403 : 500;
+  return res.status(status).json(result);
 });
 
 app.get('/api/monitoring/processes', requireAuth, async (req, res) => {
@@ -2361,22 +2360,18 @@ app.get('/api/apps/jobs/:jobId/stream', (req, res) => {
 
 // --- Cloudflare Integration API (prevents 404 + real CF API & cloudflared check) ---
 async function cfApi(token, apiPath, options = {}) {
-  const resp = await fetch(`https://api.cloudflare.com/client/v4${apiPath}`, {
-    ...options,
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': 'application/json',
-      ...(options.headers || {})
-    }
+  const result = await cfFetch(apiPath, {
+    token,
+    method: options.method || 'GET',
+    body: options.body,
   });
-  const body = await resp.json().catch(() => ({}));
-  if (!resp.ok || body.success === false) {
-    const errMsg = body?.errors?.[0]?.message || `Cloudflare API error (${resp.status})`;
-    const e = new Error(errMsg);
-    e.status = resp.status;
+  if (!result.ok) {
+    const e = new Error(result.message);
+    e.status = result.status;
+    e.code = result.code;
     throw e;
   }
-  return body;
+  return result.payload || { success: true, result: result.result };
 }
 
 function getCloudflaredInfo() {
@@ -2438,9 +2433,13 @@ app.get('/api/cloudflare', requireAuth, async (_req, res) => {
 });
 
 app.post('/api/cloudflare/token', requireAuth, async (req, res) => {
-  const token = String(req.body?.token || '').trim();
-  if (!token || token.length < 12) {
-    return res.status(400).json({ error: 'Valid Cloudflare API token required' });
+  const token = sanitizeToken(req.body?.apiToken ?? req.body?.token ?? '');
+  const check = validateToken(token);
+  if (!check.ok) {
+    return res.status(400).json({ ok: false, code: check.code, error: check.message, message: check.message });
+  }
+  if (token.length < 12) {
+    return res.status(400).json({ ok: false, code: 'TOKEN_TOO_SHORT', error: 'Valid Cloudflare API token required', message: 'Valid Cloudflare API token required' });
   }
   try {
     await cfApi(token, '/user/tokens/verify');
@@ -2454,20 +2453,25 @@ app.post('/api/cloudflare/token', requireAuth, async (req, res) => {
       zoneCount: (zonesRes.result || []).length
     });
   } catch (err) {
-    res.status(err.status || 400).json({ error: err.message });
+    res.status(err.status || 400).json({ ok: false, code: err.code || err.status || 400, error: err.message, message: err.message });
   }
 });
 
-app.post('/api/cloudflare/verify', requireAuth, async (_req, res) => {
+app.post('/api/cloudflare/verify', requireAuth, async (req, res) => {
   const state = loadState();
-  const token = state.cloudflare?.token || '';
-  if (!token) return res.status(400).json({ error: 'No Cloudflare token stored' });
+  const rawToken = req.body?.apiToken ?? req.body?.token ?? state.cloudflare?.token ?? '';
+  const token = sanitizeToken(rawToken);
+  if (!token) return res.status(400).json({ ok: false, code: 'TOKEN_MISSING', error: 'No Cloudflare token stored', message: 'No Cloudflare token stored' });
+  const check = validateToken(token);
+  if (!check.ok) {
+    return res.status(400).json({ ok: false, code: check.code, error: check.message, message: check.message });
+  }
   try {
     await cfApi(token, '/user/tokens/verify');
     const zonesRes = await cfApi(token, '/zones?per_page=50');
     res.json({ ok: true, zones: (zonesRes.result || []).map((z) => ({ id: z.id, name: z.name, status: z.status })) });
   } catch (err) {
-    res.status(err.status || 400).json({ error: err.message });
+    res.status(err.status || 400).json({ ok: false, code: err.code || err.status || 400, error: err.message, message: err.message });
   }
 });
 

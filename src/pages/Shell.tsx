@@ -212,8 +212,8 @@ function Topbar() {
   const openPalette = () => window.dispatchEvent(new CustomEvent("horeki:palette"));
   const ai = p.assistants[0];
   return (
-    <header className="sticky top-0 z-40 px-3 pt-3">
-      <div className="glass rounded-2xl h-14 flex items-center gap-2 px-2 sm:px-3">
+    <header className="sticky top-0 z-40 bg-base/85 backdrop-blur-xl px-3 pt-3 pb-2 border-b border-line/60">
+      <div className="glass-2 rounded-2xl h-14 flex items-center gap-2 px-2 sm:px-3 shadow-sm">
         <IconBtn icon={Menu} label="Menu" className="lg:hidden" onClick={() => p.setMobileNavOpen(true)} />
         <div className="flex items-center gap-1 text-sm min-w-0">
           <button onClick={() => p.navigate("overview")} className="p-1 text-fg-3 hover:text-fg transition" aria-label="Home">
