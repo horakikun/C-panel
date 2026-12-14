@@ -477,6 +477,19 @@ app.get('/api/monitoring/metrics', requireAuth, async (req, res) => {
   }
 });
 
+app.post('/api/monitoring/clear-cache', requireAuth, (_req, res) => {
+  try {
+    runExecFile('sync', [], 5000);
+    fs.writeFileSync('/proc/sys/vm/drop_caches', '3\n');
+    return res.json({ ok: true, message: 'Linux page-cache cleared successfully.' });
+  } catch {
+    return res.status(403).json({
+      ok: false,
+      error: 'Kernel page-cache drop requires host root (restricted in unprivileged LXC).'
+    });
+  }
+});
+
 app.get('/api/monitoring/processes', requireAuth, async (req, res) => {
   try {
     const [proc, services] = await Promise.all([
@@ -1767,14 +1780,124 @@ function resolveAllowedService(id) {
   return null;
 }
 
-app.get('/api/apps/store/catalog', requireAuth, (_req, res) => {
+const DOCKER_APPS_DIR = '/opt/horeki/docker';
+const REGISTRY_URL = process.env.HOREKI_REGISTRY_URL ||
+  'https://raw.githubusercontent.com/horakikun/C-panel/hotaro-2nd/apps-registry.json';
+const LOCAL_REGISTRY_FILE = path.resolve(__dirname, '../../apps-registry.json');
+
+let cachedRegistry = null;
+let registryFetchedAt = 0;
+
+async function getActiveCatalog(forceRefresh = false) {
+  if (!forceRefresh && cachedRegistry && Date.now() - registryFetchedAt < 15 * 60 * 1000) {
+    return { list: cachedRegistry, source: 'cache' };
+  }
+  try {
+    const resp = await fetch(REGISTRY_URL, { signal: AbortSignal.timeout(5000) });
+    if (resp.ok) {
+      const remote = await resp.json();
+      if (Array.isArray(remote) && remote.length > 0) {
+        cachedRegistry = remote;
+        registryFetchedAt = Date.now();
+        return { list: remote, source: 'remote' };
+      }
+    }
+  } catch { /* fallback to local registry */ }
+
+  try {
+    if (fs.existsSync(LOCAL_REGISTRY_FILE)) {
+      const local = JSON.parse(fs.readFileSync(LOCAL_REGISTRY_FILE, 'utf8'));
+      if (Array.isArray(local) && local.length > 0) {
+        cachedRegistry = local;
+        registryFetchedAt = Date.now();
+        return { list: local, source: 'local-registry' };
+      }
+    }
+  } catch { /* fallback to builtin */ }
+
+  return { list: APP_CATALOG, source: 'builtin' };
+}
+
+function getInstalledDockerApps() {
+  const apps = [];
+  try {
+    if (fs.existsSync(DOCKER_APPS_DIR)) {
+      for (const entry of fs.readdirSync(DOCKER_APPS_DIR, { withFileTypes: true })) {
+        if (entry.isDirectory() && /^[a-z0-9][a-z0-9_.-]{0,48}$/i.test(entry.name)) {
+          const composeFile = path.join(DOCKER_APPS_DIR, entry.name, 'docker-compose.yml');
+          if (fs.existsSync(composeFile)) apps.push(entry.name);
+        }
+      }
+    }
+  } catch { /* ignore */ }
+  return apps;
+}
+
+app.get('/api/apps/store/catalog', requireAuth, async (req, res) => {
   const listeningSet = getListeningPortsSet();
-  const items = APP_CATALOG.map((item) => {
+  const { list, source } = await getActiveCatalog(req.query.refresh === '1');
+  const items = list.map((item) => {
+    if (item.type === 'docker') {
+      const installed = fs.existsSync(path.join(DOCKER_APPS_DIR, item.id, 'docker-compose.yml'));
+      return { ...item, installed, version: installed ? 'docker' : '' };
+    }
     const svc = detectService(item.id, listeningSet);
-    const installed = Boolean(svc && (svc.version || svc.status === 'active'));
-    return { ...item, installed, version: svc?.version || '' };
+    const binFound = item.bin ? Boolean(runExecFile('which', [item.bin])) : false;
+    const installed = Boolean((svc && (svc.version || svc.status === 'active')) || binFound);
+    return { ...item, installed, version: svc?.version || (binFound ? 'installed' : '') };
   });
-  res.json({ items });
+  res.json({ items, source });
+});
+
+app.delete('/api/apps/:id', requireAuth, async (req, res) => {
+  const id = String(req.params.id || '').trim();
+  if (!/^[a-z0-9][a-z0-9_.-]{0,48}$/i.test(id)) {
+    return res.status(400).json({ error: 'Invalid module id' });
+  }
+  try {
+    // 1. Custom GitHub App
+    const customDir = path.join(APPS_BASE_DIR, id);
+    if (fs.existsSync(customDir) && fs.statSync(customDir).isDirectory()) {
+      runExecFile('systemctl', ['stop', `${id}.service`], 10000);
+      runExecFile('systemctl', ['disable', `${id}.service`], 10000);
+      try { fs.unlinkSync(`/etc/systemd/system/${id}.service`); } catch { /* ignore */ }
+      runExecFile('systemctl', ['daemon-reload'], 8000);
+      fs.rmSync(customDir, { recursive: true, force: true });
+      return res.json({ ok: true, id, message: `Custom app ${id} deleted.` });
+    }
+
+    // 2. Docker Compose App
+    const dockerDir = path.join(DOCKER_APPS_DIR, id);
+    if (fs.existsSync(dockerDir)) {
+      runExecFile('docker', ['compose', '-f', path.join(dockerDir, 'docker-compose.yml'), 'down', '-v'], 30000);
+      fs.rmSync(dockerDir, { recursive: true, force: true });
+      return res.json({ ok: true, id, message: `Docker app ${id} removed.` });
+    }
+
+    // 3. Registry / APT / npm Module
+    const { list } = await getActiveCatalog(false);
+    const entry = list.find((x) => x.id === id);
+    if (entry?.type === 'npm') {
+      execFileSync('npm', ['uninstall', '-g', entry.pkg || id], { stdio: ['ignore', 'pipe', 'pipe'], timeout: 60000 });
+      return res.json({ ok: true, id, message: `npm package ${id} uninstalled.` });
+    }
+    const svc = resolveServiceUnit(id);
+    const unitName = svc?.service || entry?.service || '';
+    if (unitName) {
+      runExecFile('systemctl', ['stop', unitName], 10000);
+      runExecFile('systemctl', ['disable', unitName], 10000);
+    }
+    const pkgName = entry?.pkg || (id === 'php-fpm' ? `php${detectInstalledPhpVersion()}-fpm` : id);
+    execFileSync('apt-get', ['remove', '-y', pkgName], {
+      env: { ...process.env, DEBIAN_FRONTEND: 'noninteractive' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 120000
+    });
+    runExecFile('apt-get', ['autoremove', '-y'], 60000);
+    return res.json({ ok: true, id, message: `Module ${id} uninstalled.` });
+  } catch (err) {
+    return res.status(500).json({ error: err.stderr?.toString?.().trim() || err.message || 'Uninstall failed' });
+  }
 });
 
 app.get('/api/apps/services', requireAuth, (_req, res) => {
@@ -1802,6 +1925,27 @@ app.get('/api/apps/services', requireAuth, (_req, res) => {
       healthy: status === 'active',
       configPath: `/etc/systemd/system/${dirName}.service`,
       appDir: path.join(APPS_BASE_DIR, dirName),
+    });
+  }
+  for (const dName of getInstalledDockerApps()) {
+    const composePath = path.join(DOCKER_APPS_DIR, dName, 'docker-compose.yml');
+    const psOut = runExecFile('docker', ['compose', '-f', composePath, 'ps', '--status', 'running', '-q'], 6000);
+    const active = Boolean(psOut);
+    results.push({
+      id: dName,
+      name: dName,
+      unit: `docker:${dName}`,
+      version: 'docker',
+      status: active ? 'active' : 'inactive',
+      enabled: 'yes',
+      pid: '-',
+      uptime: '-',
+      expectedPorts: [],
+      ports: [],
+      portOk: true,
+      healthy: active,
+      configPath: composePath,
+      appDir: path.join(DOCKER_APPS_DIR, dName),
     });
   }
   res.json({ services: results });
@@ -1920,11 +2064,14 @@ app.get('/api/apps/:id/logs', requireAuth, (req, res) => {
   }
 });
 
-// Safe package install stream (stream ticket auth, no shell interpolation)
-app.get('/api/apps/install/stream', (req, res) => {
+// Safe package install stream (stream ticket auth, dynamic registry for APT / npm / Docker)
+app.get('/api/apps/install/stream', async (req, res) => {
   if (!requireStreamAuth(req, res)) return;
   const id = String(req.query.id || '').trim();
-  const pkgSpec = {
+  const { list } = await getActiveCatalog(false);
+  const regEntry = list.find((x) => x.id === id);
+
+  const fallbackSpec = {
     nginx: { type: 'apt', pkg: 'nginx' },
     'php-fpm': { type: 'apt', pkg: `php${detectInstalledPhpVersion()}-fpm` },
     mysql: { type: 'apt', pkg: 'mysql-server' },
@@ -1936,6 +2083,17 @@ app.get('/api/apps/install/stream', (req, res) => {
     pm2: { type: 'npm', pkg: 'pm2' },
     ollama: { type: 'unsupported', pkg: 'ollama' },
   }[id];
+
+  const pkgSpec = regEntry
+    ? {
+        type: regEntry.type || 'apt',
+        pkg: id === 'php-fpm' ? `php${detectInstalledPhpVersion()}-fpm` : (regEntry.pkg || id),
+        service: regEntry.service || '',
+        image: regEntry.image || '',
+        ports: Array.isArray(regEntry.ports) ? regEntry.ports : [],
+        command: regEntry.command || '',
+      }
+    : fallbackSpec;
 
   if (!pkgSpec) return res.status(400).json({ error: `Unknown package ${id}` });
 
@@ -1975,7 +2133,23 @@ app.get('/api/apps/install/stream', (req, res) => {
   (async () => {
     try {
       send(`Preparing installation for ${id}`);
-      if (pkgSpec.type === 'npm') {
+      if (pkgSpec.type === 'docker') {
+        if (!runExecFile('which', ['docker'])) {
+          throw new Error('Docker is not installed. Please install "Docker Engine" from the Store first.');
+        }
+        const appDir = path.join(DOCKER_APPS_DIR, id);
+        fs.mkdirSync(appDir, { recursive: true });
+        const portsBlock = pkgSpec.ports.length
+          ? `    ports:\n${pkgSpec.ports.map((p) => `      - "${p}"`).join('\n')}\n`
+          : '';
+        const cmdBlock = pkgSpec.command ? `    command: ${pkgSpec.command}\n` : '';
+        const composeYml = `services:\n  ${id}:\n    image: ${pkgSpec.image}\n    container_name: horeki-${id}\n    restart: unless-stopped\n${portsBlock}${cmdBlock}`;
+        const composePath = path.join(appDir, 'docker-compose.yml');
+        fs.writeFileSync(composePath, composeYml, 'utf8');
+        send(`Generated ${composePath}`);
+        send(`Running: docker compose up -d (${pkgSpec.image})`);
+        await runCmd('docker', ['compose', '-f', composePath, 'up', '-d']);
+      } else if (pkgSpec.type === 'npm') {
         send(`Running: npm install -g ${pkgSpec.pkg}`);
         await runCmd('npm', ['install', '-g', pkgSpec.pkg]);
       } else {
@@ -1985,10 +2159,11 @@ app.get('/api/apps/install/stream', (req, res) => {
         await runCmd('apt-get', ['install', '-y', pkgSpec.pkg]);
       }
       const resolved = resolveServiceUnit(id);
-      if (resolved?.service && id !== 'nodejs' && id !== 'python' && id !== 'pm2') {
-        send(`Enabling service ${resolved.service}`);
-        await runCmd('systemctl', ['enable', resolved.service]);
-        await runCmd('systemctl', ['restart', resolved.service]);
+      const svcName = resolved?.service || pkgSpec.service;
+      if (pkgSpec.type === 'apt' && svcName && !['nodejs', 'python', 'pm2', 'golang', 'certbot', 'rclone', 'htop'].includes(id)) {
+        send(`Enabling service ${svcName}`);
+        await runCmd('systemctl', ['enable', svcName]);
+        await runCmd('systemctl', ['restart', svcName]);
       }
       send('Installation complete');
       if (!closed && !res.writableEnded) {

@@ -1,5 +1,5 @@
 import { useEffect, useId, useMemo, useState } from "react";
-import { Package, Search, Grid3X3, RefreshCw, Play, Square, RotateCw, Settings2, FolderOpen, Terminal as TerminalIcon, GitBranch, Download, Server, Wrench, Bot, Layers, X } from "lucide-react";
+import { Package, Search, Grid3X3, RefreshCw, Play, Square, RotateCw, Settings2, FolderOpen, Terminal as TerminalIcon, GitBranch, Download, Server, Wrench, Bot, Layers, X, Trash2 } from "lucide-react";
 import { usePanel } from "../store";
 import { apiFetch } from "../utils/api";
 import { Badge, Button, Card, IconBtn } from "../components/ui";
@@ -117,16 +117,43 @@ function StoreTab({ onInstalled }: { onInstalled: () => void }) {
   const [cats, setCats] = useState("All");
   const [items, setItems] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
+  const [source, setSource] = useState<string>("local");
   const [installing, setInstalling] = useState<string | null>(null);
+  const [deleting, setDeleting] = useState<string | null>(null);
   const [log, setLog] = useState<string>("");
 
-  useEffect(() => {
+  const loadCatalog = async (refresh = false) => {
     setLoading(true);
-    apiFetch("/api/apps/store/catalog")
-      .then((d) => setItems(d.items || []))
-      .catch((err: any) => p.toast("Catalog error", err?.message || "Failed to load catalog", "bad"))
-      .finally(() => setLoading(false));
-  }, [p]);
+    try {
+      const d = await apiFetch(`/api/apps/store/catalog${refresh ? "?refresh=1" : ""}`);
+      setItems(d.items || []);
+      if (d.source) setSource(d.source);
+    } catch (err: any) {
+      p.toast("Catalog error", err?.message || "Failed to load catalog", "bad");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    loadCatalog(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const uninstallModule = async (id: string, name: string) => {
+    if (!window.confirm(`Uninstall / delete "${name}" (${id})?`)) return;
+    setDeleting(id);
+    try {
+      await apiFetch(`/api/apps/${encodeURIComponent(id)}`, { method: "DELETE" });
+      p.toast("Module removed", `${name} uninstalled`, "ok");
+      await loadCatalog(false);
+      onInstalled();
+    } catch (err: any) {
+      p.toast("Uninstall failed", err?.message || "Could not uninstall module", "bad");
+    } finally {
+      setDeleting(null);
+    }
+  };
 
   const categories = ["All", "Web Server", "Runtime", "Database", "DevOps", "AI & Automation", "App Projects", "Security", "Tools"];
   const filtered = useMemo(
@@ -177,6 +204,12 @@ function StoreTab({ onInstalled }: { onInstalled: () => void }) {
             <option key={c}>{c}</option>
           ))}
         </select>
+        <Button size="sm" variant="outline" icon={RefreshCw} onClick={() => loadCatalog(true)} disabled={loading}>
+          Refresh ({items.length})
+        </Button>
+      </div>
+      <div className="flex items-center justify-between text-xs text-fg-3">
+        <span>Showing {filtered.length} of {items.length} global modules · source: <span className="font-mono text-fg-2">{source}</span></span>
       </div>
 
       {loading ? (
@@ -203,10 +236,26 @@ function StoreTab({ onInstalled }: { onInstalled: () => void }) {
                     </Badge>
                   </div>
                 </div>
-                <div className="mt-3 flex items-center gap-2">
-                  <Button size="sm" icon={Download} onClick={() => startInstall(it.id)} disabled={!!installing}>
+                <div className="mt-3 flex items-center gap-2 flex-wrap">
+                  <Button size="sm" icon={Download} onClick={() => startInstall(it.id)} disabled={!!installing || !!deleting}>
                     {installing === it.id ? "Installing..." : it.installed ? "Reinstall" : "Install"}
                   </Button>
+                  {it.installed && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      icon={Trash2}
+                      disabled={!!installing || deleting === it.id}
+                      onClick={() => uninstallModule(it.id, it.name)}
+                    >
+                      {deleting === it.id ? "Removing..." : "Uninstall"}
+                    </Button>
+                  )}
+                  {it.type && (
+                    <Badge tone="neutral" className="text-[10px] ml-auto uppercase">
+                      {it.type}
+                    </Badge>
+                  )}
                 </div>
                 {installing === it.id && (
                   <pre className="mt-3 text-xs font-mono bg-field border border-line rounded-xl p-2 h-32 overflow-auto whitespace-pre-wrap">{log}</pre>
@@ -236,6 +285,20 @@ function InstalledTab({ services, loading, onRefresh }: { services: any[]; loadi
       onRefresh();
     } catch (err: any) {
       p.toast(`Failed to ${action} ${id}`, err?.message || "systemctl error", "bad");
+    } finally {
+      setBusy((b) => ({ ...b, [id]: false }));
+    }
+  };
+
+  const removeService = async (id: string, name: string) => {
+    if (!window.confirm(`Uninstall / delete module "${name}" (${id})?`)) return;
+    setBusy((b) => ({ ...b, [id]: true }));
+    try {
+      await apiFetch(`/api/apps/${encodeURIComponent(id)}`, { method: "DELETE" });
+      p.toast(`${name} removed`, "Module deleted successfully", "ok");
+      onRefresh();
+    } catch (err: any) {
+      p.toast(`Failed to remove ${name}`, err?.message || "Uninstall error", "bad");
     } finally {
       setBusy((b) => ({ ...b, [id]: false }));
     }
@@ -293,6 +356,7 @@ function InstalledTab({ services, loading, onRefresh }: { services: any[]; loadi
                 />
                 <IconBtn icon={TerminalIcon} label="Open Terminal" onClick={() => p.navigate("terminal")} />
                 <IconBtn icon={Settings2} label={`Manage ${s.name}`} onClick={() => setModal(s)} />
+                <IconBtn icon={Trash2} label={`Uninstall ${s.name}`} disabled={busy[serviceId]} onClick={() => removeService(serviceId, s.name)} />
               </div>
             </Card>
           );
@@ -410,6 +474,24 @@ function ManageModal({ service, onClose, onChanged }: { service: any; onClose: (
                 </Button>
                 <Button size="sm" icon={RotateCw} onClick={() => runAction("restart")}>
                   Restart
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  icon={Trash2}
+                  onClick={async () => {
+                    if (!window.confirm(`Uninstall / delete "${service.name}" (${serviceId})?`)) return;
+                    try {
+                      await apiFetch(`/api/apps/${encodeURIComponent(serviceId)}`, { method: "DELETE" });
+                      p.toast(`${service.name} removed`, "Module deleted successfully", "ok");
+                      onChanged();
+                      onClose();
+                    } catch (err: any) {
+                      p.toast("Uninstall failed", err?.message || "Could not remove module", "bad");
+                    }
+                  }}
+                >
+                  Delete / Uninstall
                 </Button>
               </div>
             </div>

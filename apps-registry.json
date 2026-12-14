@@ -1,0 +1,498 @@
+[
+  {
+    "id": "nginx",
+    "name": "Nginx Web Server",
+    "category": "Web Server",
+    "desc": "High-performance web server & reverse proxy",
+    "icon": "server",
+    "type": "apt",
+    "pkg": "nginx",
+    "service": "nginx",
+    "bin": "nginx",
+    "ports": [
+      "80",
+      "443"
+    ]
+  },
+  {
+    "id": "caddy",
+    "name": "Caddy Server",
+    "category": "Web Server",
+    "desc": "Fast web server with automatic HTTPS & reverse proxy",
+    "icon": "server",
+    "type": "apt",
+    "pkg": "caddy",
+    "service": "caddy",
+    "bin": "caddy",
+    "ports": [
+      "80",
+      "443"
+    ]
+  },
+  {
+    "id": "apache2",
+    "name": "Apache HTTP Server",
+    "category": "Web Server",
+    "desc": "Classic extensible HTTP web server with .htaccess support",
+    "icon": "server",
+    "type": "apt",
+    "pkg": "apache2",
+    "service": "apache2",
+    "bin": "apache2",
+    "ports": [
+      "80",
+      "443"
+    ]
+  },
+  {
+    "id": "traefik",
+    "name": "Traefik Proxy",
+    "category": "Web Server",
+    "desc": "Cloud-native edge router & Docker reverse proxy",
+    "icon": "server",
+    "type": "docker",
+    "image": "traefik:v3.1",
+    "ports": [
+      "8080:8080"
+    ]
+  },
+  {
+    "id": "php-fpm",
+    "name": "PHP-FPM",
+    "category": "Runtime",
+    "desc": "PHP FastCGI Process Manager for dynamic sites",
+    "icon": "code",
+    "type": "apt",
+    "pkg": "php-fpm",
+    "service": "php8.3-fpm",
+    "bin": "php-fpm",
+    "ports": [
+      "9000"
+    ]
+  },
+  {
+    "id": "nodejs",
+    "name": "Node.js",
+    "category": "Runtime",
+    "desc": "JavaScript runtime built on Chrome V8 engine",
+    "icon": "layers",
+    "type": "apt",
+    "pkg": "nodejs",
+    "service": "node",
+    "bin": "node",
+    "ports": []
+  },
+  {
+    "id": "python",
+    "name": "Python 3",
+    "category": "Runtime",
+    "desc": "Python 3 runtime for web apps, scripts & AI tooling",
+    "icon": "file-code",
+    "type": "apt",
+    "pkg": "python3",
+    "service": "python3",
+    "bin": "python3",
+    "ports": []
+  },
+  {
+    "id": "golang",
+    "name": "Go (Golang)",
+    "category": "Runtime",
+    "desc": "Compiled systems & backend language toolchain",
+    "icon": "code",
+    "type": "apt",
+    "pkg": "golang-go",
+    "service": "",
+    "bin": "go",
+    "ports": []
+  },
+  {
+    "id": "mysql",
+    "name": "MySQL Server",
+    "category": "Database",
+    "desc": "Popular open-source relational database server",
+    "icon": "database",
+    "type": "apt",
+    "pkg": "mysql-server",
+    "service": "mysql",
+    "bin": "mysqld",
+    "ports": [
+      "3306"
+    ]
+  },
+  {
+    "id": "mariadb",
+    "name": "MariaDB Server",
+    "category": "Database",
+    "desc": "Community-developed drop-in MySQL replacement",
+    "icon": "database",
+    "type": "apt",
+    "pkg": "mariadb-server",
+    "service": "mariadb",
+    "bin": "mariadbd",
+    "ports": [
+      "3306"
+    ]
+  },
+  {
+    "id": "postgresql",
+    "name": "PostgreSQL",
+    "category": "Database",
+    "desc": "Advanced open-source object-relational database",
+    "icon": "database",
+    "type": "apt",
+    "pkg": "postgresql",
+    "service": "postgresql",
+    "bin": "postgres",
+    "ports": [
+      "5432"
+    ]
+  },
+  {
+    "id": "redis",
+    "name": "Redis",
+    "category": "Database",
+    "desc": "In-memory data structure store, cache & message broker",
+    "icon": "zap",
+    "type": "apt",
+    "pkg": "redis-server",
+    "service": "redis-server",
+    "bin": "redis-server",
+    "ports": [
+      "6379"
+    ]
+  },
+  {
+    "id": "memcached",
+    "name": "Memcached",
+    "category": "Database",
+    "desc": "High-performance distributed memory object caching",
+    "icon": "zap",
+    "type": "apt",
+    "pkg": "memcached",
+    "service": "memcached",
+    "bin": "memcached",
+    "ports": [
+      "11211"
+    ]
+  },
+  {
+    "id": "mongodb",
+    "name": "MongoDB (Docker)",
+    "category": "Database",
+    "desc": "NoSQL document database for modern web applications",
+    "icon": "database",
+    "type": "docker",
+    "image": "mongo:7",
+    "ports": [
+      "27017:27017"
+    ]
+  },
+  {
+    "id": "adminer",
+    "name": "Adminer",
+    "category": "Database",
+    "desc": "Lightweight web UI for MySQL, PostgreSQL, SQLite & MongoDB",
+    "icon": "database",
+    "type": "docker",
+    "image": "adminer:latest",
+    "ports": [
+      "8081:8080"
+    ]
+  },
+  {
+    "id": "phpmyadmin",
+    "name": "phpMyAdmin",
+    "category": "Database",
+    "desc": "Web-based administration tool for MySQL & MariaDB",
+    "icon": "database",
+    "type": "docker",
+    "image": "phpmyadmin:latest",
+    "ports": [
+      "8082:80"
+    ]
+  },
+  {
+    "id": "meilisearch",
+    "name": "Meilisearch",
+    "category": "Database",
+    "desc": "Lightning-fast open-source full-text search engine",
+    "icon": "database",
+    "type": "docker",
+    "image": "getmeili/meilisearch:latest",
+    "ports": [
+      "7700:7700"
+    ]
+  },
+  {
+    "id": "docker",
+    "name": "Docker Engine",
+    "category": "DevOps",
+    "desc": "Container runtime platform for isolated 1-click apps",
+    "icon": "wrench",
+    "type": "apt",
+    "pkg": "docker.io",
+    "service": "docker",
+    "bin": "dockerd",
+    "ports": [
+      "2375"
+    ]
+  },
+  {
+    "id": "pm2",
+    "name": "PM2 Process Manager",
+    "category": "DevOps",
+    "desc": "Production daemon & cluster manager for Node.js apps",
+    "icon": "bot",
+    "type": "npm",
+    "pkg": "pm2",
+    "service": "pm2",
+    "bin": "pm2",
+    "ports": []
+  },
+  {
+    "id": "portainer",
+    "name": "Portainer CE",
+    "category": "DevOps",
+    "desc": "Visual Docker container, stack & volume management UI",
+    "icon": "wrench",
+    "type": "docker",
+    "image": "portainer/portainer-ce:latest",
+    "ports": [
+      "9443:9443",
+      "9000:9000"
+    ]
+  },
+  {
+    "id": "uptime-kuma",
+    "name": "Uptime Kuma",
+    "category": "DevOps",
+    "desc": "Self-hosted uptime monitoring & status page tool",
+    "icon": "wrench",
+    "type": "docker",
+    "image": "louislam/uptime-kuma:1",
+    "ports": [
+      "3001:3001"
+    ]
+  },
+  {
+    "id": "gitea",
+    "name": "Gitea",
+    "category": "DevOps",
+    "desc": "Lightweight self-hosted Git service like GitHub",
+    "icon": "wrench",
+    "type": "docker",
+    "image": "gitea/gitea:latest",
+    "ports": [
+      "3005:3000"
+    ]
+  },
+  {
+    "id": "grafana",
+    "name": "Grafana",
+    "category": "DevOps",
+    "desc": "Observability, metrics dashboards & alerting platform",
+    "icon": "wrench",
+    "type": "docker",
+    "image": "grafana/grafana-oss:latest",
+    "ports": [
+      "3002:3000"
+    ]
+  },
+  {
+    "id": "prometheus",
+    "name": "Prometheus",
+    "category": "DevOps",
+    "desc": "Time-series metrics collection & alerting engine",
+    "icon": "wrench",
+    "type": "docker",
+    "image": "prom/prometheus:latest",
+    "ports": [
+      "9090:9090"
+    ]
+  },
+  {
+    "id": "minio",
+    "name": "MinIO S3 Storage",
+    "category": "DevOps",
+    "desc": "Self-hosted S3-compatible high-performance object storage",
+    "icon": "wrench",
+    "type": "docker",
+    "image": "minio/minio:latest",
+    "ports": [
+      "9001:9001",
+      "9002:9000"
+    ],
+    "command": "server /data --console-address :9001"
+  },
+  {
+    "id": "supervisor",
+    "name": "Supervisor",
+    "category": "DevOps",
+    "desc": "Process control system for background workers & queues",
+    "icon": "wrench",
+    "type": "apt",
+    "pkg": "supervisor",
+    "service": "supervisor",
+    "bin": "supervisord",
+    "ports": []
+  },
+  {
+    "id": "ollama",
+    "name": "Ollama AI",
+    "category": "AI & Automation",
+    "desc": "Run local open-weight LLMs on CPU/GPU",
+    "icon": "bot",
+    "type": "unsupported",
+    "pkg": "ollama",
+    "service": "ollama",
+    "bin": "ollama",
+    "ports": [
+      "11434"
+    ]
+  },
+  {
+    "id": "n8n",
+    "name": "n8n Automation",
+    "category": "AI & Automation",
+    "desc": "Visual workflow automation & AI agent builder",
+    "icon": "bot",
+    "type": "docker",
+    "image": "n8nio/n8n:latest",
+    "ports": [
+      "5678:5678"
+    ]
+  },
+  {
+    "id": "open-webui",
+    "name": "Open WebUI",
+    "category": "AI & Automation",
+    "desc": "ChatGPT-style web interface for Ollama & OpenAI APIs",
+    "icon": "bot",
+    "type": "docker",
+    "image": "ghcr.io/open-webui/open-webui:main",
+    "ports": [
+      "3080:8080"
+    ]
+  },
+  {
+    "id": "wordpress",
+    "name": "WordPress",
+    "category": "App Projects",
+    "desc": "World's most popular CMS & blogging platform (Docker)",
+    "icon": "package",
+    "type": "docker",
+    "image": "wordpress:latest",
+    "ports": [
+      "8083:80"
+    ]
+  },
+  {
+    "id": "ghost",
+    "name": "Ghost CMS",
+    "category": "App Projects",
+    "desc": "Modern headless publishing & newsletter platform",
+    "icon": "package",
+    "type": "docker",
+    "image": "ghost:5-alpine",
+    "ports": [
+      "2368:2368"
+    ]
+  },
+  {
+    "id": "nextcloud",
+    "name": "Nextcloud",
+    "category": "App Projects",
+    "desc": "Self-hosted cloud drive, calendar & collaboration suite",
+    "icon": "package",
+    "type": "docker",
+    "image": "nextcloud:latest",
+    "ports": [
+      "8084:80"
+    ]
+  },
+  {
+    "id": "filebrowser",
+    "name": "FileBrowser",
+    "category": "App Projects",
+    "desc": "Lightweight web file manager & sharing portal",
+    "icon": "package",
+    "type": "docker",
+    "image": "filebrowser/filebrowser:latest",
+    "ports": [
+      "8085:80"
+    ]
+  },
+  {
+    "id": "fail2ban",
+    "name": "Fail2ban",
+    "category": "Security",
+    "desc": "Intrusion prevention banning brute-force IPs automatically",
+    "icon": "shield",
+    "type": "apt",
+    "pkg": "fail2ban",
+    "service": "fail2ban",
+    "bin": "fail2ban-server",
+    "ports": []
+  },
+  {
+    "id": "ufw",
+    "name": "UFW Firewall",
+    "category": "Security",
+    "desc": "Uncomplicated Firewall for Ubuntu port management",
+    "icon": "shield",
+    "type": "apt",
+    "pkg": "ufw",
+    "service": "ufw",
+    "bin": "ufw",
+    "ports": []
+  },
+  {
+    "id": "certbot",
+    "name": "Certbot (Let's Encrypt)",
+    "category": "Security",
+    "desc": "Automated free TLS/SSL certificate issuance & renewal",
+    "icon": "shield",
+    "type": "apt",
+    "pkg": "certbot",
+    "service": "",
+    "bin": "certbot",
+    "ports": []
+  },
+  {
+    "id": "vaultwarden",
+    "name": "Vaultwarden",
+    "category": "Security",
+    "desc": "Lightweight Bitwarden-compatible password manager server",
+    "icon": "shield",
+    "type": "docker",
+    "image": "vaultwarden/server:latest",
+    "ports": [
+      "8086:80"
+    ]
+  },
+  {
+    "id": "rclone",
+    "name": "Rclone Cloud Sync",
+    "category": "Tools",
+    "desc": "Sync & backup files to S3, Google Drive, B2 & 40+ clouds",
+    "icon": "wrench",
+    "type": "apt",
+    "pkg": "rclone",
+    "service": "",
+    "bin": "rclone",
+    "ports": []
+  },
+  {
+    "id": "htop",
+    "name": "htop Process Viewer",
+    "category": "Tools",
+    "desc": "Interactive terminal process & resource monitor",
+    "icon": "wrench",
+    "type": "apt",
+    "pkg": "htop",
+    "service": "",
+    "bin": "htop",
+    "ports": []
+  }
+]

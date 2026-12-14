@@ -75,6 +75,19 @@ export function LogsPage() {
   const [ifaceSel, setIfaceSel] = useState("");
   const [diskSel, setDiskSel] = useState("");
   const [sort, setSort] = useState<{ key: SortKey; dir: 1 | -1 }>({ key: "cpuPercent", dir: -1 });
+  const [clearingCache, setClearingCache] = useState(false);
+
+  const clearMemoryCache = async () => {
+    setClearingCache(true);
+    try {
+      const res = await apiFetch<{ ok: boolean; message?: string }>("/api/monitoring/clear-cache", { method: "POST" });
+      p.toast("Memory cache cleared", res.message || "Linux page-cache dropped", "ok");
+    } catch (err: any) {
+      p.toast("Cache not cleared", err?.message || "Kernel page-cache drop requires host root (restricted in unprivileged LXC).", "warn");
+    } finally {
+      setClearingCache(false);
+    }
+  };
 
   /* logs */
   const [logSource, setLogSource] = useState<LogSource>("access");
@@ -362,7 +375,16 @@ export function LogsPage() {
 
           {view === "memory" && mem && (
             <div className="anim-fade-in">
-              <CardHeader title="Memory" subtitle={`${fmtBytes(mem.usedBytes)} used of ${fmtBytes(mem.totalBytes)}${mem.cgroupLimited ? " (cgroup limit applied)" : ""} · swap ${fmtBytes(mem.swap.usedBytes)} / ${fmtBytes(mem.swap.totalBytes)}`} icon={MemoryStick} />
+              <CardHeader
+                title="Memory"
+                subtitle={`${fmtBytes(mem.usedBytes)} used of ${fmtBytes(mem.totalBytes)}${mem.cgroupLimited ? " (cgroup limit applied)" : ""} · swap ${fmtBytes(mem.swap.usedBytes)} / ${fmtBytes(mem.swap.totalBytes)}`}
+                icon={MemoryStick}
+                actions={
+                  <Button size="sm" variant="outline" icon={Trash2} loading={clearingCache} onClick={clearMemoryCache}>
+                    Clear Cache
+                  </Button>
+                }
+              />
               <div className="px-3 pb-2"><LineChart labels={labels} height={190} yMax={100} series={[{ name: "Used %", color: "#38bdf8", data: hist.memPct }]} /></div>
               <div className="px-5 pb-2">
                 <div className="flex h-3.5 w-full overflow-hidden rounded-full bg-hover" role="img" aria-label="Memory composition">
