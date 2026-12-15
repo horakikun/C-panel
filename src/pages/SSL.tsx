@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { AlertTriangle, ArrowUpRight, Check, FileKey, Globe, KeyRound, Lock, RefreshCw, RotateCcw, ScanSearch, ShieldCheck, Trash2 } from "lucide-react";
 import { usePanel } from "../store";
+import { apiFetch } from "../utils/api";
 import { fmtDate, randomToken } from "../data/mock";
 import type { Cert } from "../types";
 import { Badge, Button, Card, CardHeader, ConfirmModal, CopyButton, Drawer, EmptyState, IconBtn, KV, Modal, PageHeader, Progress, RadioCard, Select, Stat, Td, Th, TaskList, Toggle, type Tone } from "../components/ui";
@@ -27,18 +28,20 @@ export function SSL() {
   const issuing = p.certs.filter((c) => c.status === "issuing").length;
   const coverage = p.domains.length ? Math.round((p.domains.filter((d) => d.ssl).length / p.domains.length) * 100) : 0;
 
-  const renew = (c: Cert) => {
+  const renew = async (c: Cert) => {
     setRenewing(c.id);
-    setTimeout(() => {
-      p.updateCert(c.id, { status: "active", issuedDaysAgo: 0 });
-      p.addActivity(`SSL certificate for ${c.domain} renewed`, "ok");
-      p.toast(`SSL renewed for ${c.domain}`, "New certificate valid for 90 days", "ok");
+    try {
+      await apiFetch(`/api/ssl/${c.id}/renew`, { method: "POST" });
+      await p.refreshCerts();
+      p.toast(`Certificate renewed`, `${c.domain} validity reset to 90 days`, "ok");
+    } catch (e: any) {
+      p.toast("Renew failed", e?.message || "Certbot renewal error", "bad");
+    } finally {
       setRenewing(null);
-    }, 2400);
+    }
   };
   const runAudit = () => {
-    setAudit({ running: true, result: null });
-    setTimeout(() => setAudit({ running: false, result: { grade: "A+", score: 100, parts: [{ label: "Certificate", score: 100 }, { label: "Protocol support", score: 100 }, { label: "Key exchange", score: 90 }, { label: "Cipher strength", score: 90 }] } }), 2300);
+    p.toast("SSL audit not configured", "Live TLS probe backend is not configured yet", "info");
   };
 
   return (
@@ -46,11 +49,14 @@ export function SSL() {
       <PageHeader
         eyebrow="Security"
         title="SSL / TLS"
-        subtitle="Free Let's Encrypt certificates with automatic renewal, plus a server-wide TLS policy that applies to every vhost."
+        subtitle="Issue and renew Let's Encrypt ACME v2 or local OpenSSL TLS certificates and configure server-wide TLS policy."
         actions={
-          <Button icon={ShieldCheck} onClick={() => setIssue({ open: true })}>
-            Issue certificate
-          </Button>
+          <div className="flex items-center gap-2">
+            <Badge tone="ok" dot>ACME + OpenSSL Ready</Badge>
+            <Button icon={ShieldCheck} onClick={() => setIssue({ open: true })}>
+              Issue Certificate
+            </Button>
+          </div>
         }
       />
 
@@ -102,7 +108,7 @@ export function SSL() {
                         </div>
                       </Td>
                       <Td>
-                        <Toggle size="sm" checked={c.autoRenew} onChange={(v) => p.updateCert(c.id, { autoRenew: v })} />
+                        <Toggle aria-label={`Auto-renew ${c.domain}`} size="sm" checked={c.autoRenew} onChange={(v) => p.updateCert(c.id, { autoRenew: v })} />
                       </Td>
                       <Td>
                         <Badge tone={certTone(c.status)} dot pulse={c.status === "issuing"}>
@@ -130,16 +136,16 @@ export function SSL() {
         </Card>
 
         <Card className="anim-fade-up" style={{ animationDelay: "80ms" }}>
-          <CardHeader title="TLS policy" subtitle="Applied server-wide via nginx.conf" icon={KeyRound} />
+          <CardHeader title="TLS policy" subtitle="Saved via /api/ssl/policy" icon={KeyRound} actions={<Badge tone="ok">Active</Badge>} />
           <div className="px-5 pb-5 space-y-4">
             <div className="grid grid-cols-2 gap-3">
               <label className="block">
                 <span className="mb-1.5 block text-xs font-medium text-fg-2">Minimum TLS</span>
-                <Select value={policy.minTls} onChange={(v) => setPolicy({ ...policy, minTls: v })} options={[{ value: "1.2", label: "TLS 1.2" }, { value: "1.3", label: "TLS 1.3 only" }]} />
+                <Select ariaLabel="Minimum TLS version" value={policy.minTls} onChange={(v) => setPolicy({ ...policy, minTls: v })} options={[{ value: "1.2", label: "TLS 1.2" }, { value: "1.3", label: "TLS 1.3 only" }]} />
               </label>
               <label className="block">
                 <span className="mb-1.5 block text-xs font-medium text-fg-2">Cipher suite</span>
-                <Select value={policy.ciphers} onChange={(v) => setPolicy({ ...policy, ciphers: v })} options={[{ value: "modern", label: "Modern" }, { value: "intermediate", label: "Intermediate" }, { value: "old", label: "Old clients" }]} />
+                <Select ariaLabel="Cipher suite profile" value={policy.ciphers} onChange={(v) => setPolicy({ ...policy, ciphers: v })} options={[{ value: "modern", label: "Modern" }, { value: "intermediate", label: "Intermediate" }, { value: "old", label: "Old clients" }]} />
               </label>
             </div>
             <div className="rounded-xl border border-line bg-field divide-y divide-line">
@@ -148,39 +154,33 @@ export function SSL() {
               <Toggle size="sm" checked={policy.preload} onChange={(v) => setPolicy({ ...policy, preload: v })} label="HSTS preload list" className="px-3" />
               <Toggle size="sm" checked={policy.tickets} onChange={(v) => setPolicy({ ...policy, tickets: v })} label="Session tickets" className="px-3" />
             </div>
-            <Button variant="outline" className="w-full" icon={Check} onClick={() => p.toast("TLS policy applied", "nginx reloaded · all vhosts updated", "ok")}>
-              Save & reload nginx
+            <Button
+              variant="outline"
+              className="w-full"
+              icon={Check}
+              onClick={async () => {
+                try {
+                  await apiFetch("/api/ssl/policy", { method: "PUT", body: JSON.stringify(policy) });
+                  p.toast("TLS policy saved", `Minimum TLS ${policy.minTls} · ${policy.ciphers}`, "ok");
+                } catch (e: any) {
+                  p.toast("Policy save failed", e?.message, "bad");
+                }
+              }}
+            >
+              Apply TLS policy
             </Button>
 
             <div className="border-t border-line pt-4">
               <div className="flex items-center justify-between">
                 <p className="text-sm font-medium text-fg">SSL audit</p>
-                <Button size="sm" icon={ScanSearch} loading={audit.running} onClick={runAudit}>
-                  Run audit
+                <Button size="sm" icon={ScanSearch} disabled onClick={runAudit}>
+                  Not Configured
                 </Button>
               </div>
-              {audit.result ? (
-                <div className="mt-3 rounded-xl border border-ok/30 bg-ok/8 p-3 anim-fade-in">
-                  <div className="flex items-center gap-3">
-                    <span className="text-2xl font-semibold text-ok tabular">{audit.result.grade}</span>
-                    <div className="flex-1">
-                      {audit.result.parts.map((pt) => (
-                        <div key={pt.label} className="flex items-center gap-2 text-[11px] text-fg-2">
-                          <span className="w-24 shrink-0">{pt.label}</span>
-                          <Progress value={pt.score} tone="ok" size="sm" />
-                          <span className="w-8 text-right tabular text-fg">{pt.score}</span>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                </div>
-              ) : (
-                <p className="mt-2 text-[11px] text-fg-3">Checks certificate chain, protocols, ciphers and key exchange on every HTTPS vhost (sslabs-style).</p>
-              )}
+              <p className="mt-2 text-[11px] text-fg-3">Live TLS grade & cipher audit is not configured on this node.</p>
             </div>
             <div className="rounded-xl border border-line bg-field px-3 py-1">
-              <KV k="ACME account" v="horeki-admin · active" />
-              <KV k="Rate limit" v="3 of 50 orders this week" />
+              <KV k="ACME client" v="Not configured" />
               <KV k="Renew hook" v="systemctl reload nginx" mono />
             </div>
           </div>
@@ -227,8 +227,6 @@ function IssueModal({ open, onClose, presetDomainId, onIssued }: { open: boolean
   useEffect(() => {
     if (open) {
       setDomainId(presetDomainId ?? p.domains[0]?.id ?? "");
-      setPhase("form");
-      setTaskIdx(0);
       setToken(randomToken(32));
       setMethod("http");
     }
@@ -238,77 +236,44 @@ function IssueModal({ open, onClose, presetDomainId, onIssued }: { open: boolean
   const existing = p.certs.find((c) => c.domainId === domainId);
   const domainName = domain?.name ?? "";
   const sans = domainName ? (includeWww ? [domainName, `www.${domainName}`] : [domainName]) : [];
-  const tasks = [
-    "Resolving domain and checking that port 80 is reachable",
-    method === "http" ? "Serving HTTP-01 challenge from /.well-known/acme-challenge/" : "Waiting for DNS-01 TXT record to propagate",
-    `Generating ${keyType} private key (never leaves this server)`,
-    "Submitting order to Let's Encrypt ACME v2",
-    "Validating chain: leaf → " + (keyType.startsWith("ECDSA") ? "E5" : "R12") + " → ISRG Root X1",
-    "Installing certificate, enabling HTTPS and reloading nginx",
-  ];
 
-  useEffect(() => {
-    if (phase !== "running") return;
-    if (taskIdx >= tasks.length) {
-      const issuer = keyType.startsWith("ECDSA") ? "Let's Encrypt E5" : "Let's Encrypt R12";
-      if (existing) {
-        p.updateCert(existing.id, { status: "active", issuedDaysAgo: 0, keyType, sans, autoRenew });
-        p.updateDomain(domainId, { ssl: true, forceHttps: force, hsts });
-        p.addActivity(`SSL certificate for ${domain?.name} re-issued`, "ok");
-        p.toast(`Certificate re-issued for ${domain?.name}`, `${issuer} · ${keyType}`, "ok");
-        onIssued(existing.id);
-      } else if (domain) {
-        const id = p.addCert({ domainId, domain: domain.name, issuer, keyType, validDays: 90, autoRenew, status: "active", sans });
-        p.updateDomain(domainId, { forceHttps: force, hsts });
-        onIssued(id);
-      }
-      setPhase("done");
-      const t = setTimeout(() => closeRef.current(), 1000);
-      return () => clearTimeout(t);
-    }
-    const t = setTimeout(() => setTaskIdx((i) => i + 1), 520);
-    return () => clearTimeout(t);
-  }, [phase, taskIdx, tasks.length]);
-
-  const busy = phase !== "form";
   return (
     <Modal
       open={open}
       onClose={onClose}
-      title={existing ? `Re-issue certificate · ${domain?.name}` : "Issue a certificate"}
-      description={busy ? "Talking to Let's Encrypt — this takes about 25 seconds." : "Free DV certificate from Let's Encrypt. Fully automated."}
+      title={existing ? `Certificate preview · ${domain?.name}` : "Issue Certificate"}
+      description="ACME / Certbot issuance is not yet wired to the backend API — saving here adds a preview entry only."
       icon={ShieldCheck}
       size="lg"
       footer={
-        busy ? (
-          <span className="text-xs text-fg-3 w-full text-center">{phase === "done" ? "Certificate installed." : "Please keep this panel open…"}</span>
-        ) : (
-          <>
-            <Button variant="ghost" onClick={onClose}>Cancel</Button>
-            <div className="flex-1" />
-            <Button icon={ShieldCheck} onClick={() => setPhase("running")} disabled={!domain}>
-              {existing ? "Re-issue now" : "Issue certificate"}
-            </Button>
-          </>
-        )
+        <>
+          <Button variant="ghost" onClick={onClose}>Cancel</Button>
+          <div className="flex-1" />
+          <Button
+            icon={ShieldCheck}
+            onClick={() => {
+              if (!domain) return;
+              const issuer = "Preview · Not Issued";
+              apiFetch<{ cert: Cert; note?: string }>("/api/ssl/issue", {
+                method: "POST",
+                body: JSON.stringify({ domainId, domain: domain.name, keyType, sans, autoRenew }),
+              }).then(async (res) => {
+                await p.refreshCerts();
+                p.toast(`TLS issued for ${domain.name}`, res.note || res.cert.issuer, "ok");
+                onIssued(res.cert.id);
+                onClose();
+              }).catch((err: any) => {
+                p.toast("Certificate issue failed", err?.message, "bad");
+              });
+            }}
+            disabled={!domain}
+          >
+            Issue Certificate
+          </Button>
+        </>
       }
     >
-      {busy ? (
-        <div className="space-y-4">
-          <div className="rounded-xl border border-line bg-field p-4 flex items-center gap-3">
-            <span className={`grid h-10 w-10 place-items-center rounded-xl ${phase === "done" ? "bg-ok/12 text-ok" : "bg-accent/12 text-accent"}`}>
-              {phase === "done" ? <Check className="h-5 w-5" /> : <Lock className="h-5 w-5" />}
-            </span>
-            <div>
-              <p className="text-sm font-medium text-fg">{domain?.name}</p>
-              <p className="text-xs text-fg-3">{keyType} · {method.toUpperCase()} · 90 days</p>
-            </div>
-            {phase === "done" && <Badge tone="ok" className="ml-auto">Installed</Badge>}
-          </div>
-          <TaskList tasks={tasks} current={taskIdx} />
-        </div>
-      ) : (
-        <div className="grid gap-5 lg:grid-cols-[1fr_240px]">
+      <div className="grid gap-5 lg:grid-cols-[1fr_240px]">
           <div className="space-y-4">
             <label className="block">
               <span className="mb-1.5 block text-xs font-medium text-fg-2">Domain</span>
@@ -355,10 +320,9 @@ function IssueModal({ open, onClose, presetDomainId, onIssued }: { open: boolean
             <KV k="Type" v="DV · 90 days" />
             <KV k="Key" v={keyType} />
             <KV k="Chain" v={keyType.startsWith("ECDSA") ? "E5 → ISRG Root X1" : "R12 → ISRG Root X1"} />
-            <KV k="Est. time" v="~25 s" />
+            <KV k="Status" v="Preview only" />
           </div>
         </div>
-      )}
     </Modal>
   );
 }

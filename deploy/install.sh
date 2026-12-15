@@ -18,7 +18,7 @@ umask 022
 
 DOMAIN="${DOMAIN:-}"; PORT="${PORT:-80}"; REPO_URL="${REPO_URL:-}"; BRANCH="${BRANCH:-}"
 EMAIL="${EMAIL:-}"; APP_DIR="${APP_DIR:-/opt/horeki/app}"; YES="${YES:-0}"
-APP_HOME="/opt/horeki"; APP_USER="horeki"; NODE_MAJOR=22; CREATED_USER=0
+APP_HOME="/opt/horeki"; APP_USER="horeki"; NODE_MAJOR=22; CREATED_USER=0; ADMIN_PASS=""
 SITE="/etc/nginx/sites-available/horeki.conf"; SITE_LINK="/etc/nginx/sites-enabled/horeki.conf"
 SNIPPET="/etc/nginx/snippets/horeki-static.conf"; CONF="/etc/horeki.conf"
 
@@ -194,6 +194,54 @@ build_app() {
   ok "Built dist/index.html ($(du -h "$APP_DIR/dist/index.html" | cut -f1))"
 }
 
+install_backend() {
+  info "Installing backend agent (horeki-api)"
+  [[ -d "$APP_DIR/src/server" ]] || die "Missing $APP_DIR/src/server"
+  (
+    cd "$APP_DIR/src/server"
+    npm install --omit=dev --no-audit --no-fund --loglevel=error
+  )
+  mkdir -p /opt/horeki/data /var/www /opt/horeki/apps
+  chmod 700 /opt/horeki/data
+
+  local env_pass=""
+  if [[ ! -f /opt/horeki/data/state.json ]]; then
+    ADMIN_PASS="$(openssl rand -base64 18 2>/dev/null | tr -d '/+=' | head -c 20 || head -c 20 /dev/urandom | base64 | tr -d '/+=' | head -c 20)"
+    env_pass="Environment=HOREKI_INITIAL_PASSWORD=$ADMIN_PASS"
+  fi
+
+  local allowed_origin=""
+  if [[ -n "$DOMAIN" ]]; then
+    allowed_origin="Environment=HOREKI_ALLOWED_ORIGIN=https://$DOMAIN"
+  fi
+
+  cat > /etc/systemd/system/horeki-api.service <<EOF
+[Unit]
+Description=Horeki c-Panel Backend Agent
+After=network.target nginx.service
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=$APP_DIR/src/server
+Environment=HOREKI_API_PORT=8091
+Environment=HOREKI_DATA_DIR=/opt/horeki/data
+${env_pass}
+${allowed_origin}
+ExecStart=$(command -v node) index.js
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+  chmod 600 /etc/systemd/system/horeki-api.service
+  systemctl daemon-reload
+  systemctl enable --now horeki-api
+  ok "Backend agent running on 127.0.0.1:8091 (horeki-api.service)"
+}
+
 # ── nginx ──
 write_site() {  # plain | acme | tls
   local mode="$1" v6="" v6t="" name="_" extra=""
@@ -212,7 +260,7 @@ gzip_types text/css application/javascript application/json image/svg+xml;
 
 add_header X-Content-Type-Options nosniff always;
 add_header X-Frame-Options DENY always;
-add_header Referrer-Policy no-referrer always;
+add_header Referrer-Policy strict-origin-when-cross-origin always;
 
 location = /index.html {
     expires -1;
@@ -367,8 +415,18 @@ summary() {
     Code       $APP_DIR   (branch $BRANCH)
     Web root   $APP_DIR/dist
     Nginx      $SITE
+    Backend    horeki-api.service (127.0.0.1:8091)
+EOF
+  if [[ -n "$ADMIN_PASS" ]]; then
+    cat <<EOF
 
-  Keep it current — after every \`git push\` on the server:
+    Username   admin
+    Password   $ADMIN_PASS   (shown once — change in Settings after login)
+EOF
+  fi
+  cat <<'EOF'
+
+  Keep it current — after every `git push` on the server:
 
     sudo horeki update       # pull + build + reload (previous build is kept)
     sudo horeki rollback     # if an update ever misbehaves
@@ -392,6 +450,7 @@ install_node
 setup_user
 fetch_code
 build_app
+install_backend
 info "Configuring nginx"
 if [[ -n "$DOMAIN" ]]; then enable_tls; else write_site plain; enable_site; fi
 firewall

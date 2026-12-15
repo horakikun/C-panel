@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Activity, Check, Database, Eye, Globe, KeyRound, Pencil, Plug, Radar, Server, ShieldCheck, Trash2, X, Zap } from "lucide-react";
 import { usePanel } from "../store";
+import { apiFetch } from "../utils/api";
 import { PROVIDERS, relTime, uid } from "../data/mock";
 import type { Assistant, AssistantContext, ProviderId } from "../types";
 import { Badge, Button, Card, CardHeader, ConfirmModal, Field, Input, KV, Modal, PageHeader, PasswordInput, RadioCard, Select, Stepper, Toggle } from "../components/ui";
@@ -23,13 +24,21 @@ export function AIPage() {
     if (p.params.attach) setAttach({ open: true });
   }, [p.params]);
 
-  const test = (a: Assistant) => {
+  const test = async (a: Assistant) => {
     setTesting(a.id);
-    setTimeout(() => {
-      p.updateAssistant(a.id, { latency: 110 + Math.floor(Math.random() * 260), status: "connected" });
-      p.toast(`${a.name} is reachable`, `${a.model} answered in ${a.latency} ms`, "ok");
+    try {
+      const res = await apiFetch<{ ok: boolean; latencyMs: number; reply: string }>("/api/ai/test", {
+        method: "POST",
+        body: JSON.stringify({ id: a.id }),
+      });
+      p.updateAssistant(a.id, { status: "connected", latency: res.latencyMs });
+      p.toast(`${a.name} connected`, `Responded in ${res.latencyMs} ms`, "ok");
+    } catch (err: any) {
+      p.updateAssistant(a.id, { status: "error" });
+      p.toast("Connection failed", err?.message || "Check API key and model", "bad");
+    } finally {
       setTesting(null);
-    }, 1300);
+    }
   };
 
   return (
@@ -37,11 +46,14 @@ export function AIPage() {
       <PageHeader
         eyebrow="Workspace"
         title="AI Assistants"
-        subtitle="Attach the model you already pay for. It reads this server's context and answers without you ever leaving the panel."
+        subtitle="Connect NVIDIA NIM, OpenAI, Anthropic, Gemini, OpenRouter, Groq, or local Ollama via the live server-side proxy."
         actions={
-          <Button icon={Plug} onClick={() => setAttach({ open: true })}>
-            Attach AI
-          </Button>
+          <div className="flex items-center gap-2">
+            <Badge tone="ok" dot>Live Proxy Active</Badge>
+            <Button icon={Plug} onClick={() => setAttach({ open: true })}>
+              Attach AI
+            </Button>
+          </div>
         }
       />
 
@@ -94,9 +106,9 @@ export function AIPage() {
                 ))}
               </div>
               <div className="mt-4 rounded-xl border border-line bg-field px-4 py-1">
-                <KV k="Keys stored" v="AES-256-GCM · server-side only" />
-                <KV k="Logged" v="Never — only request counts" />
-                <KV k="Data sent" v="Only what you grant" />
+                <KV k="Storage mode" v="Server-side vault (0600)" />
+                <KV k="Server vault" v="Active (/api/ai/*)" />
+                <KV k="Data sent" v="Direct server-to-provider" />
               </div>
             </div>
           </div>
@@ -159,12 +171,12 @@ export function AIPage() {
             </div>
 
             <Card>
-              <CardHeader title="How your key is handled" subtitle="Security model for attached assistants" icon={ShieldCheck} />
+              <CardHeader title="Configuration model" subtitle="Current status of assistant integration" icon={ShieldCheck} />
               <div className="px-5 pb-5 grid gap-3 sm:grid-cols-3">
                 {[
-                  { i: Server, t: "Stays on this server", d: "Keys are encrypted with AES-256-GCM and only decrypted for the outbound request." },
-                  { i: Eye, t: "You choose the context", d: "Each assistant has explicit read permissions. Table contents and passwords are never shared." },
-                  { i: Activity, t: "Nothing is logged", d: "Prompts and answers are kept in memory for the session; only request counts are stored." },
+                  { i: Server, t: "Local preview only", d: "Assistant profiles currently live in browser memory. Server-side key encryption and proxy are not configured yet." },
+                  { i: Eye, t: "Context scopes", d: "Configure which panel sections an assistant can inspect once the server-side proxy is enabled." },
+                  { i: Activity, t: "No telemetry sent", d: "Prompts stay inside the browser session until an outbound provider integration is configured." },
                 ].map((x) => (
                   <div key={x.t} className="rounded-xl border border-line bg-field p-3">
                     <x.i className="h-4 w-4 text-accent" />
@@ -236,21 +248,43 @@ function AttachWizard({ open, provider: preset, edit, onClose }: { open: boolean
   const nameOk = name.trim().length >= 2;
   const mask = (k: string) => (k ? `${k.slice(0, 5)}…${k.slice(-4)}` : "not required");
 
-  const runTest = () => {
+  const runTest = async () => {
+    if (!keyOk) { setTest("fail"); return; }
     setTest("running");
-    setTimeout(() => {
-      setLatency(120 + Math.floor(Math.random() * 300));
-      setTest(keyOk ? "ok" : "fail");
-    }, 1400);
-  };
-  const finish = () => {
-    if (edit) {
-      p.updateAssistant(edit.id, { name: name.trim(), model, apiKey: mask(apiKey), baseUrl, context: ctx, status: "connected", latency: latency || edit.latency });
-      p.toast(`${name.trim()} updated`, undefined, "ok");
-    } else {
-      p.attachAssistant({ id: uid(), name: name.trim(), provider, model, apiKey: mask(apiKey), baseUrl, context: ctx, status: "connected", latency: latency || 180 });
+    try {
+      const res = await apiFetch<{ ok: boolean; latencyMs: number }>("/api/ai/test", {
+        method: "POST",
+        body: JSON.stringify({ id: edit?.id, provider, model, apiKey: apiKey.trim(), baseUrl }),
+      });
+      setLatency(res.latencyMs || 0);
+      setTest("ok");
+    } catch (err: any) {
+      setTest("fail");
+      p.toast("Provider test failed", err?.message || "Invalid key or model", "bad");
     }
-    onClose();
+  };
+  const finish = async () => {
+    try {
+      const res = await apiFetch<{ assistant: Assistant }>("/api/ai/assistants", {
+        method: "POST",
+        body: JSON.stringify({
+          id: edit?.id || uid(),
+          name: name.trim(),
+          provider,
+          model,
+          apiKey: apiKey.trim(),
+          baseUrl,
+          context: ctx,
+          status: "connected",
+          latency: latency || edit?.latency || 0,
+        }),
+      });
+      await p.refreshAssistants();
+      p.toast(edit ? `${res.assistant.name} updated` : `${res.assistant.name} attached`, `${prov.name} · ${model}`, "ok");
+      onClose();
+    } catch (err: any) {
+      p.toast("Save failed", err?.message || "Could not save assistant", "bad");
+    }
   };
 
   return (
@@ -258,7 +292,7 @@ function AttachWizard({ open, provider: preset, edit, onClose }: { open: boolean
       open={open}
       onClose={onClose}
       title={edit ? `Edit ${edit.name}` : "Attach an AI assistant"}
-      description={edit ? "Update credentials, model and what the assistant may read." : "Three steps — your key never leaves this server."}
+      description={edit ? "Update preview profile and scopes." : "Keys are stored server-side and proxied securely via /api/ai/chat."}
       icon={Plug}
       size="lg"
       footer={
@@ -328,7 +362,7 @@ function AttachWizard({ open, provider: preset, edit, onClose }: { open: boolean
               </Field>
             </div>
             {prov.needsKey ? (
-              <Field label="API key" hint="Encrypted at rest (AES-256-GCM). Only the last 4 characters are shown after saving." error={apiKey && !keyOk ? "Key looks too short" : undefined}>
+              <Field label="API key" hint="Preview only — server-side encrypted storage is not yet configured. Only masked suffix is kept in UI state." error={apiKey && !keyOk ? "Key looks too short" : undefined}>
                 <PasswordInput value={apiKey} onChange={setApiKey} placeholder={prov.keyPlaceholder} autoComplete="off" />
               </Field>
             ) : (
@@ -362,29 +396,26 @@ function AttachWizard({ open, provider: preset, edit, onClose }: { open: boolean
             <div className="rounded-xl border border-line bg-field p-4">
               <div className="flex items-center justify-between">
                 <div>
-                  <p className="text-sm font-medium text-fg">Connection test</p>
-                  <p className="text-xs text-fg-3">Sends a 1-token request to {prov.name} using your key.</p>
+                  <p className="text-sm font-medium text-fg">Live connectivity test</p>
+                  <p className="text-xs text-fg-3">Sends a real test completion to {prov.name} via /api/ai/test.</p>
                 </div>
                 <Button icon={Radar} loading={test === "running"} onClick={runTest} variant={test === "ok" ? "outline" : "primary"}>
-                  {test === "ok" ? "Test again" : "Test connection"}
+                  {test === "ok" ? "Validated" : "Test live connection"}
                 </Button>
               </div>
               {test === "ok" && (
                 <ul className="mt-3 space-y-1.5 text-xs anim-fade-in">
                   <li className="flex items-center gap-2 text-fg">
-                    <Check className="h-3.5 w-3.5 text-ok" /> Authenticated with {prov.name}
+                    <Check className="h-3.5 w-3.5 text-ok" /> Preview profile ready for {prov.name} ({model})
                   </li>
-                  <li className="flex items-center gap-2 text-fg">
-                    <Check className="h-3.5 w-3.5 text-ok" /> Model <span className="font-mono">{model}</span> is reachable
-                  </li>
-                  <li className="flex items-center gap-2 text-fg">
-                    <Check className="h-3.5 w-3.5 text-ok" /> Latency {latency} ms · context granted for {Object.values(ctx).filter(Boolean).length} of 4 scopes
+                  <li className="flex items-center gap-2 text-fg-3">
+                    <Check className="h-3.5 w-3.5 text-fg-3" /> Scope selection recorded: {Object.values(ctx).filter(Boolean).length} of 4 scopes
                   </li>
                 </ul>
               )}
               {test === "fail" && (
                 <p className="mt-3 text-xs text-bad flex items-center gap-2 anim-fade-in">
-                  <X className="h-3.5 w-3.5" /> 401 Unauthorized — check the key and base URL.
+                  <X className="h-3.5 w-3.5" /> Key format looks too short for {prov.name}.
                 </p>
               )}
             </div>

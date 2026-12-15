@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { apiFetch, copyText, errorHints, errorMessage } from "../utils/api";
+import { sanitizeToken, validateToken } from "../lib/cfToken";
 import { usePanel } from "../store";
 import { Badge, Button, Card, EmptyState, Input, Modal, SectionHeader, Table } from "../components/ui";
 
@@ -143,13 +144,19 @@ export function CloudflarePage() {
     e.preventDefault();
     setTokenError(null);
     setTokenHints([]);
+    const cleanToken = sanitizeToken(tokenInput);
+    const check = validateToken(cleanToken);
+    if (!check.ok) {
+      setTokenError(check.message || "Invalid token format — check for extra spaces or hidden characters");
+      return;
+    }
     setSubmittingToken(true);
     try {
       const res = await apiFetch<{ ok?: boolean; tokenMask?: string; zoneCount?: number; warning?: string }>(
         "/api/cloudflare/token",
         {
           method: "POST",
-          body: JSON.stringify({ token: tokenInput }),
+          body: JSON.stringify({ token: cleanToken }),
         }
       );
       setConnectOpen(false);
@@ -353,6 +360,7 @@ export function CloudflarePage() {
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="text-xs font-medium text-fg-3">Zone:</span>
                   <select
+                    aria-label="Cloudflare zone"
                     className="rounded-lg px-3 py-1.5 text-xs bg-surface-2 text-fg border border-border"
                     value={selectedZoneId}
                     onChange={(e) => {

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import {
-  Activity, Archive, Bell, Boxes, Check, ChevronRight, Clock, Command, CornerDownLeft, Database, FolderOpen, Globe, Home, LayoutDashboard, LogOut, Mail, Menu,
-  Moon, PanelLeftClose, PanelLeftOpen, Plus, Rocket, Search, Settings, ShieldCheck, Sparkles, Sun, Terminal, User as UserIcon, X,
+  Activity, Archive, BarChart3, Bell, Bot, Boxes, Check, ChevronRight, Clock, Command, CornerDownLeft, Database, FolderOpen, Globe, Home, LayoutDashboard, LogOut, Mail, Menu,
+  Moon, Palette, PanelLeftClose, PanelLeftOpen, Plus, Search, Settings, ShieldAlert, ShieldCheck, Sparkles, Sun, Terminal, User as UserIcon, X,
   Cloud, Package } from "lucide-react";
 import { usePanel } from "../store";
 import type { Page } from "../types";
@@ -11,28 +11,35 @@ import { Avatar, Button, Dropdown, IconBtn, Kbd, Logo, Progress, ToneIcon, type 
 
 export const PAGE_META: Record<Page, { label: string; icon: IconType; hint: string }> = {
   overview: { label: "Overview", icon: LayoutDashboard, hint: "server health kpi dashboard" },
-  domains: { label: "Websites & Domains", icon: Globe, hint: "add domain website dns subdomain" },
-  databases: { label: "Databases", icon: Database, hint: "mysql postgres mariadb create database user" },
-  files: { label: "File Manager", icon: FolderOpen, hint: "file manager upload ftp" },
-  ai: { label: "AI Assistants", icon: Sparkles, hint: "attach ai openai anthropic gemini ollama api key chat" },
-  email: { label: "Email Accounts", icon: Mail, hint: "mailbox email imap webmail" },
+  domains: { label: "Websites & Domains", icon: Globe, hint: "add domain website dns subdomain redirects" },
+  projects: { label: "Apps & Bots", icon: Bot, hint: "node python telegram bot ai app hosting pm2 webhook env" },
+  analytics: { label: "Traffic & Edge", icon: BarChart3, hint: "google analytics cloudflare traffic bandwidth cache under attack" },
+  databases: { label: "Databases", icon: Database, hint: "mysql postgres mariadb sqlite create database sql query" },
+  files: { label: "File Manager", icon: FolderOpen, hint: "file manager upload chmod zip extract sftp" },
+  ai: { label: "AI Assistants", icon: Sparkles, hint: "nvidia openai anthropic gemini ollama api key chat" },
+  email: { label: "Email Accounts", icon: Mail, hint: "mailbox email forwarder autoresponder spam" },
   ssl: { label: "SSL / TLS", icon: ShieldCheck, hint: "certificate letsencrypt https renew" },
-  backups: { label: "Backups", icon: Archive, hint: "backup restore snapshot s3" },
+  backups: { label: "Backups", icon: Archive, hint: "backup restore snapshot tar archive" },
+  security: { label: "Security & Firewall", icon: ShieldAlert, hint: "ip blocker ufw firewall ssh keys crash reports" },
   software: { label: "Software & PHP", icon: Boxes, hint: "php versions services nginx redis install" },
   cron: { label: "Cron Jobs", icon: Clock, hint: "cron scheduler scheduled tasks" },
-  logs: { label: "Logs & Monitoring", icon: Activity, hint: "access log error log tail metrics" },
+  logs: { label: "Logs & Monitoring", icon: Activity, hint: "access log error log tail metrics cpu ram" },
   terminal: { label: "Terminal", icon: Terminal, hint: "web terminal bash ssh console tabs command" },
-  cloudflare: { label: "Cloudflare", icon: Cloud, hint: "cloudflare dns cdn proxy" },
-  deploy: { label: "Deploy & updates", icon: Rocket, hint: "install update github ubuntu server deploy rollback docker" },
-  settings: { label: "Settings", icon: Settings, hint: "profile security 2fa theme preferences api token" },
+  cloudflare: { label: "Cloudflare", icon: Cloud, hint: "cloudflare dns cdn proxy tunnels" },
   apps: { label: "App & Module Store", icon: Package, hint: "apps modules runtimes databases devops ai install from github" },
+  customize: { label: "Customization", icon: Palette, hint: "branding theme accent color plan label panel name" },
+  settings: { label: "Settings", icon: Settings, hint: "profile security password theme preferences" },
 };
 
 const NAV: { section: string; items: Page[] }[] = [
-  { section: "Workspace", items: ["overview", "domains", "databases", "files", "ai", "email"] },
-  { section: "Security", items: ["ssl", "backups"] },
-  { section: "Server", items: ["apps", "software", "cron", "logs", "terminal", "deploy", "settings"] },
+  { section: "Workspace", items: ["overview", "domains", "projects", "analytics", "databases", "files", "ai", "email"] },
+  { section: "Security", items: ["ssl", "backups", "security"] },
+  { section: "Server", items: ["apps", "software", "cron", "logs", "terminal", "cloudflare", "customize", "settings"] },
 ];
+
+function fmtGB(bytes: number) {
+  return (bytes / (1024 ** 3)).toFixed(1);
+}
 
 export function Shell({ children }: { children: React.ReactNode }) {
   return (
@@ -55,7 +62,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
 function DesktopSidebar() {
   const { sidebarCollapsed: c } = usePanel();
   return (
-    <aside className={cn("hidden lg:flex flex-col sticky top-0 h-screen p-3 shrink-0 transition-[width] duration-300", c ? "w-[86px]" : "w-[274px]")}>
+    <aside className={cn("hidden lg:flex flex-col sticky top-0 h-screen p-3 shrink-0 transition-[width] duration-300", c ? "w-[86px]" : "w-[268px]")}>
       <SidebarContent collapsed={c} />
     </aside>
   );
@@ -77,15 +84,11 @@ function MobileSidebar() {
 function SidebarContent({ collapsed }: { collapsed: boolean }) {
   const p = usePanel();
   const expiring = p.certs.filter((c) => c.status === "expired" || (c.status === "active" && c.validDays - c.issuedDaysAgo <= 15)).length;
-  const diskUsed = p.domains.reduce((a, d) => a + d.disk, 0) / 1024 + p.dbs.reduce((a, d) => a + d.size, 0) / 1024 + 9.8;
-  const [paletteOpen, setPaletteOpen] = useState(false);
-  useEffect(() => {
-    if (paletteOpen) {
-      const ev = new CustomEvent("horeki:palette");
-      window.dispatchEvent(ev);
-      setPaletteOpen(false);
-    }
-  }, [paletteOpen]);
+  const liveDisk = p.liveStats?.disk;
+  const diskPct = liveDisk ? liveDisk.percent : 0;
+  const diskLabel = liveDisk && liveDisk.totalBytes > 0
+    ? `${fmtGB(liveDisk.usedBytes)} GB of ${fmtGB(liveDisk.totalBytes)} GB used`
+    : "Syncing live storage…";
 
   const badge = (id: Page) => {
     if (id === "domains") return p.domains.length;
@@ -100,8 +103,8 @@ function SidebarContent({ collapsed }: { collapsed: boolean }) {
         <Logo size={32} />
         {!collapsed && (
           <div className="min-w-0 flex-1">
-            <p className="text-sm font-semibold text-fg leading-none">Horeki</p>
-            <p className="text-[10px] text-fg-3 mt-1">c-Panel v3.2.0</p>
+            <p className="text-sm font-semibold text-fg leading-none truncate">{p.customization.panelName}</p>
+            <p className="text-[10px] text-fg-3 mt-1 truncate">{p.customization.tagline}</p>
           </div>
         )}
         {!collapsed && (
@@ -112,17 +115,6 @@ function SidebarContent({ collapsed }: { collapsed: boolean }) {
         <div className="px-3 pt-3">
           <IconBtn icon={PanelLeftOpen} label="Expand sidebar" className="w-full border border-line bg-field" onClick={() => p.setSidebarCollapsed(false)} />
         </div>
-      )}
-
-      {!collapsed && (
-        <button
-          onClick={() => setPaletteOpen(true)}
-          className="mx-3 mt-3 h-9 rounded-xl border border-line bg-field text-xs text-fg-3 flex items-center gap-2 px-3 hover:border-line-2 hover:text-fg-2 transition"
-        >
-          <Search className="h-3.5 w-3.5" />
-          <span className="flex-1 text-left">Search panel…</span>
-          <Kbd>⌘K</Kbd>
-        </button>
       )}
 
       <nav className="flex-1 overflow-y-auto px-2 py-3 space-y-4">
@@ -144,7 +136,7 @@ function SidebarContent({ collapsed }: { collapsed: boolean }) {
                       onClick={() => p.navigate(id)}
                       title={collapsed ? meta.label : undefined}
                       className={cn(
-                        "group relative flex w-full items-center rounded-xl text-sm font-medium transition-all duration-200 h-10",
+                        "group relative flex w-full items-center rounded-xl text-sm font-medium transition-all duration-200 h-9",
                         collapsed ? "justify-center px-0" : "gap-3 px-3",
                         active ? "bg-accent text-white shadow-[0_8px_20px_-8px_var(--accent)]" : "text-fg-2 hover:text-fg hover:bg-hover"
                       )}
@@ -167,16 +159,20 @@ function SidebarContent({ collapsed }: { collapsed: boolean }) {
       </nav>
 
       {!collapsed && (
-        <div className="mx-3 mb-2 rounded-xl border border-line bg-field p-3">
+        <button
+          type="button"
+          onClick={() => p.navigate("customize")}
+          className="mx-3 mb-2 rounded-xl border border-line bg-field p-3 text-left hover:border-line-2 transition"
+        >
           <div className="flex items-center justify-between text-xs">
-            <span className="font-medium text-fg">{p.user.plan}</span>
-            <span className="text-fg-3">NVMe</span>
+            <span className="font-medium text-fg truncate">{p.customization.planName}</span>
+            <span className="text-fg-3 shrink-0 ml-2">{p.customization.storageLabel}</span>
           </div>
-          <Progress value={(diskUsed / 1000) * 100} size="sm" className="mt-2" />
-          <p className="text-[11px] text-fg-3 mt-1.5 tabular">
-            {diskUsed.toFixed(1)} GB of 1 TB used · renews 14 Mar 2026
+          <Progress value={diskPct} tone={diskPct > 85 ? "warn" : "accent"} size="sm" className="mt-2" />
+          <p className="text-[11px] text-fg-3 mt-1.5 tabular truncate">
+            {diskLabel} {liveDisk ? `· ${diskPct.toFixed(0)}%` : ""}
           </p>
-        </div>
+        </button>
       )}
 
       <div className="p-2 border-t border-line">
@@ -196,6 +192,7 @@ function SidebarContent({ collapsed }: { collapsed: boolean }) {
           }
           items={[
             { label: "Profile & security", icon: UserIcon, onClick: () => p.navigate("settings") },
+            { label: "Customize panel", icon: Palette, onClick: () => p.navigate("customize") },
             { label: p.theme === "dark" ? "Light mode" : "Dark mode", icon: p.theme === "dark" ? Sun : Moon, onClick: () => p.setTheme(p.theme === "dark" ? "light" : "dark") },
             { label: "Sign out", icon: LogOut, danger: true, onClick: p.logout },
           ]}
@@ -205,38 +202,38 @@ function SidebarContent({ collapsed }: { collapsed: boolean }) {
   );
 }
 
-/* ───────── Topbar ───────── */
+/* ───────── Topbar (Clean single-surface sticky header) ───────── */
 function Topbar() {
   const p = usePanel();
-  const meta = PAGE_META[p.page];
+  const meta = PAGE_META[p.page] || PAGE_META.overview;
   const openPalette = () => window.dispatchEvent(new CustomEvent("horeki:palette"));
   const ai = p.assistants[0];
   return (
-    <header className="sticky top-0 z-40 px-3 pt-3">
-      <div className="glass rounded-2xl h-14 flex items-center gap-2 px-2 sm:px-3">
+    <header className="sticky top-0 z-40 px-4 md:px-6 lg:px-8 pt-3 pb-1">
+      <div className="glass-2 rounded-2xl h-14 flex items-center gap-2 px-3 shadow-sm">
         <IconBtn icon={Menu} label="Menu" className="lg:hidden" onClick={() => p.setMobileNavOpen(true)} />
-        <div className="flex items-center gap-1 text-sm min-w-0">
+        <div className="flex items-center gap-1.5 text-sm min-w-0">
           <button onClick={() => p.navigate("overview")} className="p-1 text-fg-3 hover:text-fg transition" aria-label="Home">
             <Home className="h-4 w-4" />
           </button>
-          <ChevronRight className="h-3.5 w-3.5 text-fg-3" />
+          <ChevronRight className="h-3.5 w-3.5 text-fg-3 shrink-0" />
           <span className="font-medium text-fg truncate">{meta.label}</span>
         </div>
         <div className="flex-1" />
-        <button onClick={openPalette} className="hidden md:flex items-center gap-2 h-9 px-3 rounded-xl border border-line bg-field text-xs text-fg-3 hover:border-line-2 w-60 transition">
+        <button onClick={openPalette} className="hidden md:flex items-center gap-2 h-9 px-3 rounded-xl border border-line bg-field text-xs text-fg-3 hover:border-line-2 hover:text-fg-2 w-64 transition">
           <Search className="h-3.5 w-3.5" />
           <span className="flex-1 text-left">Search panel…</span>
           <Kbd>⌘K</Kbd>
         </button>
         <IconBtn icon={Search} label="Search" className="md:hidden" onClick={openPalette} />
         <Button
-          variant={ai ? "subtle" : "primary"}
+          variant="subtle"
           size="sm"
           icon={Sparkles}
           onClick={() => (ai ? p.setAiOpen(true) : p.navigate("ai", { attach: true }))}
         >
           <span className="hidden sm:inline">{ai ? `Ask ${ai.name}` : "Attach AI"}</span>
-          <span className="sm:hidden">{ai ? "AI" : "Attach"}</span>
+          <span className="sm:hidden">AI</span>
         </Button>
         <IconBtn icon={p.theme === "dark" ? Sun : Moon} label="Toggle theme" onClick={() => p.setTheme(p.theme === "dark" ? "light" : "dark")} />
         <Notifications />
@@ -276,6 +273,9 @@ function Notifications() {
             </button>
           </div>
           <ul className="max-h-[340px] overflow-y-auto">
+            {p.notifications.length === 0 && (
+              <li className="px-4 py-6 text-center text-xs text-fg-3">All caught up — no alerts.</li>
+            )}
             {p.notifications.map((n) => (
               <li key={n.id} className={cn("flex items-start gap-3 px-4 py-3 border-b border-line last:border-0", !n.read && "bg-accent/5")}>
                 <ToneIcon tone={n.tone} className="mt-0.5" />
@@ -349,11 +349,12 @@ export function CommandPalette() {
     }));
     list.push(
       { id: "add-domain", group: "Actions", label: "Add a new domain", hint: "create website", icon: Plus, run: () => p.navigate("domains", { create: true }) },
+      { id: "add-bot", group: "Actions", label: "Deploy App or Telegram Bot", hint: "node python bot webhook", icon: Bot, run: () => p.navigate("projects") },
       { id: "issue-ssl", group: "Actions", label: "Issue SSL certificate", hint: "letsencrypt https", icon: ShieldCheck, run: () => p.navigate("ssl", { issue: true }) },
-      { id: "create-db", group: "Actions", label: "Create database", hint: "mysql postgres", icon: Database, run: () => p.navigate("databases", { create: true }) },
-      { id: "attach-ai", group: "Actions", label: "Attach an AI assistant", hint: "openai anthropic api key", icon: Sparkles, run: () => p.navigate("ai", { attach: true }) },
+      { id: "create-db", group: "Actions", label: "Create database", hint: "mysql postgres sqlite", icon: Database, run: () => p.navigate("databases", { create: true }) },
+      { id: "attach-ai", group: "Actions", label: "Attach an AI assistant", hint: "nvidia openai anthropic api key", icon: Sparkles, run: () => p.navigate("ai", { attach: true }) },
       { id: "chat", group: "Actions", label: "Open AI chat", hint: "ask copilot", icon: Command, run: () => (p.assistants.length ? p.setAiOpen(true) : p.navigate("ai", { attach: true })) },
-      { id: "backup", group: "Actions", label: "Create a backup", hint: "snapshot", icon: Archive, run: () => p.navigate("backups", { create: true }) }
+      { id: "backup", group: "Actions", label: "Create a backup", hint: "snapshot tar", icon: Archive, run: () => p.navigate("backups", { create: true }) }
     );
     p.domains.forEach((d) => list.push({ id: `dom-${d.id}`, group: "Domains", label: d.name, hint: `${d.app} · ${d.status}`, icon: Globe, run: () => p.navigate("domains", { open: d.id }) }));
     p.dbs.forEach((d) => list.push({ id: `db-${d.id}`, group: "Databases", label: d.name, hint: d.kind, icon: Database, run: () => p.navigate("databases", { open: d.id }) }));
@@ -397,7 +398,7 @@ export function CommandPalette() {
                 run(filtered[idx]);
               }
             }}
-            placeholder="Jump to a page, domain, database or action…"
+            placeholder="Jump to a page, domain, bot, database or action…"
             className="flex-1 bg-transparent text-sm text-fg placeholder:text-fg-3 outline-none"
           />
           <button onClick={() => setOpen(false)} className="text-fg-3 hover:text-fg" aria-label="Close">
@@ -429,16 +430,9 @@ export function CommandPalette() {
           })}
         </ul>
         <div className="flex items-center gap-4 px-4 h-10 border-t border-line text-[11px] text-fg-3">
-          <span className="inline-flex items-center gap-1">
-            <Kbd>↑</Kbd>
-            <Kbd>↓</Kbd> navigate
-          </span>
-          <span className="inline-flex items-center gap-1">
-            <Kbd>↵</Kbd> open
-          </span>
-          <span className="inline-flex items-center gap-1">
-            <Kbd>esc</Kbd> close
-          </span>
+          <span className="inline-flex items-center gap-1"><Kbd>↑</Kbd><Kbd>↓</Kbd> navigate</span>
+          <span className="inline-flex items-center gap-1"><Kbd>↵</Kbd> open</span>
+          <span className="inline-flex items-center gap-1"><Kbd>esc</Kbd> close</span>
           <span className="ml-auto inline-flex items-center gap-1">
             <Check className="h-3 w-3 text-ok" /> {p.assistants.length} AI attached
           </span>

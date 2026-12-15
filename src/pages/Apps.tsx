@@ -1,17 +1,651 @@
-import { useEffect, useRef, useState } from "react";
-import { Activity, Copy, Download, FolderOpen, GitBranch, Package, Play, RefreshCw, RotateCw, Search, Server, Settings2, ShieldCheck, Square, Terminal as TerminalIcon, X } from "lucide-react";
+import { useEffect, useId, useMemo, useState } from "react";
+import { Package, Search, Grid3X3, RefreshCw, Play, Square, RotateCw, Settings2, FolderOpen, Terminal as TerminalIcon, GitBranch, Download, Server, Wrench, Bot, Layers, X, Trash2 } from "lucide-react";
 import { usePanel } from "../store";
-import { apiFetch, copyText, errorMessage, getToken } from "../utils/api";
-import { Badge, Button, Card, IconBtn, Stat } from "../components/ui";
+import { apiFetch } from "../utils/api";
+import { Badge, Button, Card, IconBtn } from "../components/ui";
 import { cn } from "../utils/cn";
-type Service={name:string;version?:string;status:string;pid?:string;uptime?:string;ports?:string[];directory?:string;category?:string;enabled?:boolean};
-type Stream={title:string;endpoint:string};
-export function AppsPage(){const[tab,setTab]=useState("installed"),[services,setServices]=useState<Service[]>([]),[catalog,setCatalog]=useState<any[]>([]),[loading,setLoading]=useState(true),[manager,setManager]=useState<Service|null>(null),[detail,setDetail]=useState<any>(null),[stream,setStream]=useState<Stream|null>(null);const refresh=async()=>{setLoading(true);try{const[a,b]=await Promise.all([apiFetch<any>("/api/apps/services"),apiFetch<any>("/api/apps/store/catalog")]);setServices(a.services||[]);setCatalog(b.items||[])}finally{setLoading(false)}};useEffect(()=>{void refresh()},[]);const stats={installed:services.filter(x=>x.version&&x.version!=="—").length,running:services.filter(x=>x.status==="active").length,stopped:services.filter(x=>x.status!=="active").length,github:services.filter(x=>x.category==="GitHub App").length};const install=(id:string,name:string)=>setStream({title:`Installing ${name}`,endpoint:`/api/apps/install/stream?id=${encodeURIComponent(id)}`});return <div className="space-y-5"><header className="flex justify-between"><div><p className="text-[11px] uppercase tracking-[.14em] text-accent">App & module control</p><h1 className="text-2xl font-semibold">App & Module Store</h1></div><Button size="sm" variant="ghost" icon={RefreshCw} loading={loading} onClick={refresh}>Rescan</Button></header><div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4"><Stat label="Installed Modules" value={stats.installed} icon={Package}/><Stat label="Running Services" value={stats.running} tone="ok" icon={Activity}/><Stat label="Stopped / Inactive" value={stats.stopped} tone="warn" icon={Square}/><Stat label="GitHub Apps" value={stats.github} tone="info" icon={GitBranch}/></div><section className="rounded-2xl border border-line bg-[#0d1117]/65"><nav className="flex gap-1 overflow-x-auto border-b border-line p-2">{[["store",`Store (${catalog.length})`],["installed",`Installed / Manager (${stats.installed})`],["github","GitHub Deploy"],["settings","Updates & Settings"]].map(([key,label])=><button key={key} onClick={()=>setTab(key)} className={cn("relative h-9 whitespace-nowrap rounded-lg px-3 text-sm",tab===key?"bg-accent/12 text-accent":"text-fg-3")}>{label}</button>)}</nav><div className="p-4">{tab==="store"&&<Store catalog={catalog} install={install} detail={setDetail} services={services} manage={setManager}/>} {tab==="installed"&&<Installed loading={loading} services={services} refresh={refresh} manage={setManager}/>} {tab==="github"&&<Deploy deploy={(q,n)=>setStream({title:`Deploying ${n}`,endpoint:`/api/apps/github/deploy/stream?${q}`})}/>} {tab==="settings"&&<Settings/>}</div></section>{stream&&<Console stream={stream} close={()=>setStream(null)} complete={refresh}/>} {manager&&<Manager service={manager} close={()=>setManager(null)} refresh={refresh}/>} {detail&&<Details app={detail} close={()=>setDetail(null)} install={install}/>}</div>}
-function Store({catalog,install,detail,services,manage}:{catalog:any[];install:(i:string,n:string)=>void;detail:(a:any)=>void;services:Service[];manage:(s:Service)=>void}){const[q,setQ]=useState("");const apps=catalog.filter(a=>`${a.name} ${a.desc}`.toLowerCase().includes(q.toLowerCase()));return <div><label className="relative block mb-4"><Search className="absolute left-3 top-3 h-4 w-4 text-fg-3"/><input aria-label="Search catalog" value={q} onChange={e=>setQ(e.target.value)} className="h-10 w-full rounded-xl border border-line bg-field pl-9"/></label><div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">{apps.map(a=>{const s=services.find(x=>x.name===a.id);return <Card key={a.id} className="border border-[#30363d] bg-[#161b22]/80 p-4"><div className="flex justify-between"><div><p className="font-medium">{a.name}</p><p className="mt-1 text-xs text-fg-3">{a.desc}</p></div><code className="text-xs">v{a.version||"—"}</code></div><Badge tone={a.installed?"ok":"neutral"} dot className="mt-3 text-[10px]">{a.installed?"Installed":"Not Installed"}</Badge><div className="mt-4 flex gap-2"><Button size="sm" icon={Download} onClick={()=>install(a.id,a.name)}>{a.installed?"Reinstall":"Install"}</Button><Button size="sm" variant="ghost" onClick={()=>s?manage(s):detail(a)}>Details</Button></div></Card>})}</div></div>}
-function Details({app,close,install}:{app:any;close:()=>void;install:(i:string,n:string)=>void}){return <div className="fixed inset-0 z-50 grid place-items-center p-4"><div className="absolute inset-0 bg-black/75" onClick={close}/><Card className="relative w-full max-w-lg border border-line p-5"><div className="flex justify-between"><div><h2 className="font-semibold">{app.name}</h2><p className="text-xs text-fg-3">{app.category}</p></div><button onClick={close}><X/></button></div><p className="my-4 text-sm text-fg-2">{app.desc}</p><p className="text-xs text-fg-3">Default ports: {(app.id==="nginx"?"80, 443":app.id==="mysql"?"3306":app.id==="postgresql"?"5432":app.id==="redis"?"6379":"—")}</p><Button className="mt-5" icon={Download} onClick={()=>{close();install(app.id,app.name)}}>Install</Button></Card></div>}
-function Installed({services,loading,refresh,manage}:{services:Service[];loading:boolean;refresh:()=>void;manage:(s:Service)=>void}){const p=usePanel();const[message,setMessage]=useState("");const action=async(s:Service,a:string)=>{try{await apiFetch(`/api/apps/${encodeURIComponent(s.name)}/action`,{method:"POST",body:JSON.stringify({action:a})});setMessage(`${s.name}: ${a} requested`);refresh()}catch(e){setMessage(errorMessage(e))}};return <div className="space-y-4">{message&&<p className="rounded bg-accent/10 p-2 text-xs">{message}</p>}<div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">{loading?<p>Scanning services…</p>:services.map(s=><Card key={s.name} className="border border-[#30363d] bg-[#161b22]/80 p-4"><div className="flex gap-3"><Server className="text-accent"/><div><div className="flex gap-2"><p className="font-medium">{s.name}</p><Badge tone={s.status==="active"?"ok":"warn"} dot>{s.status==="active"?"Running":"Stopped"}</Badge></div><p className="font-mono text-xs text-fg-3">v{s.version||"—"} · {s.ports?.map(x=>`:${x}`).join(" ")||"no listening port"}</p><p className="text-xs text-fg-3">PID {s.pid||"—"} · Uptime {s.uptime||"—"}</p></div></div><div className="mt-3 flex gap-1"><IconBtn icon={Play} label="Start" onClick={()=>action(s,"start")}/><IconBtn icon={Square} label="Stop" onClick={()=>action(s,"stop")}/><IconBtn icon={RotateCw} label="Restart" onClick={()=>action(s,"restart")}/><IconBtn icon={FolderOpen} label="Open Directory" onClick={()=>p.navigate("files",{path:s.directory||"/opt/horeki/apps"})}/><IconBtn icon={TerminalIcon} label="Open Terminal" onClick={()=>p.navigate("terminal")}/><IconBtn icon={Settings2} label="Manage" onClick={()=>manage(s)}/></div></Card>)}</div></div>}
-function Console({stream,close,complete}:{stream:Stream;close:()=>void;complete:()=>void}){const[lines,setLines]=useState<string[]>([]);const end=useRef<HTMLDivElement>(null);useEffect(()=>end.current?.scrollIntoView(),[lines]);useEffect(()=>{const es=new EventSource(`${stream.endpoint}&token=${encodeURIComponent(getToken()||"")}`);es.onmessage=e=>{try{setLines(x=>[...x,JSON.parse(e.data).message||e.data])}catch{setLines(x=>[...x,e.data])}};es.addEventListener("done",()=>{complete();es.close()});return()=>es.close()},[]);return <div className="fixed inset-0 z-50 grid place-items-center p-4"><div className="absolute inset-0 bg-black/75"/><div className="relative flex h-[75vh] w-full max-w-4xl flex-col rounded-2xl border border-[#30363d] bg-[#0d1117]"><header className="flex justify-between p-4"><b>{stream.title}</b><Button size="sm" variant="ghost" onClick={close}>Close</Button></header><pre className="flex-1 overflow-auto p-4 text-xs">{lines.join("\n")||"Connecting…"}<div ref={end}/></pre></div></div>}
-function Manager({service,close,refresh}:{service:Service;close:()=>void;refresh:()=>void}){const[tab,setTab]=useState("health"),[data,setData]=useState<any>({}),[text,setText]=useState(""),[message,setMessage]=useState("");const load=async(t:string)=>{try{const d=await apiFetch<any>(`/api/apps/${encodeURIComponent(service.name)}/${t==="health"?"health-data":t}`);setData(d);if(t!=="health"&&t!=="logs")setText(d.content||"")}catch(e){setMessage(errorMessage(e))}};useEffect(()=>{void load(tab)},[tab]);const save=async()=>{try{const r=await apiFetch<any>(`/api/apps/${encodeURIComponent(service.name)}/${tab}`,{method:"PUT",body:JSON.stringify({content:text})});setMessage(r.test||"Saved with backup")}catch(e){setMessage(errorMessage(e))}};const key=(e:React.KeyboardEvent<HTMLTextAreaElement>)=>{if((e.ctrlKey||e.metaKey)&&e.key==="s"){e.preventDefault();void save()}};return <div className="fixed inset-0 z-50 grid place-items-center p-3"><div className="absolute inset-0 bg-black/75" onClick={close}/><div className="relative flex h-[85vh] w-full max-w-6xl rounded-2xl border border-line bg-[#0d1117]"><aside className="w-44 border-r border-line p-3"><button className="float-right" onClick={close}><X/></button><p className="mb-4 font-medium">{service.name}</p>{["health","config","environment","logs"].map(x=><button key={x} onClick={()=>setTab(x)} className={cn("mb-1 w-full rounded p-2 text-left capitalize",tab===x&&"bg-accent/15 text-accent")}>{x}</button>)}</aside><main className="flex-1 overflow-auto p-5"><p className="mb-3 text-xs text-accent">{message}</p>{tab==="health"?<><div className="grid grid-cols-3 gap-3">{[["Status",data.status||service.status],["PID",data.pid||service.pid||"—"],["Uptime",data.uptime||service.uptime||"—"],["Memory",data.memory||"—"],["CPU",data.cpu||"—"],["Ports",(data.ports||service.ports||[]).join(", ")||"—"]].map(([k,v])=><Card key={String(k)} className="p-3"><p className="text-xs text-fg-3">{k}</p><p>{v}</p></Card>)}</div><div className="mt-4 flex gap-2">{["start","stop","restart","reload"].map(a=><Button size="sm" key={a} onClick={()=>apiFetch(`/api/apps/${service.name}/action`,{method:"POST",body:JSON.stringify({action:a})}).then(refresh)}>{a}</Button>)}<Button size="sm" icon={ShieldCheck} onClick={async()=>setMessage((await apiFetch<any>(`/api/apps/${service.name}/health`)).message)}>Verify Health</Button></div></>:tab==="logs"?<Logs data={data}/>:<><Button size="sm" className="mb-2" onClick={save}>Save & Test</Button><textarea onKeyDown={key} value={text} onChange={e=>setText(e.target.value)} className="h-[60vh] w-full border border-line bg-field p-3 font-mono text-xs"/></>}</main></div></div>}
-function Logs({data}:{data:any}){const[f,setF]=useState("");const logs=String(data.logs||"").split("\n").filter((x:string)=>x.toLowerCase().includes(f.toLowerCase())).join("\n");return <div><input aria-label="Filter logs" value={f} onChange={e=>setF(e.target.value)} className="mb-2 h-9 w-full border border-line bg-field"/><Button size="sm" icon={Copy} onClick={()=>void copyText(logs)}>Copy</Button><pre className="mt-2 h-[60vh] overflow-auto bg-field p-3 text-xs">{logs}</pre></div>}
-function Deploy({deploy}:{deploy:(q:string,n:string)=>void}){const[f,setF]=useState<any>({repo:"",githubToken:"",branch:"main",name:"",path:"/opt/horeki/apps/",runtime:"Auto-detect",install:"",build:"",start:"",port:"3000",env:""});const field=(k:string)=><input key={k} aria-label={k} type={k==="githubToken"?"password":"text"} value={f[k]} onChange={e=>setF((x:any)=>({...x,[k]:e.target.value}))} className="h-10 rounded border border-line bg-field px-3"/>;return <div className="grid max-w-3xl gap-3 sm:grid-cols-2"><p className="sm:col-span-2 font-semibold"><GitBranch className="mr-2 inline text-[#3fb950]"/>Deploy repository</p>{["repo","githubToken","branch","name","path","port","install","build","start"].map(field)}<select value={f.runtime} onChange={e=>setF((x:any)=>({...x,runtime:e.target.value}))} className="h-10 border border-line bg-field">{["Auto-detect","Node.js","Python","PHP","Static","Custom"].map(x=><option key={x}>{x}</option>)}</select><textarea aria-label="Environment" value={f.env} onChange={e=>setF((x:any)=>({...x,env:e.target.value}))} className="sm:col-span-2 h-28 border border-line bg-field"/><Button icon={GitBranch} disabled={!f.repo||!f.name} onClick={()=>deploy(new URLSearchParams(f).toString(),f.name)}>Deploy from GitHub</Button></div>}
-function Settings(){const[loading,setLoading]=useState(false),[result,setResult]=useState<any>(null);const check=async()=>{setLoading(true);try{setResult(await apiFetch("/api/apps/updates/check",{method:"POST"}))}finally{setLoading(false)}};return <Card className="max-w-2xl p-4"><h3 className="font-medium">Module updates</h3><Button size="sm" className="mt-3" loading={loading} icon={RefreshCw} onClick={check}>Check updates</Button>{result&&<div className="mt-3 text-xs"><p>Scanned {new Date().toLocaleString()}</p>{result.services.map((s:any)=><p key={s.name}>{s.name}: v{s.version||"—"}</p>)}</div>}</Card>}
+
+const categoryMeta: Record<string, { icon: any; color: string }> = {
+  "Web Server": { icon: Server, color: "#8b5cf6" },
+  Runtime: { icon: Layers, color: "#06b6d4" },
+  Database: { icon: Server, color: "#f59e0b" },
+  DevOps: { icon: Wrench, color: "#10b981" },
+  "AI & Automation": { icon: Bot, color: "#ec4899" },
+  "App Projects": { icon: Package, color: "#6366f1" },
+  Security: { icon: Package, color: "#ef4444" },
+  Tools: { icon: Package, color: "#94a3b8" },
+};
+
+async function getStreamTicket(): Promise<string> {
+  const res = await apiFetch<{ ticket: string }>("/api/auth/stream-ticket", { method: "POST" });
+  return res.ticket;
+}
+
+export function AppsPage() {
+  const [tab, setTab] = useState<"store" | "installed" | "github" | "settings">("installed");
+  const [services, setServices] = useState<any[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  const refreshServices = async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const d = await apiFetch("/api/apps/services");
+      setServices(d.services || []);
+    } catch (err: any) {
+      setError(err?.message || "Failed to query services");
+    } finally {
+      setLoading(false);
+    }
+  };
+  useEffect(() => {
+    refreshServices();
+  }, []);
+
+  const installedCount = services.length;
+  const running = services.filter((s) => s.status === "active").length;
+  const stopped = services.filter((s) => s.status === "inactive").length;
+  const githubApps = services.filter((s) => s.version === "custom").length;
+
+  return (
+    <div className="space-y-5">
+      <div>
+        <p className="text-[11px] font-semibold text-accent uppercase tracking-[0.14em] mb-1.5">App & Module Control</p>
+        <h1 className="text-2xl font-semibold tracking-tight text-fg">App & Module Store</h1>
+        <p className="text-sm text-fg-3 mt-1">Install runtimes, databases, DevOps tools and custom apps from GitHub with real service control.</p>
+      </div>
+
+      <div className="grid sm:grid-cols-2 xl:grid-cols-4 gap-4">
+        <StatCard label="Managed Services" value={installedCount} />
+        <StatCard label="Running Services" value={running} />
+        <StatCard label="Stopped / Inactive" value={stopped} />
+        <StatCard label="Custom GitHub Apps" value={githubApps} />
+      </div>
+
+      {error && (
+        <Card className="p-4 border border-bad/40 text-sm text-bad">
+          {error}
+        </Card>
+      )}
+
+      <div className="glass rounded-2xl border border-line">
+        <div className="flex items-center gap-1 p-2 border-b border-line overflow-x-auto">
+          {[
+            { k: "store", label: "Store (Catalog)", icon: Package, count: 0 },
+            { k: "installed", label: "Installed / Manager", icon: Grid3X3, count: installedCount },
+            { k: "github", label: "GitHub Deploy", icon: GitBranch, count: githubApps },
+            { k: "settings", label: "Updates & Settings", icon: Settings2, count: 0 },
+          ].map((t) => (
+            <button
+              key={t.k}
+              onClick={() => setTab(t.k as any)}
+              className={cn(
+                "flex items-center gap-2 px-3 h-9 rounded-xl text-sm font-medium transition border",
+                tab === t.k ? "bg-accent text-white border-accent" : "text-fg-2 hover:text-fg hover:bg-hover border-transparent"
+              )}
+            >
+              <t.icon className="h-4 w-4" />
+              {t.label}
+              {t.count > 0 && <span className="text-[10px] opacity-70">({t.count})</span>}
+            </button>
+          ))}
+        </div>
+        <div className="p-4">
+          {tab === "store" && <StoreTab onInstalled={() => refreshServices()} />}
+          {tab === "installed" && <InstalledTab services={services} loading={loading} onRefresh={refreshServices} />}
+          {tab === "github" && <GitHubTab onDeployed={() => refreshServices()} />}
+          {tab === "settings" && <SettingsTab />}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function StatCard({ label, value }: { label: string; value: number }) {
+  return (
+    <Card className="p-4">
+      <p className="text-xs text-fg-3">{label}</p>
+      <p className="text-2xl font-semibold text-fg mt-1">{value}</p>
+    </Card>
+  );
+}
+
+function StoreTab({ onInstalled }: { onInstalled: () => void }) {
+  const p = usePanel();
+  const [q, setQ] = useState("");
+  const [cats, setCats] = useState("All");
+  const [items, setItems] = useState<any[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [source, setSource] = useState<string>("local");
+  const [installing, setInstalling] = useState<string | null>(null);
+  const [deleting, setDeleting] = useState<string | null>(null);
+  const [log, setLog] = useState<string>("");
+
+  const loadCatalog = async (refresh = false) => {
+    setLoading(true);
+    try {
+      const d = await apiFetch(`/api/apps/store/catalog${refresh ? "?refresh=1" : ""}`);
+      setItems(d.items || []);
+      if (d.source) setSource(d.source);
+    } catch (err: any) {
+      p.toast("Catalog error", err?.message || "Failed to load catalog", "bad");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    loadCatalog(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const uninstallModule = async (id: string, name: string) => {
+    if (!window.confirm(`Uninstall / delete "${name}" (${id})?`)) return;
+    setDeleting(id);
+    try {
+      await apiFetch(`/api/apps/${encodeURIComponent(id)}`, { method: "DELETE" });
+      p.toast("Module removed", `${name} uninstalled`, "ok");
+      await loadCatalog(false);
+      onInstalled();
+    } catch (err: any) {
+      p.toast("Uninstall failed", err?.message || "Could not uninstall module", "bad");
+    } finally {
+      setDeleting(null);
+    }
+  };
+
+  const categories = ["All", "Web Server", "Runtime", "Database", "DevOps", "AI & Automation", "App Projects", "Security", "Tools"];
+  const filtered = useMemo(
+    () => items.filter((i) => (cats === "All" || i.category === cats) && (i.name.toLowerCase().includes(q.toLowerCase()) || i.desc.toLowerCase().includes(q.toLowerCase()))),
+    [items, q, cats]
+  );
+
+  const startInstall = async (id: string) => {
+    setInstalling(id);
+    setLog("");
+    try {
+      const ticket = await getStreamTicket();
+      const es = new EventSource(`/api/apps/install/stream?ticket=${encodeURIComponent(ticket)}&id=${encodeURIComponent(id)}`);
+      es.onmessage = (e) => {
+        const d = JSON.parse(e.data);
+        setLog((prev) => prev + d.message + "\n");
+      };
+      es.addEventListener("done", () => {
+        es.close();
+        setInstalling(null);
+        onInstalled();
+      });
+      es.onerror = () => {
+        es.close();
+        setInstalling(null);
+      };
+    } catch (err: any) {
+      setInstalling(null);
+      p.toast("Install failed", err?.message || "Could not start installation", "bad");
+    }
+  };
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-col md:flex-row gap-3">
+        <div className="flex-1 relative">
+          <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-fg-3" />
+          <input
+            aria-label="Search apps and modules"
+            value={q}
+            onChange={(e) => setQ(e.target.value)}
+            placeholder="Search apps & modules..."
+            className="w-full h-10 pl-9 pr-3 rounded-xl border border-line bg-field text-sm"
+          />
+        </div>
+        <select aria-label="Filter by category" value={cats} onChange={(e) => setCats(e.target.value)} className="h-10 rounded-xl border border-line bg-field px-3 text-sm">
+          {categories.map((c) => (
+            <option key={c}>{c}</option>
+          ))}
+        </select>
+        <Button size="sm" variant="outline" icon={RefreshCw} onClick={() => loadCatalog(true)} disabled={loading}>
+          Refresh ({items.length})
+        </Button>
+      </div>
+      <div className="flex items-center justify-between text-xs text-fg-3">
+        <span>Showing {filtered.length} of {items.length} global modules · source: <span className="font-mono text-fg-2">{source}</span></span>
+      </div>
+
+      {loading ? (
+        <div className="py-12 text-center text-fg-3">Loading catalog...</div>
+      ) : (
+        <div className="grid sm:grid-cols-2 xl:grid-cols-3 gap-4">
+          {filtered.map((it) => {
+            const meta = categoryMeta[it.category] || categoryMeta.Tools;
+            const Icon = meta.icon;
+            return (
+              <Card key={it.id} className="p-4">
+                <div className="flex items-start gap-3">
+                  <div className="h-10 w-10 rounded-xl grid place-items-center" style={{ background: meta.color + "22", color: meta.color }}>
+                    <Icon className="h-5 w-5" />
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-2">
+                      <p className="font-medium text-fg">{it.name}</p>
+                      {it.installed && <Badge tone="ok" className="text-[10px]">installed</Badge>}
+                    </div>
+                    <p className="text-xs text-fg-3 line-clamp-2">{it.desc}</p>
+                    <Badge tone="neutral" className="text-[10px] mt-2">
+                      {it.category}
+                    </Badge>
+                  </div>
+                </div>
+                <div className="mt-3 flex items-center gap-2 flex-wrap">
+                  <Button size="sm" icon={Download} onClick={() => startInstall(it.id)} disabled={!!installing || !!deleting}>
+                    {installing === it.id ? "Installing..." : it.installed ? "Reinstall" : "Install"}
+                  </Button>
+                  {it.installed && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      icon={Trash2}
+                      disabled={!!installing || deleting === it.id}
+                      onClick={() => uninstallModule(it.id, it.name)}
+                    >
+                      {deleting === it.id ? "Removing..." : "Uninstall"}
+                    </Button>
+                  )}
+                  {it.type && (
+                    <Badge tone="neutral" className="text-[10px] ml-auto uppercase">
+                      {it.type}
+                    </Badge>
+                  )}
+                </div>
+                {installing === it.id && (
+                  <pre className="mt-3 text-xs font-mono bg-field border border-line rounded-xl p-2 h-32 overflow-auto whitespace-pre-wrap">{log}</pre>
+                )}
+              </Card>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function InstalledTab({ services, loading, onRefresh }: { services: any[]; loading: boolean; onRefresh: () => void }) {
+  const p = usePanel();
+  const [modal, setModal] = useState<any>(null);
+  const [busy, setBusy] = useState<Record<string, boolean>>({});
+
+  const control = async (id: string, action: string) => {
+    setBusy((b) => ({ ...b, [id]: true }));
+    try {
+      await apiFetch(`/api/apps/${encodeURIComponent(id)}/action`, {
+        method: "POST",
+        body: JSON.stringify({ action }),
+      });
+      p.toast(`${id} ${action}ed`, `systemd ${action} completed`, "ok");
+      onRefresh();
+    } catch (err: any) {
+      p.toast(`Failed to ${action} ${id}`, err?.message || "systemctl error", "bad");
+    } finally {
+      setBusy((b) => ({ ...b, [id]: false }));
+    }
+  };
+
+  const removeService = async (id: string, name: string) => {
+    if (!window.confirm(`Uninstall / delete module "${name}" (${id})?`)) return;
+    setBusy((b) => ({ ...b, [id]: true }));
+    try {
+      await apiFetch(`/api/apps/${encodeURIComponent(id)}`, { method: "DELETE" });
+      p.toast(`${name} removed`, "Module deleted successfully", "ok");
+      onRefresh();
+    } catch (err: any) {
+      p.toast(`Failed to remove ${name}`, err?.message || "Uninstall error", "bad");
+    } finally {
+      setBusy((b) => ({ ...b, [id]: false }));
+    }
+  };
+
+  if (loading) return <div className="py-12 text-center text-fg-3">Scanning system...</div>;
+
+  return (
+    <div className="space-y-4">
+      <div className="flex items-center justify-between">
+        <p className="text-sm text-fg-2">Real Linux detection · allowlisted systemd services</p>
+        <Button size="sm" icon={RefreshCw} onClick={onRefresh}>
+          Rescan
+        </Button>
+      </div>
+      <div className="grid sm:grid-cols-2 xl:grid-cols-3 gap-4">
+        {services.map((s) => {
+          const serviceId = s.id || s.name;
+          const expectedPorts: string[] = Array.isArray(s.expectedPorts) ? s.expectedPorts : [];
+          const listeningPorts: string[] = Array.isArray(s.ports) ? s.ports : [];
+          const portOk = expectedPorts.length === 0 || expectedPorts.some((port) => listeningPorts.includes(port));
+          const statusTone = s.status === "active" ? (portOk ? "ok" : "warn") : "neutral";
+          return (
+            <Card key={serviceId} className="p-4">
+              <div className="flex items-start gap-3">
+                <div className="h-10 w-10 rounded-xl bg-field grid place-items-center">
+                  <Server className="h-5 w-5" />
+                </div>
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <p className="font-medium text-fg truncate">{s.name}</p>
+                    <Badge tone={statusTone} className="text-[10px]">
+                      <span className="inline-block w-1.5 h-1.5 rounded-full bg-current mr-1" />
+                      {s.status}
+                    </Badge>
+                    {s.status === "active" && expectedPorts.length > 0 && !portOk && (
+                      <Badge tone="warn" className="text-[10px]">port closed</Badge>
+                    )}
+                  </div>
+                  <p className="text-xs text-fg-3 font-mono">v{s.version || "—"} {s.unit ? `· ${s.unit}` : ""}</p>
+                  <p className="text-[11px] text-fg-3 mt-0.5">
+                    Ports {listeningPorts.join(", ") || "—"}
+                    {expectedPorts.length > 0 ? ` (expected ${expectedPorts.join("/")})` : ""} · PID {s.pid || "—"} · Uptime {s.uptime || "—"}
+                  </p>
+                </div>
+              </div>
+              <div className="mt-3 flex flex-wrap gap-1.5">
+                <IconBtn icon={Play} label={`Start ${s.name}`} disabled={busy[serviceId]} onClick={() => control(serviceId, "start")} />
+                <IconBtn icon={Square} label={`Stop ${s.name}`} disabled={busy[serviceId]} onClick={() => control(serviceId, "stop")} />
+                <IconBtn icon={RotateCw} label={`Restart ${s.name}`} disabled={busy[serviceId]} onClick={() => control(serviceId, "restart")} />
+                <IconBtn
+                  icon={FolderOpen}
+                  label={`Open ${s.name} directory`}
+                  onClick={() => p.navigate("files", { path: s.appDir || "/var/www" })}
+                />
+                <IconBtn icon={TerminalIcon} label="Open Terminal" onClick={() => p.navigate("terminal")} />
+                <IconBtn icon={Settings2} label={`Manage ${s.name}`} onClick={() => setModal(s)} />
+                <IconBtn icon={Trash2} label={`Uninstall ${s.name}`} disabled={busy[serviceId]} onClick={() => removeService(serviceId, s.name)} />
+              </div>
+            </Card>
+          );
+        })}
+      </div>
+      {modal && <ManageModal service={modal} onClose={() => setModal(null)} onChanged={onRefresh} />}
+    </div>
+  );
+}
+
+function ManageModal({ service, onClose, onChanged }: { service: any; onClose: () => void; onChanged: () => void }) {
+  const p = usePanel();
+  const titleId = useId();
+  const serviceId = service.id || service.name;
+  const [tab, setTab] = useState("service");
+  const [cfg, setCfg] = useState("");
+  const [cfgPath, setCfgPath] = useState(service.configPath || "");
+  const [log, setLog] = useState("");
+  const [loadingCfg, setLoadingCfg] = useState(false);
+  const [savingCfg, setSavingCfg] = useState(false);
+
+  const loadCfg = async () => {
+    setLoadingCfg(true);
+    try {
+      const d = await apiFetch(`/api/apps/${encodeURIComponent(serviceId)}/config`);
+      setCfg(d.content || "");
+      if (d.path) setCfgPath(d.path);
+    } catch (err: any) {
+      p.toast("Config read failed", err?.message || "Could not read config", "bad");
+    } finally {
+      setLoadingCfg(false);
+    }
+  };
+
+  const saveCfg = async () => {
+    setSavingCfg(true);
+    try {
+      await apiFetch(`/api/apps/${encodeURIComponent(serviceId)}/config`, {
+        method: "PUT",
+        body: JSON.stringify({ content: cfg }),
+      });
+      p.toast("Config saved", `${cfgPath || serviceId} validated and reloaded`, "ok");
+      onChanged();
+    } catch (err: any) {
+      p.toast("Config save rolled back", err?.message || "Validation failed; previous config restored", "bad");
+    } finally {
+      setSavingCfg(false);
+    }
+  };
+
+  const tailLog = async () => {
+    try {
+      const d = await apiFetch(`/api/apps/${encodeURIComponent(serviceId)}/logs?lines=200`);
+      setLog(d.logs || "");
+    } catch (err: any) {
+      p.toast("Log error", err?.message || "Failed to read logs", "bad");
+    }
+  };
+
+  const runAction = async (action: string) => {
+    try {
+      await apiFetch(`/api/apps/${encodeURIComponent(serviceId)}/action`, {
+        method: "POST",
+        body: JSON.stringify({ action }),
+      });
+      p.toast(`${service.name} ${action}ed`, undefined, "ok");
+      onChanged();
+    } catch (err: any) {
+      p.toast("Action failed", err?.message || "systemctl error", "bad");
+    }
+  };
+
+  useEffect(() => {
+    if (tab === "config") loadCfg();
+    if (tab === "logs") tailLog();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tab]);
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+      <div className="absolute inset-0 bg-black/60 backdrop-blur-sm" onClick={onClose} />
+      <div role="dialog" aria-modal="true" aria-labelledby={titleId} className="relative w-full max-w-5xl glass rounded-2xl border border-line overflow-hidden">
+        <div className="flex items-center justify-between p-4 border-b border-line">
+          <div>
+            <p id={titleId} className="font-semibold">
+              {service.name}
+            </p>
+            <p className="text-xs text-fg-3">
+              v{service.version || "—"} · {service.status} {service.unit ? `· ${service.unit}` : ""}
+            </p>
+          </div>
+          <button onClick={onClose} className="p-2 hover:bg-hover rounded-lg" aria-label="Close">
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+        <div className="flex border-b border-line">
+          {["service", "config", "logs"].map((t) => (
+            <button key={t} onClick={() => setTab(t)} className={cn("px-4 h-10 text-sm capitalize", tab === t ? "text-accent border-b-2 border-accent" : "text-fg-3")}>
+              {t}
+            </button>
+          ))}
+        </div>
+        <div className="p-4 h-[60vh] overflow-auto">
+          {tab === "service" && (
+            <div className="space-y-3">
+              <p className="text-sm">
+                Status: {service.status} · PID {service.pid || "—"} · Uptime {service.uptime || "—"}
+              </p>
+              <div className="flex gap-2">
+                <Button size="sm" icon={Play} onClick={() => runAction("start")}>
+                  Start
+                </Button>
+                <Button size="sm" icon={Square} onClick={() => runAction("stop")}>
+                  Stop
+                </Button>
+                <Button size="sm" icon={RotateCw} onClick={() => runAction("restart")}>
+                  Restart
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  icon={Trash2}
+                  onClick={async () => {
+                    if (!window.confirm(`Uninstall / delete "${service.name}" (${serviceId})?`)) return;
+                    try {
+                      await apiFetch(`/api/apps/${encodeURIComponent(serviceId)}`, { method: "DELETE" });
+                      p.toast(`${service.name} removed`, "Module deleted successfully", "ok");
+                      onChanged();
+                      onClose();
+                    } catch (err: any) {
+                      p.toast("Uninstall failed", err?.message || "Could not remove module", "bad");
+                    }
+                  }}
+                >
+                  Delete / Uninstall
+                </Button>
+              </div>
+            </div>
+          )}
+          {tab === "config" && (
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-mono text-fg-3 truncate">{cfgPath || "No config file"}</span>
+                <div className="flex gap-2">
+                  <Button size="sm" variant="ghost" onClick={loadCfg} disabled={loadingCfg}>
+                    Reload
+                  </Button>
+                  <Button size="sm" loading={savingCfg} onClick={saveCfg} disabled={!cfgPath}>
+                    Save & Validate
+                  </Button>
+                </div>
+              </div>
+              <textarea
+                aria-label="Service configuration editor"
+                value={cfg}
+                onChange={(e) => setCfg(e.target.value)}
+                className="w-full h-[46vh] bg-field border border-line rounded-xl p-3 font-mono text-xs"
+              />
+            </div>
+          )}
+          {tab === "logs" && (
+            <div className="space-y-2">
+              <Button size="sm" variant="ghost" onClick={tailLog}>
+                Refresh
+              </Button>
+              <pre className="w-full h-[48vh] bg-field border border-line rounded-xl p-3 font-mono text-xs overflow-auto whitespace-pre-wrap">{log || "No journal entries."}</pre>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function GitHubTab({ onDeployed }: { onDeployed: () => void }) {
+  const p = usePanel();
+  const [url, setUrl] = useState("");
+  const [name, setName] = useState("");
+  const [branch, setBranch] = useState("main");
+  const [port, setPort] = useState("3000");
+  const [githubToken, setGithubToken] = useState("");
+  const [envText, setEnvText] = useState("");
+  const [running, setRunning] = useState(false);
+  const [log, setLog] = useState("");
+
+  const start = async () => {
+    if (!url.trim() || running) return;
+    setRunning(true);
+    setLog("");
+    try {
+      const { jobId } = await apiFetch<{ jobId: string }>("/api/apps/github/deploy", {
+        method: "POST",
+        body: JSON.stringify({
+          repo: url.trim(),
+          name: name.trim() || "app",
+          branch: branch.trim() || "main",
+          port: Number(port) || 3000,
+          githubToken: githubToken.trim() || undefined,
+          env: envText.trim() || undefined,
+        }),
+      });
+      const ticket = await getStreamTicket();
+      const es = new EventSource(`/api/apps/jobs/${encodeURIComponent(jobId)}/stream?ticket=${encodeURIComponent(ticket)}`);
+      es.onmessage = (e) => {
+        const d = JSON.parse(e.data);
+        setLog((prev) => prev + d.message + "\n");
+      };
+      es.addEventListener("done", (ev: any) => {
+        es.close();
+        setRunning(false);
+        try {
+          const info = JSON.parse(ev.data || "{}");
+          if (info.ok) {
+            p.toast("GitHub deployment complete", `${name.trim() || "app"} deployed`, "ok");
+            onDeployed();
+          } else {
+            p.toast("Deployment failed", info.error || "Check build logs", "bad");
+          }
+        } catch {
+          onDeployed();
+        }
+      });
+      es.onerror = () => {
+        es.close();
+        setRunning(false);
+      };
+    } catch (err: any) {
+      setRunning(false);
+      p.toast("Deploy request failed", err?.message || "Invalid input", "bad");
+    }
+  };
+
+  return (
+    <div className="space-y-4 max-w-3xl">
+      <div className="grid sm:grid-cols-2 gap-3">
+        <label className="block text-sm">
+          Repo URL (HTTPS)
+          <input value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://github.com/org/repo.git" className="mt-1 w-full h-10 rounded-xl border border-line bg-field px-3 text-sm" />
+        </label>
+        <label className="block text-sm">
+          App Name
+          <input value={name} onChange={(e) => setName(e.target.value)} placeholder="my-app" className="mt-1 w-full h-10 rounded-xl border border-line bg-field px-3 text-sm" />
+        </label>
+        <label className="block text-sm">
+          Branch
+          <input value={branch} onChange={(e) => setBranch(e.target.value)} className="mt-1 w-full h-10 rounded-xl border border-line bg-field px-3 text-sm" />
+        </label>
+        <label className="block text-sm">
+          Port
+          <input value={port} onChange={(e) => setPort(e.target.value)} className="mt-1 w-full h-10 rounded-xl border border-line bg-field px-3 text-sm" />
+        </label>
+        <label className="block text-sm sm:col-span-2">
+          GitHub PAT (optional, for private repos — sent in POST body, never in URL)
+          <input
+            type="password"
+            value={githubToken}
+            onChange={(e) => setGithubToken(e.target.value)}
+            placeholder="ghp_..."
+            autoComplete="off"
+            className="mt-1 w-full h-10 rounded-xl border border-line bg-field px-3 text-sm font-mono"
+          />
+        </label>
+        <label className="block text-sm sm:col-span-2">
+          .env Variables (optional)
+          <textarea
+            value={envText}
+            onChange={(e) => setEnvText(e.target.value)}
+            rows={3}
+            placeholder={"NODE_ENV=production\nDATABASE_URL=..."}
+            className="mt-1 w-full rounded-xl border border-line bg-field p-3 text-xs font-mono"
+          />
+        </label>
+      </div>
+      <Button onClick={start} disabled={running || !url.trim()}>
+        {running ? "Deploying..." : "Deploy from GitHub"}
+      </Button>
+      <pre className="rounded-xl border border-line bg-field p-3 font-mono text-xs h-64 overflow-auto whitespace-pre-wrap">{log || "Ready..."}</pre>
+    </div>
+  );
+}
+
+function SettingsTab() {
+  return (
+    <div className="max-w-2xl space-y-4">
+      <Card className="p-4">
+        <h3 className="font-medium">App Install Directory</h3>
+        <input aria-label="App install directory" readOnly value="/opt/horeki/apps" className="mt-2 w-full h-10 rounded-xl border border-line bg-field px-3 text-sm font-mono opacity-80" />
+        <p className="text-xs text-fg-3 mt-2">Managed apps are confined under /opt/horeki/apps.</p>
+      </Card>
+    </div>
+  );
+}

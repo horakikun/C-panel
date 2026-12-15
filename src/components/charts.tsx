@@ -33,7 +33,7 @@ function smoothPath(pts: { x: number; y: number }[]) {
 export interface Series {
   name: string;
   color: string;
-  data: number[];
+  data: (number | null)[];
   dashed?: boolean;
 }
 
@@ -47,7 +47,8 @@ export function LineChart({ series, labels, height = 260, yMax, unit = "%", clas
   const iw = W - pad.l - pad.r;
   const ih = H - pad.t - pad.b;
   const n = labels.length;
-  const rawMax = Math.max(1, ...series.flatMap((s) => s.data));
+  const numericVals = series.flatMap((s) => s.data).filter((v): v is number => v !== null && Number.isFinite(v));
+  const rawMax = Math.max(1, ...numericVals);
   const max = yMax ?? Math.max(10, Math.ceil((rawMax * 1.2) / 10) * 10);
   const X = (i: number) => pad.l + (n > 1 ? (i * iw) / (n - 1) : iw / 2);
   const Y = (v: number) => pad.t + ih - (Math.min(v, max) / max) * ih;
@@ -91,23 +92,48 @@ export function LineChart({ series, labels, height = 260, yMax, unit = "%", clas
             ) : null
           )}
           {series.map((s, si) => {
-            const pts = s.data.slice(0, n).map((v, i) => ({ x: X(i), y: Y(v) }));
-            if (!pts.length) return null;
-            const d = smoothPath(pts);
-            const area = `${d} L${pts[pts.length - 1].x},${Y(0)} L${pts[0].x},${Y(0)} Z`;
+            const segments: { x: number; y: number }[][] = [];
+            let cur: { x: number; y: number }[] = [];
+            for (let i = 0; i < n; i++) {
+              const v = s.data[i];
+              if (v === null || v === undefined || !Number.isFinite(v)) {
+                if (cur.length) {
+                  segments.push(cur);
+                  cur = [];
+                }
+              } else {
+                cur.push({ x: X(i), y: Y(v) });
+              }
+            }
+            if (cur.length) segments.push(cur);
+            if (!segments.length) return null;
             return (
               <g key={s.name}>
-                {!s.dashed && <path d={area} fill={`url(#${gid}-${si})`} />}
-                <path d={d} fill="none" stroke={s.color} strokeWidth={2} strokeDasharray={s.dashed ? "5 5" : undefined} strokeLinejoin="round" strokeLinecap="round" />
+                {segments.map((pts, idx) => {
+                  const d = smoothPath(pts);
+                  const area = `${d} L${pts[pts.length - 1].x},${Y(0)} L${pts[0].x},${Y(0)} Z`;
+                  return (
+                    <g key={idx}>
+                      {!s.dashed && pts.length > 1 && <path d={area} fill={`url(#${gid}-${si})`} />}
+                      {pts.length === 1 ? (
+                        <circle cx={pts[0].x} cy={pts[0].y} r={2.5} fill={s.color} />
+                      ) : (
+                        <path d={d} fill="none" stroke={s.color} strokeWidth={2} strokeDasharray={s.dashed ? "5 5" : undefined} strokeLinejoin="round" strokeLinecap="round" />
+                      )}
+                    </g>
+                  );
+                })}
               </g>
             );
           })}
           {hover !== null && (
             <g>
               <line x1={X(hover)} x2={X(hover)} y1={pad.t} y2={pad.t + ih} stroke="var(--line-2)" strokeDasharray="3 3" />
-              {series.map((s) => (
-                <circle key={s.name} cx={X(hover)} cy={Y(s.data[hover] ?? 0)} r={4} fill="var(--bg)" stroke={s.color} strokeWidth={2} />
-              ))}
+              {series.map((s) => {
+                const hv = s.data[hover];
+                if (hv === null || hv === undefined || !Number.isFinite(hv)) return null;
+                return <circle key={s.name} cx={X(hover)} cy={Y(hv)} r={4} fill="var(--bg)" stroke={s.color} strokeWidth={2} />;
+              })}
             </g>
           )}
         </svg>
@@ -118,18 +144,21 @@ export function LineChart({ series, labels, height = 260, yMax, unit = "%", clas
           style={{ left: X(hover) + 12 + 170 > W ? X(hover) - 182 : X(hover) + 12, top: pad.t + 6 }}
         >
           <p className="text-fg-3 mb-1.5 font-medium">{labels[hover]}</p>
-          {series.map((s) => (
-            <div key={s.name} className="flex items-center justify-between gap-4 py-0.5">
-              <span className="flex items-center gap-1.5 text-fg-2">
-                <span className="h-2 w-2 rounded-full" style={{ background: s.color }} />
-                {s.name}
-              </span>
-              <span className="font-semibold text-fg tabular">
-                {(s.data[hover] ?? 0).toFixed(1)}
-                {unit}
-              </span>
-            </div>
-          ))}
+          {series.map((s) => {
+            const hv = s.data[hover];
+            const hasVal = hv !== null && hv !== undefined && Number.isFinite(hv);
+            return (
+              <div key={s.name} className="flex items-center justify-between gap-4 py-0.5">
+                <span className="flex items-center gap-1.5 text-fg-2">
+                  <span className="h-2 w-2 rounded-full" style={{ background: s.color }} />
+                  {s.name}
+                </span>
+                <span className="font-semibold text-fg tabular">
+                  {hasVal ? `${hv.toFixed(1)}${unit}` : "—"}
+                </span>
+              </div>
+            );
+          })}
         </div>
       )}
       <div className="flex items-center gap-4 px-1 pt-1 text-[11px] text-fg-3">
@@ -250,12 +279,16 @@ export function Sparkline({ data, color = "var(--accent)", height = 36, classNam
   );
 }
 
-export function CoresBars({ values, className }: { values: number[]; className?: string }) {
+export function CoresBars({ values, className }: { values: (number | null)[]; className?: string }) {
   return (
     <div className={cn("flex items-end gap-1 h-8", className)}>
-      {values.map((v, i) => (
-        <div key={i} className="w-1.5 rounded-sm transition-all duration-500" style={{ height: `${Math.max(8, v)}%`, background: v > 85 ? "var(--bad)" : v > 60 ? "var(--warn)" : "var(--accent)" }} />
-      ))}
+      {values.map((v, i) =>
+        v === null || v === undefined ? (
+          <div key={i} title={`CPU ${i}: unavailable`} className="w-1.5 rounded-sm bg-line/60 h-1.5" />
+        ) : (
+          <div key={i} className="w-1.5 rounded-sm transition-all duration-500" style={{ height: `${Math.max(8, v)}%`, background: v > 85 ? "var(--bad)" : v > 60 ? "var(--warn)" : "var(--accent)" }} />
+        )
+      )}
     </div>
   );
 }

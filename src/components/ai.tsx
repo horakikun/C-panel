@@ -2,8 +2,9 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Bot, CornerDownLeft, Plus, RotateCcw, Send, Sparkles } from "lucide-react";
 import { usePanel, type PanelValue } from "../store";
 import type { Assistant, ProviderId } from "../types";
-import { SPECS, fmtMB, nowIso, uid } from "../data/mock";
+import { fmtMB, nowIso, uid } from "../data/mock";
 import { cn } from "../utils/cn";
+import { apiFetch } from "../utils/api";
 import { Badge, Button, CodeBlock, Drawer, IconBtn, Select } from "../components/ui";
 import { ProviderMark, providerOf } from "../components/provider";
 
@@ -35,6 +36,11 @@ export function buildReply(q: string, p: PanelValue, a: Assistant): Reply {
     return { text: `I'm connected as **${a.name}** (${a.model}), but I can't see any panel data yet. Grant context permissions on the AI Assistants page and I can answer questions about this specific server instead of giving generic advice.` };
   }
 
+  const liveIp = p.liveStats?.ips?.publicIpv4 || p.liveStats?.ips?.localIpv4 || "your server IP";
+  const liveHost = p.liveStats?.hostname || "this server";
+  const liveCores = p.liveStats?.cpu?.cores ?? "—";
+  const liveRamGb = p.liveStats?.memory?.totalBytes ? (p.liveStats.memory.totalBytes / 1024 ** 3).toFixed(1) : "—";
+
   if (has("ssl", "https", "certificate", "tls", "padlock", "lets encrypt", "let's encrypt")) {
     if (!cx.domains) return noAccess("domains and certificates");
     const rows = p.domains.map((d) => {
@@ -46,17 +52,14 @@ export function buildReply(q: string, p: PanelValue, a: Assistant): Reply {
     const problems = p.certs.filter((c) => c.status === "expired" || (c.status === "active" && c.validDays - c.issuedDaysAgo <= 15));
     const unsecured = p.domains.filter((d) => !d.ssl && !p.certs.some((c) => c.domainId === d.id));
     const advice = problems.length
-      ? `**${problems.length} certificate${problems.length > 1 ? "s need" : " needs"} attention:** ${problems.map((c) => c.domain).join(" and ")}. ${
-          problems.some((c) => c.status === "expired") ? "An expired certificate shows visitors a full-page browser warning — renew it now." : "These expire within 15 days."
-        } Renewal is instant here because the ACME client already has the account key.`
+      ? `**${problems.length} certificate${problems.length > 1 ? "s need" : " needs"} attention:** ${problems.map((c) => c.domain).join(" and ")}.`
       : unsecured.length
-        ? `**${unsecured.length} domain${unsuredLen(unsecured.length)} still on plain HTTP:** ${unsecured.map((d) => d.name).join(", ")}. As long as the A record points to ${SPECS.ipv4}, a certificate takes about 25 seconds.`
-        : `Everything is covered. Auto-renew runs every 15 minutes via certbot and reloads nginx on success.`;
+        ? `**${unsecured.length} domain${unsuredLen(unsecured.length)} still on plain HTTP:** ${unsecured.map((d) => d.name).join(", ")}. Make sure the A record points to \`${liveIp}\`.`
+        : `No SSL alerts in current panel state.`;
     return {
-      text: [`Here's the TLS state of your ${p.domains.length} domains:`, "", ...rows, "", advice].join("\n"),
+      text: [`Here's the TLS state of your ${p.domains.length} domains (local preview):`, "", ...rows, "", advice].join("\n"),
       actions: [
-        ...(problems[0] ? act(`Renew SSL for ${problems[0].domain}`, () => p.navigate("ssl")) : []),
-        ...(unsecured[0] ? act(`Issue SSL for ${unsecured[0].name}`, () => p.navigate("ssl", { issue: true })) : []),
+        ...(problems[0] ? act(`Open SSL for ${problems[0].domain}`, () => p.navigate("ssl")) : []),
         ...act("Open SSL manager", () => p.navigate("ssl")),
       ],
     };
@@ -92,10 +95,9 @@ export function buildReply(q: string, p: PanelValue, a: Assistant): Reply {
         ...rows,
         "",
         `To add a new one:`,
-        `1. Open **Websites & Domains → Add domain** and enter the name (subdomains are fine).`,
-        `2. Keep the default document root or set your own, pick PHP ${SPECS.php.split(" ")[1]} or no PHP, and choose a starter app.`,
-        `3. Leave “Issue a free certificate” on.`,
-        `4. At your registrar, create \`A @ → ${SPECS.ipv4}\` and \`A www → ${SPECS.ipv4}\`.`,
+        `1. Open **Websites & Domains → Add domain** and enter the domain name.`,
+        `2. Keep the default document root under \`/var/www\` or set a custom path under \`/var/www\`, and pick PHP or static.`,
+        `3. At your registrar, create \`A @ → ${liveIp}\` and \`A www → ${liveIp}\`.`,
         "",
         `The site answers on its preview URL immediately and switches to the real domain as soon as DNS propagates (usually 5–10 minutes).`,
       ].join("\n"),
@@ -107,24 +109,16 @@ export function buildReply(q: string, p: PanelValue, a: Assistant): Reply {
     if (!cx.metrics) return noAccess("live server metrics");
     const cpu = Math.round(p.metrics.cpu[p.metrics.cpu.length - 1] ?? 0);
     const mem = Math.round(p.metrics.mem[p.metrics.mem.length - 1] ?? 0);
-    const hot = p.metrics.cores.map((v, i) => ({ v, i })).filter((c) => c.v > 70).map((c) => `core ${c.i + 1}`);
+    const hot = p.metrics.cores.map((v, i) => ({ v, i })).filter((c) => c.v !== null && c.v > 70).map((c) => `core ${c.i + 1}`);
     return {
       text: [
-        `Right now **CPU is at ${cpu}%** across ${SPECS.cores} vCPU${hot.length ? ` (${hot.join(", ")} busiest)` : ""} and **memory at ${mem}%** (${((mem / 100) * SPECS.ram).toFixed(1)} of ${SPECS.ram} GB).`,
+        `Live telemetry on **${liveHost}**: **CPU is at ${cpu}%** across ${liveCores} vCPU${hot.length ? ` (${hot.join(", ")} busiest)` : ""} and **memory at ${mem}%** (of ${liveRamGb} GB total).`,
         "",
         cpu > 80
-          ? "That is high enough to add latency to PHP requests. I'd check the access log for a scraper or a stuck queue worker first."
-          : "That is a comfortable level for this workload. No immediate action needed.",
-        "",
-        `Things worth doing on this server:`,
-        `- Keep PHP-FPM on the \`ondemand\` pool with \`pm.max_children = 12\` — it fits in 32 GB with margin.`,
-        `- Enable OPcache with \`opcache.jit=tracing\` for PHP ${SPECS.php.split(" ")[1]} sites.`,
-        `- Put Redis in front of WordPress object cache; \`${p.dbs[0]?.name ?? "wp"}\` has a large options table that benefits most.`,
-        cpu > 80 ? "" : `- Watch bandwidth: you used ${p.domains.reduce((n, d) => n + d.bandwidth, 0).toFixed(1)} GB this month of 5 TB.`,
-      ]
-        .filter((l, i, arr) => !(l === "" && arr[i - 1] === ""))
-        .join("\n"),
-      actions: [...act("Open live monitoring", () => p.navigate("logs")), ...act("PHP & services", () => p.navigate("software"))],
+          ? "CPU is elevated — inspect active processes and Nginx logs in **Logs & Monitoring**."
+          : "CPU and memory load are within normal range.",
+      ].join("\n"),
+      actions: [...act("Open live monitoring", () => p.navigate("logs")), ...act("Software & PHP", () => p.navigate("software"))],
     };
   }
 
@@ -174,62 +168,68 @@ export function buildReply(q: string, p: PanelValue, a: Assistant): Reply {
   if (has("log", "error", "500", "fatal", "crash", "fail", "down")) {
     return {
       text: [
-        `I read the last 200 lines of the error log. These are the ones that matter:`,
+        `Local AI preview cannot read server log files directly on its own.`,
         "",
-        `- **PHP Fatal** on umrani.pk — memory limit of 128 MB exhausted in \`class-wp-post.php\`. Raise \`memory_limit\` to 256M or disable the plugin loading large image metadata.`,
-        `- **upstream timed out** on api.noorbazaar.com — Node stopped answering within 60 s. Check the PM2 logs around that time.`,
-        `- **certbot** reports old.umrani.pk expired with renewal disabled.`,
-        "- 42 failed SSH logins from 185.220.101.4 — Fail2ban already banned it.",
-        "",
-        "Nothing else in the log indicates a compromise.",
+        `Open **Logs & Monitoring** and click **Explain errors with AI** to inspect real live lines from Nginx, Panel API, or System logs.`,
       ].join("\n"),
       actions: act("Open logs", () => p.navigate("logs")),
     };
   }
 
   if (has("backup", "restore", "snapshot")) {
-    const done = p.backups.filter((b) => b.status === "completed");
     return {
-      text: [`Your last completed backup is **${done[0]?.name ?? "—"}** (${done[0] ? fmtMB(done[0].size) : ""}), stored on ${done[0]?.storage ?? "S3"}. Daily snapshots run at 03:00 and are kept for 14 days.`, "", "To restore: open **Backups**, pick a snapshot and choose “Restore” — the panel pre-restores to a staging directory so you can diff before it overwrites."].join("\n"),
-      actions: act("Create a backup now", () => p.navigate("backups", { create: true })),
+      text: `Backup orchestration is currently in **Preview / Not Configured** mode. Use the **Terminal** or server CLI for manual \`tar\` / \`mysqldump\` snapshots.`,
+      actions: act("Open Backups", () => p.navigate("backups")),
     };
   }
 
   if (has("mail", "email", "smtp", "imap")) {
-    const total = p.emails.reduce((n, e) => n + e.used, 0);
     return {
-      text: [`You have **${p.emails.length} mailboxes** using ${fmtMB(total)}. ${p.emails.filter((e) => e.forwarders.length).map((e) => `\`${e.address}\``).join(" and ") || "None"} ${p.emails.some((e) => e.forwarders.length) ? "forward" : "forward"} to another address. Mail is served by ${SPECS.hostname} over IMAP 993 and SMTP 587 with the same Let's Encrypt certificates.`].join("\n"), actions: act("Open Email Accounts", () => p.navigate("email")) };
+      text: `You have **${p.emails.length} mailbox record(s)** saved via \`/api/mail\`. Note that Postfix/Dovecot mail daemon provisioning is currently **Not Configured**.`,
+      actions: act("Open Email Accounts", () => p.navigate("email")),
+    };
   }
 
   if (has("cron", "schedule", "every", "timer")) {
-    return { text: [`**${p.crons.length} cron jobs** are defined; ${p.crons.filter((c) => c.status === "active").length} active. The two that matter most run \`certbot renew\` every 15 minutes and the full backup at 03:00.`].join("\n"), actions: act("Open Cron Jobs", () => p.navigate("cron")) };
+    return {
+      text: `Cron job management is currently in **Preview / Not Configured** mode. Inspect or edit host crontabs directly in **Terminal**.`,
+      actions: act("Open Cron Jobs", () => p.navigate("cron")),
+    };
   }
 
   if (has("php", "version", "upgrade")) {
-    return { text: [`PHP **8.3.14** is the default pool. ${p.domains.filter((d) => d.php.startsWith("7")).map((d) => `\`${d.name}\``).join(", ")} still ${p.domains.filter((d) => d.php.startsWith("7")).length === 1 ? "runs" : "run"} PHP 7.4, which is end-of-life and receives no security fixes — plan the move to 8.2 or 8.3.`].join("\n"), actions: act("Software & PHP", () => p.navigate("software")) };
+    return {
+      text: `Check live detected PHP-FPM service status and version on **Software & PHP** or **App & Module Store**.`,
+      actions: act("Software & PHP", () => p.navigate("software")),
+    };
   }
 
   if (has("security", "hack", "malware", "firewall", "2fa", "brute", "attack", "secure")) {
     return {
-      text: [`Security posture on **${SPECS.hostname}**:`, "", `- Firewall ${SPECS.firewall} — ${"22, 80, 443, 587, 993 open"}; everything else dropped.`, `- Fail2ban active on sshd and nginx-limit-req.`, `- Panel two-factor authentication: **${p.prefs.twoFactor ? "enabled" : "disabled"}**.`, `- IP allow-list: ${p.prefs.ipWhitelist.length ? p.prefs.ipWhitelist.map((x) => `\`${x}\``).join(", ") : "none"}.`, "", p.prefs.twoFactor ? "You're in good shape." : "The single biggest improvement: turn on 2FA and restrict panel logins to your IP range."].join("\n"),
+      text: [
+        `Security status on **${liveHost}**:`,
+        "",
+        `- Password hashing: salted \`scrypt\` with 24h session TTL and login rate limiting.`,
+        `- Change password & revoke active sessions in **Settings → Security**.`,
+        `- 2FA and IP allow-list are marked **Coming Soon** (not yet enforced server-side).`,
+      ].join("\n"),
       actions: act("Open security settings", () => p.navigate("settings")),
     };
   }
 
   if (/^(hi|hello|hey|salam|hola|assalam|aoa)\b/.test(s) || has("who are you", "what can you do", "help me", "capabilities")) {
-    return { text: `I'm **${a.name}**, your assistant running on ${providerOf(a.provider).name} \`${a.model}\`. I'm attached to this panel with access to ${describeAccess(cx)}${cx.actions ? ", and I can open the right tool for you" : ""}.`, actions: [...act("Review SSL state", () => p.navigate("ssl")), ...act("Check performance", () => p.navigate("logs"))] };
+    return { text: `I'm **${a.name}** (Local Preview Mode · ${providerOf(a.provider).name} \`${a.model}\`). Outbound AI API proxying is not yet configured; I can still summarize live panel state (${describeAccess(cx)}) and jump to tools.`, actions: [...act("Review SSL state", () => p.navigate("ssl")), ...act("Check performance", () => p.navigate("logs"))] };
   }
 
   return {
     text: [
-      `I can see ${describeAccess(cx)} on **${SPECS.hostname}**, so ask me about this server specifically.`,
+      `Local preview assistant on **${liveHost}** (access: ${describeAccess(cx)}).`,
       "",
-      "Good questions to start with:",
-      "- Which of my SSL certificates are expiring?",
-      "- Why is my site slow right now?",
-      `- Write an nginx reverse-proxy config for ${p.domains[0]?.name ?? "my app"}`,
-      "- Summarise today's error log",
-      "- How do I point a new domain here?",
+      "Ask about:",
+      "- Live CPU/RAM performance",
+      `- Nginx reverse-proxy snippet for ${p.domains[0]?.name ?? "my app"}`,
+      "- How to point a new domain here",
+      "- Current panel security controls",
     ].join("\n"),
     actions: act("Show my domains", () => p.navigate("domains")),
   };
@@ -352,19 +352,44 @@ export function ChatPanel({ className }: { className?: string }) {
     setTyping(false);
   }, [aid]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const send = (text: string) => {
+  const send = async (text: string) => {
     const t = text.trim();
     if (!t || typing || !assistant) return;
     const a = assistant;
-    setMsgs((m) => [...m, { id: uid(), role: "user", text: t }]);
+    const nextMsgs: Msg[] = [...msgs, { id: uid(), role: "user", text: t }];
+    setMsgs(nextMsgs);
     setInput("");
     setTyping(true);
-    timer.current = window.setTimeout(() => {
-      const reply = buildReply(t, p, a);
-      setMsgs((m) => [...m, { id: uid(), role: "assistant", text: reply.text, actions: reply.actions }]);
+    try {
+      const res = await apiFetch<{ reply: string; latencyMs?: number; requests?: number }>("/api/ai/chat", {
+        method: "POST",
+        body: JSON.stringify({
+          assistantId: a.id,
+          messages: nextMsgs.map((m) => ({ role: m.role, content: m.text })),
+        }),
+      });
+      setMsgs((m) => [...m, { id: uid(), role: "assistant", text: res.reply }]);
+      p.updateAssistant(a.id, {
+        requests: res.requests ?? a.requests + 1,
+        latency: res.latencyMs ?? a.latency,
+        lastUsed: nowIso(),
+        status: "connected",
+      });
+    } catch (err: any) {
+      const msg = err?.message || "AI provider request failed";
+      setMsgs((m) => [
+        ...m,
+        {
+          id: uid(),
+          role: "assistant",
+          text: `**Provider Error:** ${msg}\n\nVerify your API key, model name, and base URL in **AI Assistants**.`,
+          actions: [{ label: "Open AI Settings", run: () => p.navigate("ai") }],
+        },
+      ]);
+      p.updateAssistant(a.id, { status: "error" });
+    } finally {
       setTyping(false);
-      p.updateAssistant(a.id, { requests: a.requests + 1, lastUsed: nowIso() });
-    }, 700 + Math.min(900, t.length * 5));
+    }
   };
   const sendRef = useRef(send);
   sendRef.current = send;
@@ -417,12 +442,12 @@ export function ChatPanel({ className }: { className?: string }) {
         </div>
         {p.assistants.length > 1 && <Select h="sm" value={assistant.id} onChange={(v) => setActiveId(v)} options={p.assistants.map((a) => ({ value: a.id, label: a.name }))} className="w-40 hidden sm:block" />}
         <Select h="sm" value={assistant.model} onChange={(v) => p.updateAssistant(assistant.id, { model: v })} options={prov.models.map((m) => ({ value: m, label: m }))} className="w-44 hidden sm:block" />
-        <IconBtn icon={RotateCcw} label="New chat" onClick={() => setMsgs([{ id: uid(), role: "assistant", text: `Conversation cleared. What should we look at on **${SPECS.hostname}**?` }])} />
+        <IconBtn icon={RotateCcw} label="New chat" onClick={() => setMsgs([{ id: uid(), role: "assistant", text: `Conversation cleared. What should we look at on **${p.liveStats?.hostname || "this server"}**?` }])} />
       </div>
 
       <div className="flex items-center gap-1.5 px-4 h-10 border-b border-line overflow-x-auto shrink-0">
         <span className="text-[10px] uppercase tracking-wider text-fg-3 mr-1 shrink-0">Context</span>
-        <Badge tone="neutral"><span className="h-1.5 w-1.5 rounded-full bg-ok" /> {SPECS.hostname}</Badge>
+        <Badge tone="neutral"><span className="h-1.5 w-1.5 rounded-full bg-ok" /> {p.liveStats?.hostname || "this server"}</Badge>
         {assistant.context.metrics && <Badge tone="ok">live metrics</Badge>}
         {assistant.context.domains && <Badge tone="ok">{p.domains.length} domains · {p.certs.length} certs</Badge>}
         {assistant.context.databases && <Badge tone="ok">{p.dbs.length} databases</Badge>}
@@ -501,7 +526,7 @@ export function ChatPanel({ className }: { className?: string }) {
             </Button>
           </div>
         </div>
-        <p className="mt-2 text-[10px] text-fg-3 text-center">Requests go directly from this panel to {prov.name} using your key. Horeki never stores the responses.</p>
+        <p className="mt-2 text-[10px] text-fg-3 text-center">Connected via live server-side proxy · {prov.name} ({assistant.model})</p>
       </div>
     </div>
   );

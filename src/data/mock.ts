@@ -228,6 +228,7 @@ export const initialNotifications = (): Notification[] => [
 
 /* ───────────── AI providers ───────────── */
 export const PROVIDERS: Provider[] = [
+  { id: "nvidia", name: "NVIDIA NIM", short: "NV", models: ["qwen/qwen2.5-coder-32b-instruct", "meta/llama-3.3-70b-instruct", "deepseek-ai/deepseek-r1"], baseUrl: "https://integrate.api.nvidia.com/v1", keyPlaceholder: "nvapi-…", needsKey: true, color: "#76b900", blurb: "Fast NVIDIA NIM hosted open-weight coding & reasoning models." },
   { id: "openai", name: "OpenAI", short: "OA", models: ["gpt-4o", "gpt-4o-mini", "gpt-4.1", "o3-mini"], baseUrl: "https://api.openai.com/v1", keyPlaceholder: "sk-proj-…", needsKey: true, color: "#10a37f", blurb: "GPT-4o, o-series and embeddings." },
   { id: "anthropic", name: "Anthropic", short: "AN", models: ["claude-sonnet-4-5", "claude-opus-4-1", "claude-haiku-3-5"], baseUrl: "https://api.anthropic.com/v1", keyPlaceholder: "sk-ant-…", needsKey: true, color: "#d97757", blurb: "Claude models, strong at infra reasoning." },
   { id: "gemini", name: "Google Gemini", short: "GG", models: ["gemini-2.5-pro", "gemini-2.0-flash"], baseUrl: "https://generativelanguage.googleapis.com/v1beta", keyPlaceholder: "AIza…", needsKey: true, color: "#4285f4", blurb: "Gemini Pro and Flash with long context." },

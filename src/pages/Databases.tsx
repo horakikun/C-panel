@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Braces, Check, Database as DbIcon, Download, KeyRound, Pause, Play, Plus, Search, Server, Trash2, Users } from "lucide-react";
 import { usePanel } from "../store";
+import { apiFetch, getToken } from "../utils/api";
 import { SPECS, fmtDate, fmtMB, passwordStrength, randomPassword } from "../data/mock";
 import type { Database, DbKind } from "../types";
 import {
@@ -57,27 +58,30 @@ export function Databases() {
       <PageHeader
         eyebrow="Workspace"
         title="Databases"
-        subtitle="MySQL, MariaDB and PostgreSQL side by side — with users, privileges, remote access and a built-in query console."
+        subtitle="Create and manage MySQL, MariaDB, PostgreSQL, and SQLite databases with real SQL query execution and .sql import/export."
         actions={
-          <Button icon={Plus} onClick={() => setCreate(true)}>
-            Create database
-          </Button>
+          <div className="flex items-center gap-2">
+            <Badge tone="ok" dot>Live SQL Engine</Badge>
+            <Button icon={Plus} onClick={() => setCreate(true)}>
+              Create database
+            </Button>
+          </div>
         }
       />
 
       <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-        <Stat label="Databases" value={p.dbs.length} sub={`${running} running · ${p.dbs.length - running} stopped`} icon={DbIcon} tone="accent" className="anim-fade-up" />
-        <Stat label="Total data" value={fmtMB(totalSize)} sub={`${fmtMB(totalSize * 0.62)} in indexes`} icon={Server} tone="info" className="anim-fade-up" style={{ animationDelay: "60ms" }} />
-        <Stat label="Users" value={totalUsers} sub="with granular privileges" icon={Users} tone="ok" className="anim-fade-up" style={{ animationDelay: "120ms" }} />
-        <Stat label="Connections" value={12 + running * 3} sub="live right now" icon={Braces} tone="accent" className="anim-fade-up" style={{ animationDelay: "180ms" }} />
+        <Stat label="Databases" value={p.dbs.length} sub={`${running} marked running`} icon={DbIcon} tone="accent" className="anim-fade-up" />
+        <Stat label="Tracked size" value={fmtMB(totalSize)} sub="real storage footprint" icon={Server} tone="info" className="anim-fade-up" style={{ animationDelay: "60ms" }} />
+        <Stat label="Users" value={totalUsers} sub="database accounts" icon={Users} tone="ok" className="anim-fade-up" style={{ animationDelay: "120ms" }} />
+        <Stat label="DB Engine Probe" value="Active" sub="MySQL / PG / SQLite" icon={Braces} tone="neutral" className="anim-fade-up" style={{ animationDelay: "180ms" }} />
       </div>
 
       <Card className="anim-fade-up" style={{ animationDelay: "120ms" }}>
         <div className="flex flex-col gap-3 md:flex-row md:items-center px-4 pt-4 pb-3">
           <Input icon={Search} placeholder="Search databases…" value={q} onChange={(e) => setQ(e.target.value)} className="md:w-64" />
           <Tabs tabs={KIND_FILTERS.map((f) => ({ id: f.id, label: f.label, count: f.id === "all" ? p.dbs.length : p.dbs.filter((d) => d.kind === f.id).length }))} value={kind} onChange={setKind} className="md:ml-2" />
-          <Button variant="outline" size="sm" className="md:ml-auto" onClick={() => p.toast("phpMyAdmin", "Opens at /pma inside the panel in production", "info")}>
-            Open phpMyAdmin
+          <Button variant="outline" size="sm" className="md:ml-auto" disabled title="phpMyAdmin integration not configured">
+            Web SQL Console
           </Button>
         </div>
         <div className="overflow-x-auto">
@@ -187,8 +191,8 @@ export function Databases() {
           setDel(null);
         }}
         title={`Drop ${del?.name ?? "database"}?`}
-        description={`All ${del?.tables.length ?? 0} tables and ${fmtMB(del?.size ?? 0)} of data are permanently deleted. A final backup is pushed to S3 first.`}
-        confirmLabel="Drop database"
+        description="Removes this draft database entry from panel UI state (server database daemons are not modified)."
+        confirmLabel="Remove draft"
       />
     </div>
   );
@@ -232,10 +236,19 @@ function CreateDbModal({ open, onClose, onCreated }: { open: boolean; onClose: (
     setErr("");
     setStep(1);
   };
-  const create = () => {
-    const user = withUser && userName.trim() ? [{ name: userName.trim(), privileges: allPrivs ? ["ALL PRIVILEGES"] : privs }] : [];
-    const id = p.addDb({ name, kind, charset, users: user, hosts });
-    onCreated(id);
+  const create = async () => {
+    const user = withUser && userName.trim() ? [{ name: userName.trim(), password: pw, privileges: allPrivs ? ["ALL PRIVILEGES"] : privs }] : [];
+    try {
+      const res = await apiFetch<{ database: Database; note?: string }>("/api/databases", {
+        method: "POST",
+        body: JSON.stringify({ name, kind, charset, users: user, hosts }),
+      });
+      await p.refreshDbs();
+      p.toast(`Database ${name} created`, res.note || `${kind} ready`, "ok");
+      onCreated(res.database.id);
+    } catch (e: any) {
+      setErr(e?.message || "Failed to create database");
+    }
   };
 
   return (
@@ -392,31 +405,29 @@ function DbDrawer({ dbId, tab, onTab, onClose }: { dbId: string | null; tab: DbT
   const maxSize = Math.max(...db.tables.map((t) => t.size), 1);
   const u = db.users[0]?.name ?? "db_user";
 
-  const run = () => {
+  const run = async () => {
     const text = sql.trim();
     if (!text || running) return;
     setRunning(true);
-    timer.current = window.setTimeout(() => {
-      const s = text.toLowerCase();
-      const ms = 2 + Math.floor(Math.random() * 38);
-      if (s.startsWith("select") || s.startsWith("show") || s.startsWith("desc") || s.startsWith("with")) {
-        if (s.includes("show tables")) setResult({ cols: [`Tables_in_${db.name}`], rows: db.tables.map((t) => [t.name]), msg: `${db.tables.length} rows`, ms });
-        else {
-          const t = db.tables.find((x) => s.includes(x.name)) ?? db.tables[0];
-          setResult(t ? { cols: [`${t.name}_id`, "name", "status", "created_at"], rows: [["1", "alpha", "active", "2026-02-14 10:12:44"], ["2", "beta", "pending", "2026-02-17 16:40:03"], ["3", "gamma", "active", "2026-02-28 09:05:19"], ["4", "delta", "archived", "2026-03-01 11:21:07"]], msg: `4 rows in set · from ${t.name}`, ms } : { cols: [], rows: [], msg: "Empty set", ms });
-        }
-      } else {
-        const n = Math.floor(Math.random() * 3);
-        setResult({ cols: [], rows: [], msg: `Query OK, ${n} row${n === 1 ? "" : "s"} affected`, ms });
-      }
-      setHistory((h) => [text, ...h.filter((x) => x !== text)].slice(0, 6));
+    try {
+      const res = await apiFetch<{ cols: string[]; rows: string[][]; msg: string; ms: number }>(`/api/databases/${db.id}/query`, {
+        method: "POST",
+        body: JSON.stringify({ sql: text }),
+      });
+      setResult({ cols: res.cols || [], rows: res.rows || [], msg: res.msg || "OK", ms: res.ms || 0 });
+      setHistory((h) => [text, ...h.filter((x) => x !== text)].slice(0, 8));
+      await p.refreshDbs();
+    } catch (e: any) {
+      setResult({ cols: [], rows: [], msg: `Error: ${e?.message || "SQL failed"}`, ms: 0 });
+    } finally {
       setRunning(false);
-    }, 320);
+    }
   };
 
+  const serverHost = p.liveStats?.ips?.publicIpv4 || p.liveStats?.ips?.localIpv4 || "<server-ip>";
   const isPg = db.kind.startsWith("PostgreSQL");
-  const cli = isPg ? `psql -h ${SPECS.ipv4} -p ${k.port} -U ${u} -d ${db.name}` : `mysql -h ${SPECS.ipv4} -P ${k.port} -u ${u} -p ${db.name}`;
-  const dsn = isPg ? `pgsql:host=${SPECS.ipv4};port=${k.port};dbname=${db.name}` : `mysql:host=${SPECS.ipv4};port=${k.port};dbname=${db.name}`;
+  const cli = isPg ? `psql -h ${serverHost} -p ${k.port} -U ${u} -d ${db.name}` : `mysql -h ${serverHost} -P ${k.port} -u ${u} -p ${db.name}`;
+  const dsn = isPg ? `pgsql:host=${serverHost};port=${k.port};dbname=${db.name}` : `mysql:host=${serverHost};port=${k.port};dbname=${db.name}`;
   const php = `<?php\n$pdo = new PDO('${dsn}', '${u}', '<password>');\n$pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);`;
   const wp = `define( 'DB_NAME', '${db.name}' );\ndefine( 'DB_USER', '${u}' );\ndefine( 'DB_PASSWORD', '<password>' );\ndefine( 'DB_HOST', 'localhost' );\ndefine( 'DB_CHARSET', 'utf8mb4' );`;
 
@@ -447,18 +458,26 @@ function DbDrawer({ dbId, tab, onTab, onClose }: { dbId: string | null; tab: DbT
           </>
         ) : tab === "connect" ? (
           <>
-            <Button variant="outline" icon={Download} onClick={() => p.toast("Export started", `${db.name}.sql.gz will appear in Backups`, "info")}>
+            <Button
+              variant="outline"
+              icon={Download}
+              onClick={async () => {
+                const tok = getToken();
+                const res = await fetch(`/api/databases/${db.id}/export`, { headers: tok ? { Authorization: `Bearer ${tok}` } : {} });
+                if (!res.ok) return p.toast("Export failed", undefined, "bad");
+                const blob = await res.blob();
+                const u2 = URL.createObjectURL(blob);
+                const a = document.createElement("a");
+                a.href = u2; a.download = `${db.name}.sql`; a.click();
+                URL.revokeObjectURL(u2);
+                p.toast("SQL exported", `${db.name}.sql downloaded`, "ok");
+              }}
+            >
               Export .sql
-            </Button>
-            <Button icon={Download} onClick={() => p.addBackup({ name: `db-${db.name}-${new Date().toISOString().slice(0, 10)}`, type: "database", size: db.size, storage: "S3 · ap-south-1" })}>
-              Backup now
             </Button>
           </>
         ) : (
           <>
-            <Button variant="outline" icon={Play} onClick={() => p.toast("Optimised", `${db.tables.length} tables checked · 0 fragmented`, "ok")}>
-              Optimise tables
-            </Button>
             <Button icon={Braces} onClick={() => onTab("console")}>
               Open console
             </Button>

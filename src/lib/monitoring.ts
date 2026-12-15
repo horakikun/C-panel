@@ -54,6 +54,7 @@ export interface MetricsData {
   sampleIntervalMs: number | null;
   deltaValid: boolean;
   source: string;
+  dropCaches?: "unknown" | "writable" | "restricted" | "missing";
   cpu: CpuData;
   uptimeSeconds: number;
   memory: MemoryData;

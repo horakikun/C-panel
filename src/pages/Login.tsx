@@ -22,19 +22,13 @@ export function Login() {
   const [loading, setLoading] = useState(false);
   const [done, setDone] = useState(false);
   const [resetOpen, setResetOpen] = useState(false);
-  const [resetUser, setResetUser] = useState("");
-  const [resetSent, setResetSent] = useState(false);
-  const [serverHost, setServerHost] = useState("horaki");
   const [apiOnline, setApiOnline] = useState(false);
 
   useEffect(() => {
     fetch("/api/health")
       .then((r) => r.json())
       .then((d) => {
-        if (d?.ok) {
-          setApiOnline(true);
-          if (d.hostname) setServerHost(d.hostname);
-        }
+        if (d?.ok) setApiOnline(true);
       })
       .catch(() => setApiOnline(false));
   }, []);
@@ -110,7 +104,7 @@ export function Login() {
                   {apiOnline ? "Backend daemon connected" : "Connecting to backend daemon..."}
                 </p>
               </div>
-              <p className="text-xs text-fg-3 tabular">Node · {serverHost}</p>
+              <p className="text-xs text-fg-3 tabular">Self-Hosted Node</p>
             </div>
             <div className="mt-3 grid grid-cols-3 gap-4">
               {[
@@ -140,7 +134,7 @@ export function Login() {
 
             <h1 className="text-2xl font-semibold tracking-tight text-fg">Sign in</h1>
             <p className="text-sm text-fg-3 mt-1">
-              Sign in to <span className="text-fg-2 font-medium">{serverHost}</span> control panel.
+              Sign in to your Horeki control panel.
             </p>
 
             {errors.auth && (
@@ -181,8 +175,7 @@ export function Login() {
                   </>
                 )}
               </Button>
-            <p className="mt-3 text-center text-[11px] text-fg-3">Use the administrator credentials configured for this panel.</p>
-          </form>
+            </form>
 
             <div className="mt-6 grid grid-cols-3 gap-2 text-[11px] text-fg-3">
               <span className="flex items-center gap-1.5 justify-center">
@@ -199,7 +192,7 @@ export function Login() {
 
           <div className="mt-4 flex items-center justify-center gap-4 text-[11px] text-fg-3">
             <span className="inline-flex items-center gap-1.5">
-              <Server className="h-3 w-3" /> Host: {serverHost}
+              <Server className="h-3 w-3" /> Horeki c-Panel
             </span>
             <span className="inline-flex items-center gap-1.5">
               <Zap className="h-3 w-3" /> Node.js 22 · Nginx
@@ -210,19 +203,19 @@ export function Login() {
 
       <Modal
         open={resetOpen}
-        onClose={() => {
-          setResetOpen(false);
-          setResetSent(false);
-        }}
+        onClose={() => setResetOpen(false)}
         title="Reset admin password"
-        description="Reset directly on your server via SSH/LXC."
+        description="Safely update only the admin password via SSH without deleting panel state."
         size="sm"
         icon={Lock}
         footer={<Button onClick={() => setResetOpen(false)}>Close</Button>}
       >
         <div className="rounded-xl border border-line bg-field p-4 text-xs text-fg-2 space-y-2">
-          <p>Reset only the administrator password; do not delete panel state:</p>
-          <code className="block rounded bg-black/40 p-2 font-mono text-fg">HOREKI_INITIAL_PASSWORD='choose-a-new-password' node /opt/horeki/app/src/server/reset-password.js</code>
+          <p>Run this command on your server to reset the admin password and clear active sessions:</p>
+          <code className="block rounded bg-black/40 p-2 font-mono text-fg break-all">
+            node /opt/horeki/app/src/server/index.js --reset-password &apos;YourNewStrongPassword&apos; &amp;&amp; systemctl restart horeki-api
+          </code>
+          <p className="text-[11px] text-fg-3">Domains, databases, mailboxes, and SFTP accounts are preserved.</p>
         </div>
       </Modal>
     </div>

@@ -16,11 +16,13 @@ import {
   Save,
   Search,
   Server,
+  Archive,
+  Shield,
   Trash2,
   Upload,
 } from "lucide-react";
 import { usePanel } from "../store";
-import { apiFetch } from "../utils/api";
+import { apiFetch, getToken } from "../utils/api";
 import { fmtDateTime } from "../data/mock";
 import { Badge, Button, Card, ConfirmModal, CopyButton, Field, IconBtn, Input, Modal, Td, Th } from "../components/ui";
 
@@ -66,9 +68,26 @@ function arrayBufferToBase64(buf: ArrayBuffer): string {
   return btoa(binary);
 }
 
+const APPROVED_ROOTS = ["/var/www", "/opt/horeki/apps"] as const;
+
+function clampApprovedPath(raw?: unknown): string {
+  if (typeof raw !== "string" || !raw.trim()) return "/var/www";
+  const parts: string[] = [];
+  for (const seg of raw.trim().split("/")) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") parts.pop();
+    else parts.push(seg);
+  }
+  const norm = "/" + parts.join("/");
+  for (const root of APPROVED_ROOTS) {
+    if (norm === root || norm.startsWith(root + "/")) return norm;
+  }
+  return "/var/www";
+}
+
 export function Files() {
   const p = usePanel();
-  const [currentDir, setCurrentDir] = useState("/var/www");
+  const [currentDir, setCurrentDir] = useState(() => clampApprovedPath(p.params.path));
   const [items, setItems] = useState<FsItem[]>([]);
   const [loading, setLoading] = useState(false);
   const [uploading, setUploading] = useState(false);
@@ -80,6 +99,8 @@ export function Files() {
   const [editing, setEditing] = useState<{ fullPath: string; name: string; content: string; original: string } | null>(null);
   const [saving, setSaving] = useState(false);
   const [del, setDel] = useState<FsItem | null>(null);
+  const [chmodItem, setChmodItem] = useState<FsItem | null>(null);
+  const [chmodMode, setChmodMode] = useState("755");
   const [ftpOpen, setFtpOpen] = useState(false);
   const [ftpUsers, setFtpUsers] = useState<FtpUser[]>([]);
   const [ftpUserInput, setFtpUserInput] = useState("");
@@ -104,8 +125,9 @@ export function Files() {
   };
 
   useEffect(() => {
-    const requested = typeof p.params.path === "string" ? p.params.path : "/var/www";
-    loadDir(requested.startsWith("/var/www") || requested.startsWith("/opt/horeki/apps") ? requested : "/var/www");
+    const target = clampApprovedPath(p.params.path);
+    loadDir(target);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [p.params.path]);
 
   const loadFtp = async () => {
@@ -121,7 +143,9 @@ export function Files() {
     if (ftpOpen) loadFtp();
   }, [ftpOpen]);
 
-  const segments = currentDir === "/" ? [] : currentDir.split("/").filter(Boolean);
+  const activeRoot = APPROVED_ROOTS.find((r) => currentDir === r || currentDir.startsWith(r + "/")) || "/var/www";
+  const relSegments = currentDir === activeRoot ? [] : currentDir.slice(activeRoot.length + 1).split("/").filter(Boolean);
+  const canGoUp = currentDir !== activeRoot;
   const s = q.trim().toLowerCase();
   const visibleItems = [...items]
     .filter((n) => !s || n.name.toLowerCase().includes(s))
@@ -155,26 +179,28 @@ export function Files() {
     try {
       for (const file of Array.from(files)) {
         if (file.size > 35 * 1024 * 1024) {
-          p.toast("File too large", `${file.name} exceeds 35MB upload limit`, "warn");
+          p.toast("File too large", `${file.name} exceeds 35 MB upload limit`, "warn");
           continue;
         }
-        const buf = await file.arrayBuffer();
-        const base64 = arrayBufferToBase64(buf);
-        await apiFetch("/api/files/upload", {
-          method: "POST",
-          body: JSON.stringify({
-            path: joinPath(currentDir, file.name),
-            base64,
-          }),
-        });
-        uploadedCount++;
+        try {
+          const buf = await file.arrayBuffer();
+          const base64 = arrayBufferToBase64(buf);
+          await apiFetch("/api/files/upload", {
+            method: "POST",
+            body: JSON.stringify({
+              path: joinPath(currentDir, file.name),
+              base64,
+            }),
+          });
+          uploadedCount++;
+        } catch (err: any) {
+          p.toast(`Upload failed (${file.name})`, err?.message || "Payload limit or server error", "bad");
+        }
       }
       if (uploadedCount > 0) {
         p.toast(`Uploaded ${uploadedCount} file${uploadedCount > 1 ? "s" : ""}`, currentDir, "ok");
         await loadDir(currentDir);
       }
-    } catch (err: any) {
-      p.toast("Upload failed", err.message || "Check connection or file size", "bad");
     } finally {
       setUploading(false);
     }
@@ -244,23 +270,31 @@ export function Files() {
     }
   };
 
-  const downloadFile = (item: FsItem) => {
+  const downloadFile = async (item: FsItem) => {
     if (item.type === "dir") {
       p.toast("Folder download", "Use tar/zip in terminal or open directory", "info");
       return;
     }
     const target = joinPath(currentDir, item.name);
-    apiFetch<{ content: string }>(`/api/files/read?path=${encodeURIComponent(target)}`)
-      .then((res) => {
-        const blob = new Blob([res.content], { type: "application/octet-stream" });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        a.href = url;
-        a.download = item.name;
-        a.click();
-        URL.revokeObjectURL(url);
-      })
-      .catch((err) => p.toast("Download error", err.message, "bad"));
+    const token = getToken();
+    try {
+      const res = await fetch(`/api/files/download?path=${encodeURIComponent(target)}`, {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.error || `Download failed (${res.status})`);
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = item.name;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (err: any) {
+      p.toast("Download error", err?.message || "Failed to download file", "bad");
+    }
   };
 
   const addFtpUser = async () => {
@@ -293,9 +327,9 @@ export function Files() {
   };
 
   const goUp = () => {
-    if (currentDir === "/") return;
-    const parent = currentDir.split("/").slice(0, -1).join("/") || "/";
-    loadDir(parent);
+    if (!canGoUp) return;
+    const parent = currentDir.split("/").slice(0, -1).join("/") || activeRoot;
+    loadDir(clampApprovedPath(parent));
   };
 
   return (
@@ -334,15 +368,26 @@ export function Files() {
 
       <Card className="anim-fade-up">
         <div className="flex flex-col gap-3 md:flex-row md:items-center px-4 pt-4 pb-3 border-b border-line">
-          <div className="flex items-center gap-1 text-sm min-w-0 overflow-x-auto">
-            <button onClick={() => loadDir("/var/www")} className="grid h-8 w-8 place-items-center rounded-lg text-fg-2 hover:text-fg hover:bg-hover" title="Go to /var/www">
-              <Home className="h-4 w-4" />
-            </button>
-            <button onClick={() => loadDir("/")} className="font-mono text-xs text-fg-3 hover:text-fg px-1">
-              /
-            </button>
-            {segments.map((seg, idx) => {
-              const full = "/" + segments.slice(0, idx + 1).join("/");
+          <div className="flex items-center gap-1.5 text-sm min-w-0 overflow-x-auto">
+            <div className="flex items-center gap-1 mr-1 shrink-0">
+              {APPROVED_ROOTS.map((r) => (
+                <button
+                  key={r}
+                  type="button"
+                  onClick={() => loadDir(r)}
+                  className={`inline-flex items-center gap-1 rounded-lg px-2 h-7 font-mono text-[11px] border transition ${
+                    activeRoot === r
+                      ? "bg-accent/15 text-accent border-accent/40"
+                      : "bg-field text-fg-3 border-line hover:text-fg"
+                  }`}
+                >
+                  <Home className="h-3 w-3" />
+                  {r}
+                </button>
+              ))}
+            </div>
+            {relSegments.map((seg, idx) => {
+              const full = `${activeRoot}/${relSegments.slice(0, idx + 1).join("/")}`;
               return (
                 <span key={full} className="flex items-center gap-1 shrink-0">
                   <ChevronRight className="h-3.5 w-3.5 text-fg-3" />
@@ -355,7 +400,7 @@ export function Files() {
           </div>
           <div className="flex items-center gap-2 md:ml-auto">
             <IconBtn icon={RefreshCw} label="Refresh" className="h-8 w-8" onClick={() => loadDir(currentDir)} />
-            {currentDir !== "/" && (
+            {canGoUp && (
               <Button size="sm" variant="ghost" icon={ArrowUp} onClick={goUp}>
                 Up
               </Button>
@@ -439,6 +484,26 @@ export function Files() {
                       ) : (
                         <IconBtn icon={Pencil} label="Rename" className="h-8 w-8" onClick={() => { setRenaming(n.name); setRenameTo(n.name); }} />
                       )}
+                      <IconBtn icon={Shield} label="Permissions (chmod)" className="h-8 w-8" onClick={() => { setChmodItem(n); setChmodMode(n.type === "dir" ? "755" : "644"); }} />
+                      <IconBtn
+                        icon={Archive}
+                        label={/\.(zip|tar\.gz|tgz)$/i.test(n.name) ? "Extract archive" : "Compress (.tar.gz)"}
+                        className="h-8 w-8"
+                        onClick={async () => {
+                          const target = joinPath(currentDir, n.name);
+                          const isArch = /\.(zip|tar\.gz|tgz)$/i.test(n.name);
+                          try {
+                            await apiFetch(isArch ? "/api/files/extract" : "/api/files/compress", {
+                              method: "POST",
+                              body: JSON.stringify({ path: target }),
+                            });
+                            p.toast(isArch ? "Archive extracted" : "Compressed", n.name, "ok");
+                            await loadDir(currentDir);
+                          } catch (err: any) {
+                            p.toast("Archive error", err.message, "bad");
+                          }
+                        }}
+                      />
                       <IconBtn icon={Download} label="Download" className="h-8 w-8" onClick={() => downloadFile(n)} />
                       <IconBtn icon={Trash2} label="Delete" className="h-8 w-8 hover:text-bad" onClick={() => setDel(n)} />
                     </div>
@@ -497,8 +562,8 @@ export function Files() {
       <Modal
         open={ftpOpen}
         onClose={() => setFtpOpen(false)}
-        title="SFTP / FTP Access Accounts"
-        description={`Create Linux SFTP users (Port 22) for ${serverIp}`}
+        title="SFTP Access Accounts"
+        description={`Create SFTP-only Linux accounts (Port 22 · internal-sftp with /usr/sbin/nologin, SSH shell disabled) for ${serverIp}`}
         icon={KeyRound}
         size="lg"
         footer={<Button onClick={() => setFtpOpen(false)}>Done</Button>}
@@ -556,6 +621,38 @@ export function Files() {
             </table>
           </div>
         </div>
+      </Modal>
+
+      <Modal
+        open={!!chmodItem}
+        onClose={() => setChmodItem(null)}
+        title={`Change permissions · ${chmodItem?.name ?? ""}`}
+        size="sm"
+        icon={Shield}
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setChmodItem(null)}>Cancel</Button>
+            <Button
+              onClick={async () => {
+                if (!chmodItem) return;
+                try {
+                  await apiFetch("/api/files/chmod", { method: "POST", body: JSON.stringify({ path: joinPath(currentDir, chmodItem.name), mode: chmodMode }) });
+                  p.toast("Permissions updated", `${chmodItem.name} -> ${chmodMode}`, "ok");
+                  setChmodItem(null);
+                  await loadDir(currentDir);
+                } catch (err: any) {
+                  p.toast("chmod failed", err.message, "bad");
+                }
+              }}
+            >
+              Apply chmod
+            </Button>
+          </>
+        }
+      >
+        <Field label="Octal Mode (e.g. 755 for folders, 644 for files)">
+          <Input value={chmodMode} onChange={(e) => setChmodMode(e.target.value.replace(/[^0-7]/g, "").slice(0, 4))} className="font-mono" />
+        </Field>
       </Modal>
 
       <ConfirmModal
