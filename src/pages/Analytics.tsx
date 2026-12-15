@@ -43,15 +43,16 @@ export function AnalyticsPage() {
     try {
       const res = await apiFetch<AnalyticsSummary>("/api/analytics/summary");
       setData(res);
-    } catch (err: any) {
-      p.toast("Analytics error", err.message, "bad");
+    } catch (err: unknown) {
+      p.toast("Analytics error", err instanceof Error ? err.message : "Failed to load analytics", "bad");
     } finally {
       setLoading(false);
     }
   };
 
   useEffect(() => {
-    void load();
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    load();
     const id = setInterval(() => void load(), 10000);
     return () => clearInterval(id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -62,8 +63,8 @@ export function AnalyticsPage() {
       await apiFetch("/api/analytics/under-attack", { method: "POST", body: JSON.stringify({ enabled }) });
       p.toast(enabled ? "Under Attack Mode ENABLED" : "Under Attack Mode disabled", enabled ? "Strict Nginx rate-limiting active" : "Normal traffic policy restored", enabled ? "warn" : "ok");
       await load();
-    } catch (err: any) {
-      p.toast("Failed to toggle Under Attack Mode", err.message, "bad");
+    } catch (err: unknown) {
+      p.toast("Failed to toggle Under Attack Mode", err instanceof Error ? err.message : "Unknown error", "bad");
     }
   };
 
@@ -73,8 +74,8 @@ export function AnalyticsPage() {
       await apiFetch("/api/analytics/purge-cache", { method: "POST" });
       p.toast("Edge & Nginx cache purged", "All cached responses cleared", "ok");
       await load();
-    } catch (err: any) {
-      p.toast("Cache purge failed", err.message, "bad");
+    } catch (err: unknown) {
+      p.toast("Cache purge failed", err instanceof Error ? err.message : "Unknown error", "bad");
     } finally {
       setPurging(false);
     }

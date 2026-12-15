@@ -7,7 +7,6 @@ import type {
   DnsRecord,
   Domain,
   EmailAccount,
-  Metrics,
   Notification,
   Provider,
   User,
@@ -20,8 +19,6 @@ export const daysAgo = (n: number) => new Date(Date.now() - n * 86400000).toISOS
 export const hoursAgo = (n: number) => new Date(Date.now() - n * 3600000).toISOString();
 export const minutesAgo = (n: number) => new Date(Date.now() - n * 60000).toISOString();
 export const daysAhead = (n: number) => new Date(Date.now() + n * 86400000).toISOString();
-const clamp = (v: number, a: number, b: number) => Math.min(b, Math.max(a, v));
-const r1 = (v: number) => Math.round(v * 10) / 10;
 
 export const fmtDate = (iso: string | Date | number) =>
   new Date(iso).toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" });

@@ -210,6 +210,12 @@ export function PanelProvider({ children }: { children: ReactNode }) {
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [aiOpen, setAiOpen] = useState(false);
 
+  /* real live server telemetry */
+  const [metrics, setMetrics] = useState<Metrics>({ cpu: [], mem: [], rx: [], tx: [], cores: [] }); // real samples only — filled by /api/stats, never seeded
+  const [liveStats, setLiveStats] = useState<LiveSystemStats | null>(null);
+  const [prefs, setPrefsState] = useState<Prefs>(defaultPrefs);
+  const [customization, setCustomizationState] = useState<PanelCustomization>(defaultCustomization);
+
   useEffect(() => {
     const onPopState = (e: PopStateEvent) => {
       const nextPage = pageFromPath(window.location.pathname);
@@ -223,7 +229,7 @@ export function PanelProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     document.title = loggedIn ? `${customization.panelName} — ${PAGE_LABELS[page]}` : `${customization.panelName} — Sign In`;
-  }, [loggedIn, page]);
+  }, [loggedIn, page, customization.panelName]);
 
   const [toasts, setToasts] = useState<Toast[]>([]);
   const toastSeq = useRef(0);
@@ -292,16 +298,11 @@ export function PanelProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
-  /* real live server telemetry */
-  const [metrics, setMetrics] = useState<Metrics>({ cpu: [], mem: [], rx: [], tx: [], cores: [] }); // real samples only — filled by /api/stats, never seeded
-  const [liveStats, setLiveStats] = useState<LiveSystemStats | null>(null);
-  const [prefs, setPrefsState] = useState<Prefs>(defaultPrefs);
-  const [customization, setCustomizationState] = useState<PanelCustomization>(defaultCustomization);
   const setCustomization = useCallback((c: PanelCustomization) => {
     setCustomizationState(c);
     document.documentElement.style.setProperty("--accent", c.accentColor);
     document.documentElement.style.setProperty("--accent-2", c.accentColor);
-  }, []);
+  }, [setCustomizationState]);
   const setPrefs = useCallback((patch: Partial<Prefs>) => setPrefsState((p) => ({ ...p, ...patch })), []);
 
   useEffect(() => {
@@ -543,14 +544,24 @@ export function PanelProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     if (!loggedIn) return;
-    void refreshDbs();
-    void refreshBackups();
-    void refreshCerts();
-    void refreshAssistants();
-    apiFetch<{ crons: CronJob[] }>("/api/crons").then((r) => setCrons(r.crons || [])).catch(() => {});
-    apiFetch<{ customization: PanelCustomization }>("/api/customization")
-      .then((r) => { if (r.customization) setCustomization(r.customization); })
-      .catch(() => {});
+    let active = true;
+    const init = async () => {
+      if (!active) return;
+      await refreshDbs();
+      if (!active) return;
+      await refreshBackups();
+      if (!active) return;
+      await refreshCerts();
+      if (!active) return;
+      await refreshAssistants();
+      if (!active) return;
+      apiFetch<{ crons: CronJob[] }>("/api/crons").then((r) => setCrons(r.crons || [])).catch(() => {});
+      apiFetch<{ customization: PanelCustomization }>("/api/customization")
+        .then((r) => { if (r.customization && active) setCustomization(r.customization); })
+        .catch(() => {});
+    };
+    init();
+    return () => { active = false; };
   }, [loggedIn, refreshDbs, refreshBackups, refreshCerts, refreshAssistants, setCustomization]);
 
   const value = useMemo<PanelValue>(

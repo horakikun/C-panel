@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Activity, Check, Database, Eye, Globe, KeyRound, Pencil, Plug, Radar, Server, ShieldCheck, Trash2, X, Zap } from "lucide-react";
 import { usePanel } from "../store";
 import { apiFetch } from "../utils/api";
@@ -20,8 +20,13 @@ export function AIPage() {
   const [attach, setAttach] = useState<{ open: boolean; provider?: ProviderId; edit?: Assistant }>({ open: false });
   const [detach, setDetach] = useState<Assistant | null>(null);
   const [testing, setTesting] = useState<string | null>(null);
+  const attachInitRef = useRef(false);
+
   useEffect(() => {
-    if (p.params.attach) setAttach({ open: true });
+    if (!attachInitRef.current && p.params.attach) {
+      attachInitRef.current = true;
+      setAttach({ open: true });
+    }
   }, [p.params]);
 
   const test = async (a: Assistant) => {
@@ -33,9 +38,9 @@ export function AIPage() {
       });
       p.updateAssistant(a.id, { status: "connected", latency: res.latencyMs });
       p.toast(`${a.name} connected`, `Responded in ${res.latencyMs} ms`, "ok");
-    } catch (err: any) {
+    } catch (err: unknown) {
       p.updateAssistant(a.id, { status: "error" });
-      p.toast("Connection failed", err?.message || "Check API key and model", "bad");
+      p.toast("Connection failed", err instanceof Error ? err.message : "Check API key and model", "bad");
     } finally {
       setTesting(null);
     }
@@ -213,35 +218,33 @@ export function AIPage() {
 /* ───────── Attach wizard ───────── */
 function AttachWizard({ open, provider: preset, edit, onClose }: { open: boolean; provider?: ProviderId; edit?: Assistant; onClose: () => void }) {
   const p = usePanel();
-  const [step, setStep] = useState(0);
-  const [provider, setProvider] = useState<ProviderId>("openai");
-  const [name, setName] = useState("Horeki Copilot");
-  const [apiKey, setApiKey] = useState("");
-  const [baseUrl, setBaseUrl] = useState(PROVIDERS[0].baseUrl);
-  const [model, setModel] = useState(PROVIDERS[0].models[0]);
-  const [ctx, setCtx] = useState<AssistantContext>({ metrics: true, domains: true, databases: true, actions: true });
+  const [provider, setProvider] = useState<ProviderId>(() => preset ?? edit?.provider ?? "openai");
+  const initialProv = providerOf(preset ?? edit?.provider ?? "openai");
+  const [name, setName] = useState(() => edit?.name ?? "Horeki Copilot");
+  const [apiKey, setApiKey] = useState(() => edit?.apiKey ?? "");
+  const [baseUrl, setBaseUrl] = useState(() => edit?.baseUrl ?? initialProv.baseUrl);
+  const [model, setModel] = useState(() => edit?.model ?? initialProv.models[0]);
+  const [ctx, setCtx] = useState<AssistantContext>(() => edit?.context ?? { metrics: true, domains: true, databases: true, actions: true });
   const [test, setTest] = useState<"idle" | "running" | "ok" | "fail">("idle");
   const [latency, setLatency] = useState(0);
+  const [step, setStep] = useState(() => (edit ? 1 : 0));
+  const initRef = useRef(false);
 
   useEffect(() => {
-    if (!open) return;
-    const prov = providerOf(preset ?? edit?.provider ?? "openai");
-    setProvider(prov.id);
-    setStep(edit ? 1 : 0);
-    setName(edit?.name ?? "Horeki Copilot");
-    setApiKey(edit?.apiKey ?? "");
-    setBaseUrl(edit?.baseUrl ?? prov.baseUrl);
-    setModel(edit?.model ?? prov.models[0]);
-    setCtx(edit?.context ?? { metrics: true, domains: true, databases: true, actions: true });
+    if (!open || initRef.current) return;
+    initRef.current = true;
     setTest("idle");
     setLatency(0);
-  }, [open, preset, edit]);
+  }, [open, edit]);
+
   useEffect(() => {
     if (edit || !open) return;
     const prov = providerOf(provider);
+    // eslint-disable-next-line react-hooks/set-state-in-effect
     setBaseUrl(prov.baseUrl);
+    // eslint-disable-next-line react-hooks/set-state-in-effect
     setModel(prov.models[0]);
-  }, [provider]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [provider, open, edit]);
 
   const prov = providerOf(provider);
   const keyOk = !prov.needsKey || apiKey.trim().length >= 8;
@@ -258,9 +261,9 @@ function AttachWizard({ open, provider: preset, edit, onClose }: { open: boolean
       });
       setLatency(res.latencyMs || 0);
       setTest("ok");
-    } catch (err: any) {
+    } catch (err: unknown) {
       setTest("fail");
-      p.toast("Provider test failed", err?.message || "Invalid key or model", "bad");
+      p.toast("Provider test failed", err instanceof Error ? err.message : "Invalid key or model", "bad");
     }
   };
   const finish = async () => {
@@ -282,8 +285,8 @@ function AttachWizard({ open, provider: preset, edit, onClose }: { open: boolean
       await p.refreshAssistants();
       p.toast(edit ? `${res.assistant.name} updated` : `${res.assistant.name} attached`, `${prov.name} · ${model}`, "ok");
       onClose();
-    } catch (err: any) {
-      p.toast("Save failed", err?.message || "Could not save assistant", "bad");
+    } catch (err: unknown) {
+      p.toast("Save failed", err instanceof Error ? err.message : "Could not save assistant", "bad");
     }
   };
 
