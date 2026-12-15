@@ -1,4 +1,4 @@
-import { Component, type ReactNode } from "react";
+import { Component, useEffect, type ReactNode } from "react";
 import { PanelProvider, usePanel } from "./store";
 import { Login } from "./pages/Login";
 import { Shell } from "./pages/Shell";
@@ -8,7 +8,10 @@ import { SSL } from "./pages/SSL";
 import { Databases } from "./pages/Databases";
 import { AIPage } from "./pages/AI";
 import { Files } from "./pages/Files";
-import { DeployPage } from "./pages/Deploy";
+import { ProjectsPage } from "./pages/Projects";
+import { AnalyticsPage } from "./pages/Analytics";
+import { SecurityPage } from "./pages/Security";
+import { CustomizePage } from "./pages/Customize";
 import { BackupsPage, CronPage, EmailPage, SettingsPage, SoftwarePage } from "./pages/Extras";
 import { LogsPage } from "./pages/Monitoring";
 import { CloudflarePage } from "./pages/Cloudflare";
@@ -17,10 +20,24 @@ import { AppsPage } from "./pages/Apps";
 import { AIChatDrawer } from "./components/ai";
 import { Button, Logo, ToneIcon } from "./components/ui";
 
+function reportCrash(source: string, message: string, stack?: string) {
+  try {
+    fetch("/api/diagnostics/report", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ source, message, stack: stack || "", page: window.location.pathname }),
+      keepalive: true,
+    }).catch(() => {});
+  } catch { /* ignore */ }
+}
+
 class ErrorBoundary extends Component<{ children: ReactNode; full?: boolean }, { error: Error | null }> {
   state = { error: null as Error | null };
   static getDerivedStateFromError(error: Error) {
     return { error };
+  }
+  componentDidCatch(error: Error) {
+    reportCrash("frontend:ErrorBoundary", error.message, error.stack);
   }
   render() {
     if (this.state.error) {
@@ -30,6 +47,7 @@ class ErrorBoundary extends Component<{ children: ReactNode; full?: boolean }, {
             <Logo size={40} className="mx-auto" />
             <h1 className="mt-4 text-lg font-semibold text-fg">Something went wrong</h1>
             <p className="text-sm text-fg-3 mt-2 break-words">{this.state.error.message}</p>
+            <p className="text-xs text-fg-3 mt-1">Crash report automatically logged to Security & Diagnostics.</p>
             <Button
               className="mt-5"
               onClick={() => {
@@ -73,11 +91,28 @@ function Toasts() {
 
 function Root() {
   const p = usePanel();
+  useEffect(() => {
+    const onErr = (e: ErrorEvent) => reportCrash("frontend:window.onerror", e.message, e.error?.stack);
+    const onRej = (e: PromiseRejectionEvent) => reportCrash("frontend:unhandledrejection", String(e.reason));
+    window.addEventListener("error", onErr);
+    window.addEventListener("unhandledrejection", onRej);
+    return () => {
+      window.removeEventListener("error", onErr);
+      window.removeEventListener("unhandledrejection", onRej);
+    };
+  }, []);
+
   if (!p.loggedIn) return <Login />;
   let page: ReactNode;
   switch (p.page) {
     case "domains":
       page = <Domains />;
+      break;
+    case "projects":
+      page = <ProjectsPage />;
+      break;
+    case "analytics":
+      page = <AnalyticsPage />;
       break;
     case "databases":
       page = <Databases />;
@@ -97,6 +132,9 @@ function Root() {
     case "backups":
       page = <BackupsPage />;
       break;
+    case "security":
+      page = <SecurityPage />;
+      break;
     case "software":
       page = <SoftwarePage />;
       break;
@@ -112,11 +150,11 @@ function Root() {
     case "cloudflare":
       page = <CloudflarePage />;
       break;
+    case "customize":
+      page = <CustomizePage />;
+      break;
     case "settings":
       page = <SettingsPage />;
-      break;
-    case "deploy":
-      page = <DeployPage />;
       break;
     case "apps":
       page = <AppsPage />;

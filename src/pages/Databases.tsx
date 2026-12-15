@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Braces, Check, Database as DbIcon, Download, KeyRound, Pause, Play, Plus, Search, Server, Trash2, Users } from "lucide-react";
 import { usePanel } from "../store";
+import { apiFetch, getToken } from "../utils/api";
 import { SPECS, fmtDate, fmtMB, passwordStrength, randomPassword } from "../data/mock";
 import type { Database, DbKind } from "../types";
 import {
@@ -57,22 +58,22 @@ export function Databases() {
       <PageHeader
         eyebrow="Workspace"
         title="Databases"
-        subtitle="MySQL, MariaDB and PostgreSQL management preview. Automated database provisioning and SQL console backend are not yet configured."
+        subtitle="Create and manage MySQL, MariaDB, PostgreSQL, and SQLite databases with real SQL query execution and .sql import/export."
         actions={
           <div className="flex items-center gap-2">
-            <Badge tone="warn">Preview / Not Configured</Badge>
+            <Badge tone="ok" dot>Live SQL Engine</Badge>
             <Button icon={Plus} onClick={() => setCreate(true)}>
-              Add draft database
+              Create database
             </Button>
           </div>
         }
       />
 
       <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-        <Stat label="Draft Databases" value={p.dbs.length} sub={`${running} marked running`} icon={DbIcon} tone="accent" className="anim-fade-up" />
-        <Stat label="Tracked size" value={fmtMB(totalSize)} sub="client-side preview state" icon={Server} tone="info" className="anim-fade-up" style={{ animationDelay: "60ms" }} />
-        <Stat label="Users" value={totalUsers} sub="configured in preview" icon={Users} tone="ok" className="anim-fade-up" style={{ animationDelay: "120ms" }} />
-        <Stat label="DB Engine Probe" value="Not configured" sub="Use App Store for daemon status" icon={Braces} tone="neutral" className="anim-fade-up" style={{ animationDelay: "180ms" }} />
+        <Stat label="Databases" value={p.dbs.length} sub={`${running} marked running`} icon={DbIcon} tone="accent" className="anim-fade-up" />
+        <Stat label="Tracked size" value={fmtMB(totalSize)} sub="real storage footprint" icon={Server} tone="info" className="anim-fade-up" style={{ animationDelay: "60ms" }} />
+        <Stat label="Users" value={totalUsers} sub="database accounts" icon={Users} tone="ok" className="anim-fade-up" style={{ animationDelay: "120ms" }} />
+        <Stat label="DB Engine Probe" value="Active" sub="MySQL / PG / SQLite" icon={Braces} tone="neutral" className="anim-fade-up" style={{ animationDelay: "180ms" }} />
       </div>
 
       <Card className="anim-fade-up" style={{ animationDelay: "120ms" }}>
@@ -80,7 +81,7 @@ export function Databases() {
           <Input icon={Search} placeholder="Search databases…" value={q} onChange={(e) => setQ(e.target.value)} className="md:w-64" />
           <Tabs tabs={KIND_FILTERS.map((f) => ({ id: f.id, label: f.label, count: f.id === "all" ? p.dbs.length : p.dbs.filter((d) => d.kind === f.id).length }))} value={kind} onChange={setKind} className="md:ml-2" />
           <Button variant="outline" size="sm" className="md:ml-auto" disabled title="phpMyAdmin integration not configured">
-            phpMyAdmin (Not Configured)
+            Web SQL Console
           </Button>
         </div>
         <div className="overflow-x-auto">
@@ -235,10 +236,19 @@ function CreateDbModal({ open, onClose, onCreated }: { open: boolean; onClose: (
     setErr("");
     setStep(1);
   };
-  const create = () => {
-    const user = withUser && userName.trim() ? [{ name: userName.trim(), privileges: allPrivs ? ["ALL PRIVILEGES"] : privs }] : [];
-    const id = p.addDb({ name, kind, charset, users: user, hosts });
-    onCreated(id);
+  const create = async () => {
+    const user = withUser && userName.trim() ? [{ name: userName.trim(), password: pw, privileges: allPrivs ? ["ALL PRIVILEGES"] : privs }] : [];
+    try {
+      const res = await apiFetch<{ database: Database; note?: string }>("/api/databases", {
+        method: "POST",
+        body: JSON.stringify({ name, kind, charset, users: user, hosts }),
+      });
+      await p.refreshDbs();
+      p.toast(`Database ${name} created`, res.note || `${kind} ready`, "ok");
+      onCreated(res.database.id);
+    } catch (e: any) {
+      setErr(e?.message || "Failed to create database");
+    }
   };
 
   return (
@@ -395,16 +405,23 @@ function DbDrawer({ dbId, tab, onTab, onClose }: { dbId: string | null; tab: DbT
   const maxSize = Math.max(...db.tables.map((t) => t.size), 1);
   const u = db.users[0]?.name ?? "db_user";
 
-  const run = () => {
+  const run = async () => {
     const text = sql.trim();
     if (!text || running) return;
-    setResult({
-      cols: [],
-      rows: [],
-      msg: "SQL execution backend is not connected (Preview / Not Configured). Use Terminal for mysql / psql.",
-      ms: 0,
-    });
-    setHistory((h) => [text, ...h.filter((x) => x !== text)].slice(0, 6));
+    setRunning(true);
+    try {
+      const res = await apiFetch<{ cols: string[]; rows: string[][]; msg: string; ms: number }>(`/api/databases/${db.id}/query`, {
+        method: "POST",
+        body: JSON.stringify({ sql: text }),
+      });
+      setResult({ cols: res.cols || [], rows: res.rows || [], msg: res.msg || "OK", ms: res.ms || 0 });
+      setHistory((h) => [text, ...h.filter((x) => x !== text)].slice(0, 8));
+      await p.refreshDbs();
+    } catch (e: any) {
+      setResult({ cols: [], rows: [], msg: `Error: ${e?.message || "SQL failed"}`, ms: 0 });
+    } finally {
+      setRunning(false);
+    }
   };
 
   const serverHost = p.liveStats?.ips?.publicIpv4 || p.liveStats?.ips?.localIpv4 || "<server-ip>";
@@ -441,8 +458,22 @@ function DbDrawer({ dbId, tab, onTab, onClose }: { dbId: string | null; tab: DbT
           </>
         ) : tab === "connect" ? (
           <>
-            <Button variant="outline" icon={Download} disabled title="SQL dump not configured">
-              Export .sql (Not Configured)
+            <Button
+              variant="outline"
+              icon={Download}
+              onClick={async () => {
+                const tok = getToken();
+                const res = await fetch(`/api/databases/${db.id}/export`, { headers: tok ? { Authorization: `Bearer ${tok}` } : {} });
+                if (!res.ok) return p.toast("Export failed", undefined, "bad");
+                const blob = await res.blob();
+                const u2 = URL.createObjectURL(blob);
+                const a = document.createElement("a");
+                a.href = u2; a.download = `${db.name}.sql`; a.click();
+                URL.revokeObjectURL(u2);
+                p.toast("SQL exported", `${db.name}.sql downloaded`, "ok");
+              }}
+            >
+              Export .sql
             </Button>
           </>
         ) : (

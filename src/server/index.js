@@ -7,6 +7,13 @@ import { execFileSync, execSync, spawn, spawnSync } from 'node:child_process';
 import { collectMetrics, collectProcesses, collectServices, getLogSources, readLogs } from './monitoring.js';
 import { sanitizeToken, validateToken, cfFetch } from './lib/cloudflare.js';
 import { detectDropCaches, dropPageCaches } from './lib/dropCaches.js';
+import { registerAiRoutes } from './routes/ai.js';
+import { registerDatabaseRoutes } from './routes/databases.js';
+import { registerBackupRoutes } from './routes/backups.js';
+import { registerProjectRoutes } from './routes/projects.js';
+import { registerAnalyticsRoutes } from './routes/analytics.js';
+import { registerCoreOpsRoutes } from './routes/coreOps.js';
+
 
 const PORT = Number(process.env.HOREKI_API_PORT || 8091);
 const DATA_DIR = process.env.HOREKI_DATA_DIR || '/opt/horeki/data';
@@ -89,6 +96,12 @@ function loadState() {
   if (!parsed.backups) parsed.backups = [];
   if (!parsed.ftpUsers) parsed.ftpUsers = [];
   if (!parsed.cloudflare) parsed.cloudflare = { token: '', tunnels: [] };
+  if (!parsed.assistants) parsed.assistants = [];
+  if (!parsed.projects) parsed.projects = [];
+  if (!parsed.crons) parsed.crons = [];
+  if (!parsed.certs) parsed.certs = [];
+  if (!parsed.crashes) parsed.crashes = [];
+  if (!parsed.analyticsEvents) parsed.analyticsEvents = [];
   return parsed;
 }
 
@@ -173,7 +186,7 @@ app.use((req, res, next) => {
     }
     res.setHeader('Access-Control-Allow-Origin', origin);
     res.setHeader('Vary', 'Origin');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
   }
   if (req.method === 'OPTIONS') return res.status(204).end();
@@ -2525,6 +2538,34 @@ app.delete('/api/cloudflare/tunnels/:id', requireAuth, (req, res) => {
   saveState(state);
   res.json({ ok: true });
 });
+
+
+// --- Production Modular Routes (AI, Databases, Backups, Projects/Bots, Analytics, Core Ops) ---
+registerAiRoutes(app, { requireAuth, loadState, saveState, collectMetrics });
+registerDatabaseRoutes(app, { requireAuth, loadState, saveState, DATA_DIR });
+registerBackupRoutes(app, { requireAuth, loadState, saveState, DATA_DIR });
+registerProjectRoutes(app, { requireAuth, requireStreamAuth, loadState, saveState });
+registerAnalyticsRoutes(app, { requireAuth, loadState, saveState });
+registerCoreOpsRoutes(app, { requireAuth, loadState, saveState, resolveSafePath });
+
+function recordBackendCrash(source, err) {
+  try {
+    const state = loadState();
+    if (!Array.isArray(state.crashes)) state.crashes = [];
+    state.crashes.unshift({
+      id: crypto.randomUUID(),
+      source,
+      message: String(err?.message || err || 'Backend exception').slice(0, 400),
+      stack: String(err?.stack || '').slice(0, 2000),
+      page: 'backend',
+      time: new Date().toISOString(),
+    });
+    state.crashes = state.crashes.slice(0, 100);
+    saveState(state);
+  } catch { /* ignore */ }
+}
+process.on('uncaughtException', (err) => { console.error('[Crash]', err); recordBackendCrash('backend:uncaughtException', err); });
+process.on('unhandledRejection', (err) => { console.error('[Rejection]', err); recordBackendCrash('backend:unhandledRejection', err); });
 
 // Clean JSON error handler (prevents Express HTML error pages / stack traces on 413/400/500)
 app.use((err, _req, res, _next) => {

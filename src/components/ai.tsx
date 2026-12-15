@@ -4,6 +4,7 @@ import { usePanel, type PanelValue } from "../store";
 import type { Assistant, ProviderId } from "../types";
 import { fmtMB, nowIso, uid } from "../data/mock";
 import { cn } from "../utils/cn";
+import { apiFetch } from "../utils/api";
 import { Badge, Button, CodeBlock, Drawer, IconBtn, Select } from "../components/ui";
 import { ProviderMark, providerOf } from "../components/provider";
 
@@ -351,19 +352,44 @@ export function ChatPanel({ className }: { className?: string }) {
     setTyping(false);
   }, [aid]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const send = (text: string) => {
+  const send = async (text: string) => {
     const t = text.trim();
     if (!t || typing || !assistant) return;
     const a = assistant;
-    setMsgs((m) => [...m, { id: uid(), role: "user", text: t }]);
+    const nextMsgs: Msg[] = [...msgs, { id: uid(), role: "user", text: t }];
+    setMsgs(nextMsgs);
     setInput("");
     setTyping(true);
-    timer.current = window.setTimeout(() => {
-      const reply = buildReply(t, p, a);
-      setMsgs((m) => [...m, { id: uid(), role: "assistant", text: reply.text, actions: reply.actions }]);
+    try {
+      const res = await apiFetch<{ reply: string; latencyMs?: number; requests?: number }>("/api/ai/chat", {
+        method: "POST",
+        body: JSON.stringify({
+          assistantId: a.id,
+          messages: nextMsgs.map((m) => ({ role: m.role, content: m.text })),
+        }),
+      });
+      setMsgs((m) => [...m, { id: uid(), role: "assistant", text: res.reply }]);
+      p.updateAssistant(a.id, {
+        requests: res.requests ?? a.requests + 1,
+        latency: res.latencyMs ?? a.latency,
+        lastUsed: nowIso(),
+        status: "connected",
+      });
+    } catch (err: any) {
+      const msg = err?.message || "AI provider request failed";
+      setMsgs((m) => [
+        ...m,
+        {
+          id: uid(),
+          role: "assistant",
+          text: `**Provider Error:** ${msg}\n\nVerify your API key, model name, and base URL in **AI Assistants**.`,
+          actions: [{ label: "Open AI Settings", run: () => p.navigate("ai") }],
+        },
+      ]);
+      p.updateAssistant(a.id, { status: "error" });
+    } finally {
       setTyping(false);
-      p.updateAssistant(a.id, { requests: a.requests + 1, lastUsed: nowIso() });
-    }, 700 + Math.min(900, t.length * 5));
+    }
   };
   const sendRef = useRef(send);
   sendRef.current = send;
@@ -500,7 +526,7 @@ export function ChatPanel({ className }: { className?: string }) {
             </Button>
           </div>
         </div>
-        <p className="mt-2 text-[10px] text-fg-3 text-center">Local preview mode — outbound API proxy for {prov.name} is not yet configured.</p>
+        <p className="mt-2 text-[10px] text-fg-3 text-center">Connected via live server-side proxy · {prov.name} ({assistant.model})</p>
       </div>
     </div>
   );

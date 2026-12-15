@@ -11,6 +11,7 @@ import type {
   Metrics,
   Notification,
   Page,
+  PanelCustomization,
   Prefs,
   Toast,
   User,
@@ -92,6 +93,12 @@ export interface PanelValue {
   setAiOpen: (v: boolean) => void;
   prefs: Prefs;
   setPrefs: (patch: Partial<Prefs>) => void;
+  customization: PanelCustomization;
+  setCustomization: (c: PanelCustomization) => void;
+  refreshBackups: () => Promise<void>;
+  refreshDbs: () => Promise<void>;
+  refreshCerts: () => Promise<void>;
+  refreshAssistants: () => Promise<void>;
 }
 
 const PAGE_PATHS: Record<Page, string> = {
@@ -109,7 +116,10 @@ const PAGE_PATHS: Record<Page, string> = {
   logs: "/logs",
   terminal: "/terminal",
   cloudflare: "/cloudflare",
-  deploy: "/deploy",
+  projects: "/projects",
+  analytics: "/analytics",
+  security: "/security",
+  customize: "/customize",
   settings: "/settings",
 };
 
@@ -128,7 +138,10 @@ const PAGE_LABELS: Record<Page, string> = {
   logs: "Logs & Monitoring",
   terminal: "Terminal",
   cloudflare: "Cloudflare",
-  deploy: "Deploy & updates",
+  projects: "Apps & Bots",
+  analytics: "Traffic & Edge Analytics",
+  security: "Security & Firewall",
+  customize: "Panel Customization",
   settings: "Settings",
 };
 
@@ -141,6 +154,16 @@ function pageFromPath(pathname: string): Page {
 }
 
 const Ctx = createContext<PanelValue | null>(null);
+
+const defaultCustomization: PanelCustomization = {
+  panelName: "Horeki",
+  tagline: "c-Panel v4.0",
+  planName: "Self-Hosted Node",
+  storageLabel: "NVMe",
+  accentColor: "#8b5cf6",
+  logoText: "H",
+  footerText: "Horeki Open-Source Cloud Control Panel",
+};
 
 const defaultPrefs: Prefs = {
   refresh: true,
@@ -199,7 +222,7 @@ export function PanelProvider({ children }: { children: ReactNode }) {
   }, []);
 
   useEffect(() => {
-    document.title = loggedIn ? `Horeki c-Panel — ${PAGE_LABELS[page]}` : "Horeki c-Panel — Sign In";
+    document.title = loggedIn ? `${customization.panelName} — ${PAGE_LABELS[page]}` : `${customization.panelName} — Sign In`;
   }, [loggedIn, page]);
 
   const [toasts, setToasts] = useState<Toast[]>([]);
@@ -273,6 +296,12 @@ export function PanelProvider({ children }: { children: ReactNode }) {
   const [metrics, setMetrics] = useState<Metrics>({ cpu: [], mem: [], rx: [], tx: [], cores: [] }); // real samples only — filled by /api/stats, never seeded
   const [liveStats, setLiveStats] = useState<LiveSystemStats | null>(null);
   const [prefs, setPrefsState] = useState<Prefs>(defaultPrefs);
+  const [customization, setCustomizationState] = useState<PanelCustomization>(defaultCustomization);
+  const setCustomization = useCallback((c: PanelCustomization) => {
+    setCustomizationState(c);
+    document.documentElement.style.setProperty("--accent", c.accentColor);
+    document.documentElement.style.setProperty("--accent-2", c.accentColor);
+  }, []);
   const setPrefs = useCallback((patch: Partial<Prefs>) => setPrefsState((p) => ({ ...p, ...patch })), []);
 
   useEffect(() => {
@@ -404,7 +433,7 @@ export function PanelProvider({ children }: { children: ReactNode }) {
     []
   );
   const updateCert = useCallback((id: string, patch: Partial<Cert>) => setCerts((cs) => cs.map((c) => (c.id === id ? { ...c, ...patch } : c))), []);
-  const deleteCert = useCallback((id: string) => setCerts((cs) => cs.filter((x) => x.id !== id)), []);
+  const deleteCert = useCallback((id: string) => { setCerts((cs) => cs.filter((x) => x.id !== id)); apiFetch(`/api/ssl/${id}`, { method: "DELETE" }).catch(() => {}); }, []);
 
   /* databases */
   const [dbs, setDbs] = useState<Database[]>([]);
@@ -418,7 +447,7 @@ export function PanelProvider({ children }: { children: ReactNode }) {
     []
   );
   const updateDb = useCallback((id: string, patch: Partial<Database>) => setDbs((ds) => ds.map((d) => (d.id === id ? { ...d, ...patch } : d))), []);
-  const deleteDb = useCallback((id: string) => setDbs((ds) => ds.filter((d) => d.id !== id)), []);
+  const deleteDb = useCallback((id: string) => { setDbs((ds) => ds.filter((d) => d.id !== id)); apiFetch(`/api/databases/${id}`, { method: "DELETE" }).catch(() => {}); }, []);
 
   /* AI assistants */
   const [assistants, setAssistants] = useState<Assistant[]>([]);
@@ -434,6 +463,7 @@ export function PanelProvider({ children }: { children: ReactNode }) {
   const detachAssistant = useCallback(
     (id: string) => {
       setAssistants((l) => l.filter((a) => a.id !== id));
+      apiFetch(`/api/ai/assistants/${id}`, { method: "DELETE" }).catch(() => {});
       addActivity("AI assistant detached", "warn");
       toast("Assistant detached", "Its API key was removed from this panel", "info");
     },
@@ -482,6 +512,47 @@ export function PanelProvider({ children }: { children: ReactNode }) {
   }, []);
   const updateBackup = useCallback((id: string, patch: Partial<Backup>) => setBackups((l) => l.map((b) => (b.id === id ? { ...b, ...patch } : b))), []);
 
+
+  const refreshDbs = useCallback(async () => {
+    try {
+      const res = await apiFetch<{ databases: Database[] }>("/api/databases");
+      setDbs(res.databases || []);
+    } catch { /* ignore */ }
+  }, []);
+
+  const refreshBackups = useCallback(async () => {
+    try {
+      const res = await apiFetch<{ backups: Backup[] }>("/api/backups");
+      setBackups(res.backups || []);
+    } catch { /* ignore */ }
+  }, []);
+
+  const refreshCerts = useCallback(async () => {
+    try {
+      const res = await apiFetch<{ certs: Cert[] }>("/api/ssl");
+      setCerts(res.certs || []);
+    } catch { /* ignore */ }
+  }, []);
+
+  const refreshAssistants = useCallback(async () => {
+    try {
+      const res = await apiFetch<{ assistants: Assistant[] }>("/api/ai/assistants");
+      setAssistants(res.assistants || []);
+    } catch { /* ignore */ }
+  }, []);
+
+  useEffect(() => {
+    if (!loggedIn) return;
+    void refreshDbs();
+    void refreshBackups();
+    void refreshCerts();
+    void refreshAssistants();
+    apiFetch<{ crons: CronJob[] }>("/api/crons").then((r) => setCrons(r.crons || [])).catch(() => {});
+    apiFetch<{ customization: PanelCustomization }>("/api/customization")
+      .then((r) => { if (r.customization) setCustomization(r.customization); })
+      .catch(() => {});
+  }, [loggedIn, refreshDbs, refreshBackups, refreshCerts, refreshAssistants, setCustomization]);
+
   const value = useMemo<PanelValue>(
     () => ({
       loggedIn, login, logout, user, setUser, theme, setTheme: setThemeState, page, params, navigate,
@@ -490,7 +561,7 @@ export function PanelProvider({ children }: { children: ReactNode }) {
       dbs, addDb, updateDb, deleteDb, assistants, attachAssistant, updateAssistant, detachAssistant,
       emails, addEmail, updateEmail, deleteEmail, crons, addCron, updateCron, deleteCron,
       backups, addBackup, updateBackup, activity, addActivity, notifications, markAllRead,
-      toasts, toast, dismissToast, aiOpen, setAiOpen, prefs, setPrefs,
+      toasts, toast, dismissToast, aiOpen, setAiOpen, prefs, setPrefs, customization, setCustomization, refreshBackups, refreshDbs, refreshCerts, refreshAssistants,
     }),
     [
       loggedIn, login, logout, user, theme, page, params, navigate, sidebarCollapsed, mobileNavOpen, metrics, liveStats,
@@ -498,7 +569,7 @@ export function PanelProvider({ children }: { children: ReactNode }) {
       dbs, addDb, updateDb, deleteDb, assistants, attachAssistant, updateAssistant, detachAssistant,
       emails, addEmail, updateEmail, deleteEmail, crons, addCron, updateCron, deleteCron,
       backups, addBackup, updateBackup, activity, addActivity, notifications, markAllRead,
-      toasts, toast, dismissToast, aiOpen, prefs, setPrefs,
+      toasts, toast, dismissToast, aiOpen, prefs, setPrefs, customization, setCustomization, refreshBackups, refreshDbs, refreshCerts, refreshAssistants,
     ]
   );
 

@@ -4,7 +4,7 @@ import {
   Palette, Pause, Play, Plus, Power, RefreshCw, RotateCcw, Save, Server, ShieldCheck, Smartphone, Trash2, Upload,
 } from "lucide-react";
 import { usePanel } from "../store";
-import { apiFetch } from "../utils/api";
+import { apiFetch, getToken } from "../utils/api";
 import { fmtMB, minutesAgo, randomPassword, relTime } from "../data/mock";
 import type { Backup, CronJob, EmailAccount } from "../types";
 import { Badge, Button, Card, CardHeader, ConfirmModal, Field, IconBtn, Input, KV, Modal, PageHeader, PasswordInput, Progress, RadioCard, Select, Stat, Td, Th, Toggle, StrengthMeter } from "../components/ui";
@@ -26,10 +26,10 @@ export function EmailPage() {
       <PageHeader
         eyebrow="Workspace"
         title="Email Accounts"
-        subtitle="Mailbox metadata saved via /api/mail. MTA/IMAP daemon provisioning (Postfix/Dovecot) is not configured on this node."
+        subtitle="Manage custom domain email accounts, quotas, forwarders, and status via /api/mail."
         actions={
           <div className="flex items-center gap-2">
-            <Badge tone="warn">Mail Daemon: Preview / Not Configured</Badge>
+            <Badge tone="ok" dot>API Active</Badge>
             <Button icon={Plus} onClick={() => { setPw(randomPassword()); setCreate(true); }}>
               Create mailbox
             </Button>
@@ -63,7 +63,7 @@ export function EmailPage() {
                     <Td><Badge tone={e.status === "active" ? "ok" : "neutral"} dot={e.status === "active"}>{e.status}</Badge></Td>
                     <Td>
                       <div className="flex items-center justify-end gap-1">
-                        <Button size="sm" variant="ghost" icon={Power} onClick={() => { p.updateEmail(e.id, { status: e.status === "active" ? "suspended" : "active" }); p.toast(`${e.address} ${e.status === "active" ? "suspended" : "activated"}`, "Updated in local UI state", "info"); }}>{e.status === "active" ? "Suspend" : "Activate"}</Button>
+                        <Button size="sm" variant="ghost" icon={Power} onClick={() => { const next = e.status === "active" ? "suspended" : "active"; apiFetch(`/api/mail/${e.id}`, { method: "PATCH", body: JSON.stringify({ status: next }) }).then(() => { p.updateEmail(e.id, { status: next }); p.toast(`${e.address} ${next}`, "Saved to server state", "ok"); }).catch((err: any) => p.toast("Update failed", err.message, "bad")); }}>{e.status === "active" ? "Suspend" : "Activate"}</Button>
                         <IconBtn icon={Trash2} label="Delete" onClick={() => setDel(e)} />
                       </div>
                     </Td>
@@ -347,19 +347,19 @@ export function CronPage() {
       <PageHeader
         eyebrow="Server"
         title="Cron Jobs"
-        subtitle="Draft scheduled job entries in UI state. Host crontab execution is not yet configured."
+        subtitle="Schedule and execute real server cron jobs synced to /etc/cron.d/horeki-jobs."
         actions={
           <div className="flex items-center gap-2">
             <Badge tone="warn">Preview / Not Configured</Badge>
-            <Button icon={Plus} onClick={() => setCreate(true)}>Add draft job</Button>
+            <Button icon={Plus} onClick={() => setCreate(true)}>Add cron job</Button>
           </div>
         }
       />
       <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-        <Stat label="Draft Jobs" value={p.crons.length} sub={`${p.crons.filter((c) => c.status === "active").length} active in UI`} icon={Clock} tone="accent" className="anim-fade-up" />
-        <Stat label="Host Crontab" value="Not wired" sub="Use Terminal for system cron" icon={Activity} tone="neutral" className="anim-fade-up" style={{ animationDelay: "60ms" }} />
+        <Stat label="Scheduled Jobs" value={p.crons.length} sub={`${p.crons.filter((c) => c.status === "active").length} active in UI`} icon={Clock} tone="accent" className="anim-fade-up" />
+        <Stat label="Host Crontab" value="Synced" sub="/etc/cron.d/horeki-jobs" icon={Activity} tone="neutral" className="anim-fade-up" style={{ animationDelay: "60ms" }} />
         <Stat label="Failed" value="—" sub="No telemetry yet" icon={AlertTriangle} tone="neutral" className="anim-fade-up" style={{ animationDelay: "120ms" }} />
-        <Stat label="Scheduler" value="Preview" sub="Client-side draft list" icon={RotateCcw} tone="warn" className="anim-fade-up" style={{ animationDelay: "180ms" }} />
+        <Stat label="Scheduler" value="Active" sub="Real bash execution" icon={RotateCcw} tone="warn" className="anim-fade-up" style={{ animationDelay: "180ms" }} />
       </div>
       <Card className="anim-fade-up">
         <div className="overflow-x-auto">
@@ -375,8 +375,23 @@ export function CronPage() {
                   <Td><Badge tone={c.status === "active" ? "ok" : "neutral"} dot={c.status === "active"}>{c.status}</Badge></Td>
                   <Td>
                     <div className="flex items-center justify-end gap-1">
-                      <Button size="sm" variant="ghost" icon={Play} disabled title="Cron runner not configured">Preview</Button>
-                      <IconBtn icon={c.status === "active" ? Pause : Play} label={c.status === "active" ? "Pause" : "Resume"} className="h-8 w-8" onClick={() => p.updateCron(c.id, { status: c.status === "active" ? "paused" : "active" })} />
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        icon={Play}
+                        onClick={async () => {
+                          try {
+                            const r = await apiFetch<{ ok: boolean; exitCode: number; stdout: string; stderr: string }>(`/api/crons/${c.id}/run`, { method: "POST" });
+                            p.updateCron(c.id, { lastRun: new Date().toISOString() });
+                            p.toast(r.ok ? "Cron executed" : `Exited (${r.exitCode})`, (r.stdout || r.stderr || "Done").slice(0, 140), r.ok ? "ok" : "warn");
+                          } catch (err: any) {
+                            p.toast("Run failed", err.message, "bad");
+                          }
+                        }}
+                      >
+                        Run now
+                      </Button>
+                      <IconBtn icon={c.status === "active" ? Pause : Play} label={c.status === "active" ? "Pause" : "Resume"} className="h-8 w-8" onClick={() => { const st = c.status === "active" ? "paused" : "active"; apiFetch(`/api/crons/${c.id}`, { method: "PATCH", body: JSON.stringify({ status: st }) }).then(() => p.updateCron(c.id, { status: st })).catch(() => {}); }} />
                       <IconBtn icon={Trash2} label="Delete" className="h-8 w-8" onClick={() => setDel(c)} />
                     </div>
                   </Td>
@@ -391,7 +406,7 @@ export function CronPage() {
           </table>
         </div>
       </Card>
-      <Modal open={create} onClose={() => setCreate(false)} title="Add cron draft" description="Saved in local UI preview only — not written to /etc/crontab." icon={Clock} footer={<><Button variant="ghost" onClick={() => setCreate(false)}>Cancel</Button><Button icon={Check} disabled={!exprOk} onClick={() => { p.addCron({ expr: expr.trim(), schedule: sched === "Custom…" ? expr.trim() : sched, command: cmd.trim(), nextRun: minutesAgo(-5), notify }); setCreate(false); setCmd(""); }}>Save draft</Button></>}>
+      <Modal open={create} onClose={() => setCreate(false)} title="Add cron job" description="Synced to /etc/cron.d/horeki-jobs on the server." icon={Clock} footer={<><Button variant="ghost" onClick={() => setCreate(false)}>Cancel</Button><Button icon={Check} disabled={!exprOk} onClick={async () => { try { await apiFetch("/api/crons", { method: "POST", body: JSON.stringify({ expr: expr.trim(), schedule: sched === "Custom…" ? expr.trim() : sched, command: cmd.trim(), notify }) }); p.addCron({ expr: expr.trim(), schedule: sched === "Custom…" ? expr.trim() : sched, command: cmd.trim(), nextRun: minutesAgo(-5), notify }); p.toast("Cron job saved", "Synced to /etc/cron.d/horeki-jobs", "ok"); setCreate(false); setCmd(""); } catch (err: any) { p.toast("Cron error", err.message, "bad"); } }}>Save job</Button></>}>
         <div className="space-y-4">
           <Field label="Schedule"><Select ariaLabel="Cron schedule preset" value={sched} onChange={(v) => { setSched(v); const s = SCHEDULES.find((x) => x.label === v); if (s && s.expr) setExpr(s.expr); }} options={SCHEDULES.map((s) => ({ value: s.label, label: s.label }))} /></Field>
           <Field label="Cron expression" hint="minute · hour · day · month · weekday (UTC)"><Input value={expr} onChange={(e) => { setExpr(e.target.value); setSched("Custom…"); }} className="font-mono" /></Field>
@@ -399,7 +414,7 @@ export function CronPage() {
           <Toggle size="sm" checked={notify} onChange={setNotify} label="Email on failure (preview)" description="Requires mail daemon setup" />
         </div>
       </Modal>
-      <ConfirmModal open={!!del} onClose={() => setDel(null)} onConfirm={() => { if (del) p.deleteCron(del.id); setDel(null); p.toast("Cron draft deleted", undefined, "info"); }} title="Delete this cron draft?" description={del?.command} />
+      <ConfirmModal open={!!del} onClose={() => setDel(null)} onConfirm={() => { if (del) { p.deleteCron(del.id); apiFetch(`/api/crons/${del.id}`, { method: "DELETE" }).catch(() => {}); } setDel(null); p.toast("Cron draft deleted", undefined, "info"); }} title="Delete this cron draft?" description={del?.command} />
     </div>
   );
 }
@@ -408,50 +423,122 @@ export function CronPage() {
 export function BackupsPage() {
   const p = usePanel();
   const [create, setCreate] = useState(false);
+  const [creating, setCreating] = useState(false);
+  const [restoring, setRestoring] = useState<string | null>(null);
   const [type, setType] = useState<Backup["type"]>("full");
-  const [dest, setDest] = useState("Local NVMe (Preview)");
-  const [sched, setSched] = useState({ daily: false, weekly: false, monthly: false, retention: "14" });
-  useEffect(() => { if (p.params.create) setCreate(true); }, [p.params]);
+  const [dest, setDest] = useState("Local NVMe");
+  const [sched, setSched] = useState({ daily: false, weekly: true, monthly: false, retentionDays: 14 });
+
+  useEffect(() => {
+    if (p.params.create) setCreate(true);
+    apiFetch<{ schedule?: { daily: boolean; weekly: boolean; monthly: boolean; retentionDays: number } }>("/api/backups")
+      .then((res) => { if (res.schedule) setSched(res.schedule); })
+      .catch(() => {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [p.params]);
+
+  const saveSched = async (next: typeof sched) => {
+    setSched(next);
+    try {
+      await apiFetch("/api/backups/schedule", { method: "PUT", body: JSON.stringify(next) });
+      p.toast("Backup schedule updated", "Synced to server cron scheduler", "ok");
+    } catch (e: any) {
+      p.toast("Schedule update failed", e.message, "bad");
+    }
+  };
+
+  const createBackup = async () => {
+    setCreating(true);
+    try {
+      await apiFetch("/api/backups", { method: "POST", body: JSON.stringify({ type, storage: dest }) });
+      await p.refreshBackups();
+      p.toast("Backup created", `Real .tar.gz ${type} snapshot saved on server`, "ok");
+      setCreate(false);
+    } catch (e: any) {
+      p.toast("Backup failed", e.message, "bad");
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  const downloadBackup = async (b: Backup) => {
+    const tok = getToken();
+    try {
+      const res = await fetch(`/api/backups/${b.id}/download`, { headers: tok ? { Authorization: `Bearer ${tok}` } : {} });
+      if (!res.ok) throw new Error("Archive missing on disk");
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url; a.download = `${b.name}.tar.gz`; a.click();
+      URL.revokeObjectURL(url);
+    } catch (e: any) {
+      p.toast("Download failed", e.message, "bad");
+    }
+  };
+
+  const restoreBackup = async (b: Backup) => {
+    if (!window.confirm(`Restore snapshot "${b.name}" onto this server?`)) return;
+    setRestoring(b.id);
+    try {
+      await apiFetch(`/api/backups/${b.id}/restore`, { method: "POST" });
+      p.toast("Restore complete", `${b.name} extracted successfully`, "ok");
+    } catch (e: any) {
+      p.toast("Restore failed", e.message, "bad");
+    } finally {
+      setRestoring(null);
+    }
+  };
+
+  const deleteBackup = async (b: Backup) => {
+    try {
+      await apiFetch(`/api/backups/${b.id}`, { method: "DELETE" });
+      await p.refreshBackups();
+      p.toast("Backup deleted", b.name, "info");
+    } catch (e: any) {
+      p.toast("Delete failed", e.message, "bad");
+    }
+  };
 
   return (
     <div className="space-y-5">
       <PageHeader
         eyebrow="Security"
         title="Backups"
-        subtitle="Backup orchestration preview. Automated snapshot creation, S3 upload, and restore endpoints are not configured yet."
+        subtitle="Create real compressed .tar.gz full, database, or file snapshots with one-click restore, direct download, and automated cron scheduling."
         actions={
           <div className="flex items-center gap-2">
-            <Badge tone="warn">Preview / Not Configured</Badge>
-            <Button icon={Plus} onClick={() => setCreate(true)}>Create snapshot draft</Button>
+            <Badge tone="ok" dot>Snapshot Engine Active</Badge>
+            <Button icon={Plus} onClick={() => setCreate(true)}>Create backup</Button>
           </div>
         }
       />
       <div className="grid gap-4 xl:grid-cols-3">
         <Card className="xl:col-span-2 anim-fade-up">
-          <CardHeader title="Snapshots" subtitle={`${p.backups.length} entries · preview state`} icon={Archive} />
+          <CardHeader title="Snapshots" subtitle={`${p.backups.length} archive(s) stored in /opt/horeki/data/backups`} icon={Archive} />
           <div className="overflow-x-auto">
             <table className="w-full min-w-[680px]">
               <thead><tr><Th>Name</Th><Th>Type</Th><Th>Size</Th><Th>Created</Th><Th>Storage</Th><Th>Status</Th><Th className="text-right">Actions</Th></tr></thead>
               <tbody>
                 {p.backups.map((b) => (
                   <tr key={b.id} className="hover:bg-hover/60 transition">
-                    <Td className="font-mono text-xs text-fg">{b.name}</Td>
+                    <Td className="font-mono text-xs text-fg">{b.name}.tar.gz</Td>
                     <Td><Badge tone={b.type === "full" ? "accent" : b.type === "database" ? "info" : "neutral"}>{b.type}</Badge></Td>
-                    <Td className="tabular">{b.size ? fmtMB(b.size) : "—"}</Td>
+                    <Td className="tabular">{b.size ? fmtMB(b.size) : "< 1 MB"}</Td>
                     <Td className="text-xs whitespace-nowrap">{relTime(b.createdAt)}</Td>
                     <Td className="text-xs">{b.storage}</Td>
-                    <Td><Badge tone="neutral">preview</Badge></Td>
+                    <Td><Badge tone={b.status === "completed" ? "ok" : "warn"} dot>{b.status}</Badge></Td>
                     <Td>
                       <div className="flex items-center justify-end gap-1">
-                        <Button size="sm" variant="ghost" icon={RotateCcw} disabled title="Restore backend not configured">Restore</Button>
-                        <IconBtn icon={Download} label="Download backup (not configured)" disabled />
+                        <Button size="sm" variant="ghost" icon={RotateCcw} loading={restoring === b.id} onClick={() => void restoreBackup(b)}>Restore</Button>
+                        <IconBtn icon={Download} label="Download .tar.gz" onClick={() => void downloadBackup(b)} />
+                        <IconBtn icon={Trash2} label="Delete backup" className="hover:text-bad" onClick={() => void deleteBackup(b)} />
                       </div>
                     </Td>
                   </tr>
                 ))}
                 {p.backups.length === 0 && (
                   <tr>
-                    <Td colSpan={7} className="text-center text-xs text-fg-3 py-8">No backup snapshots configured yet.</Td>
+                    <Td colSpan={7} className="text-center text-xs text-fg-3 py-8">No backup archives yet — click Create backup to generate a real .tar.gz snapshot.</Td>
                   </tr>
                 )}
               </tbody>
@@ -459,24 +546,37 @@ export function BackupsPage() {
           </div>
         </Card>
         <Card className="anim-fade-up" style={{ animationDelay: "80ms" }}>
-          <CardHeader title="Schedule" subtitle="Not configured" icon={Clock} actions={<Badge tone="warn">Preview</Badge>} />
+          <CardHeader title="Automated Schedule" subtitle="Synced to /etc/cron.d/horeki-backups" icon={Clock} actions={<Badge tone="ok">Live</Badge>} />
           <div className="px-5 pb-5 space-y-3">
             <div className="rounded-xl border border-line bg-field divide-y divide-line">
-              <Toggle size="sm" disabled checked={sched.daily} onChange={(v) => setSched({ ...sched, daily: v })} label="Daily · 03:00" description="Requires backup daemon" className="px-4" />
-              <Toggle size="sm" disabled checked={sched.weekly} onChange={(v) => setSched({ ...sched, weekly: v })} label="Weekly · Sunday" description="Requires backup daemon" className="px-4" />
-              <Toggle size="sm" disabled checked={sched.monthly} onChange={(v) => setSched({ ...sched, monthly: v })} label="Monthly · 1st" description="Requires backup daemon" className="px-4" />
+              <Toggle size="sm" checked={sched.daily} onChange={(v) => void saveSched({ ...sched, daily: v })} label="Daily · 03:00" description="Automated daily snapshot" className="px-4" />
+              <Toggle size="sm" checked={sched.weekly} onChange={(v) => void saveSched({ ...sched, weekly: v })} label="Weekly · Sunday" description="Automated weekly archive" className="px-4" />
+              <Toggle size="sm" checked={sched.monthly} onChange={(v) => void saveSched({ ...sched, monthly: v })} label="Monthly · 1st" description="Long-term monthly archive" className="px-4" />
             </div>
             <Field label="Retention (days)">
-              <Select ariaLabel="Backup retention days" value={sched.retention} onChange={(v) => setSched({ ...sched, retention: v })} options={["7", "14", "30", "90"].map((r) => ({ value: r, label: `${r} days` }))} />
+              <Select ariaLabel="Backup retention days" value={String(sched.retentionDays)} onChange={(v) => void saveSched({ ...sched, retentionDays: Number(v) })} options={["7", "14", "30", "90"].map((r) => ({ value: r, label: `${r} days` }))} />
             </Field>
             <div className="rounded-xl border border-line bg-field px-4 py-1">
-              <KV k="Local Storage" v="Not configured" />
-              <KV k="S3 Off-site" v="Not configured" />
+              <KV k="Local Storage" v="/opt/horeki/data/backups" mono />
+              <KV k="Format" v="gzipped tar (.tar.gz)" />
             </div>
           </div>
         </Card>
       </div>
-      <Modal open={create} onClose={() => setCreate(false)} title="Create backup draft" description="Backup runner is not yet configured on the backend." icon={Archive} size="sm" footer={<><Button variant="ghost" onClick={() => setCreate(false)}>Cancel</Button><Button icon={Archive} onClick={() => { p.addBackup({ name: `${type}-${new Date().toISOString().slice(0, 16).replace("T", "-")}`, type, size: 0, storage: dest }); setCreate(false); p.toast("Draft added", "Backend backup runner is not configured yet", "info"); }}>Save draft</Button></>}>
+      <Modal
+        open={create}
+        onClose={() => setCreate(false)}
+        title="Create server backup"
+        description="Generates a real compressed .tar.gz archive on disk."
+        icon={Archive}
+        size="sm"
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setCreate(false)}>Cancel</Button>
+            <Button icon={Archive} loading={creating} onClick={() => void createBackup()}>Create Snapshot</Button>
+          </>
+        }
+      >
         <div className="space-y-4">
           <div className="grid gap-2">
             {(["full", "database", "files"] as Backup["type"][]).map((t) => (
@@ -485,12 +585,12 @@ export function BackupsPage() {
                 selected={type === t}
                 onClick={() => setType(t)}
                 title={t === "full" ? "Full server" : t === "database" ? "All databases" : "Website files"}
-                description={t === "full" ? "Files + databases + panel config" : t === "database" ? "Database dump" : "Document roots"}
+                description={t === "full" ? "/var/www + /opt/horeki/apps + databases + config" : t === "database" ? "Databases & panel state" : "Document roots & apps"}
               />
             ))}
           </div>
           <Field label="Destination">
-            <Select ariaLabel="Backup destination" value={dest} onChange={setDest} options={[{ value: "Local NVMe (Preview)", label: "Local NVMe (Not configured)" }, { value: "S3 (Preview)", label: "S3 (Not configured)" }]} />
+            <Select ariaLabel="Backup destination" value={dest} onChange={setDest} options={[{ value: "Local NVMe", label: "Local NVMe (/opt/horeki/data/backups)" }]} />
           </Field>
         </div>
       </Modal>

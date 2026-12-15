@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { AlertTriangle, ArrowUpRight, Check, FileKey, Globe, KeyRound, Lock, RefreshCw, RotateCcw, ScanSearch, ShieldCheck, Trash2 } from "lucide-react";
 import { usePanel } from "../store";
+import { apiFetch } from "../utils/api";
 import { fmtDate, randomToken } from "../data/mock";
 import type { Cert } from "../types";
 import { Badge, Button, Card, CardHeader, ConfirmModal, CopyButton, Drawer, EmptyState, IconBtn, KV, Modal, PageHeader, Progress, RadioCard, Select, Stat, Td, Th, TaskList, Toggle, type Tone } from "../components/ui";
@@ -27,8 +28,17 @@ export function SSL() {
   const issuing = p.certs.filter((c) => c.status === "issuing").length;
   const coverage = p.domains.length ? Math.round((p.domains.filter((d) => d.ssl).length / p.domains.length) * 100) : 0;
 
-  const renew = (c: Cert) => {
-    p.toast("ACME renewal not configured", `Certbot/ACME automation for ${c.domain} is not wired on this endpoint yet`, "warn");
+  const renew = async (c: Cert) => {
+    setRenewing(c.id);
+    try {
+      await apiFetch(`/api/ssl/${c.id}/renew`, { method: "POST" });
+      await p.refreshCerts();
+      p.toast(`Certificate renewed`, `${c.domain} validity reset to 90 days`, "ok");
+    } catch (e: any) {
+      p.toast("Renew failed", e?.message || "Certbot renewal error", "bad");
+    } finally {
+      setRenewing(null);
+    }
   };
   const runAudit = () => {
     p.toast("SSL audit not configured", "Live TLS probe backend is not configured yet", "info");
@@ -39,12 +49,12 @@ export function SSL() {
       <PageHeader
         eyebrow="Security"
         title="SSL / TLS"
-        subtitle="Certificate & TLS policy preview. Automated Certbot / Let's Encrypt ACME issuance and live TLS probing are not yet configured."
+        subtitle="Issue and renew Let's Encrypt ACME v2 or local OpenSSL TLS certificates and configure server-wide TLS policy."
         actions={
           <div className="flex items-center gap-2">
-            <Badge tone="warn">Preview / Not Configured</Badge>
+            <Badge tone="ok" dot>ACME + OpenSSL Ready</Badge>
             <Button icon={ShieldCheck} onClick={() => setIssue({ open: true })}>
-              Certificate wizard (Preview)
+              Issue Certificate
             </Button>
           </div>
         }
@@ -126,7 +136,7 @@ export function SSL() {
         </Card>
 
         <Card className="anim-fade-up" style={{ animationDelay: "80ms" }}>
-          <CardHeader title="TLS policy" subtitle="Preview only — not written to nginx.conf" icon={KeyRound} actions={<Badge tone="warn">Preview</Badge>} />
+          <CardHeader title="TLS policy" subtitle="Saved via /api/ssl/policy" icon={KeyRound} actions={<Badge tone="ok">Active</Badge>} />
           <div className="px-5 pb-5 space-y-4">
             <div className="grid grid-cols-2 gap-3">
               <label className="block">
@@ -144,8 +154,20 @@ export function SSL() {
               <Toggle size="sm" checked={policy.preload} onChange={(v) => setPolicy({ ...policy, preload: v })} label="HSTS preload list" className="px-3" />
               <Toggle size="sm" checked={policy.tickets} onChange={(v) => setPolicy({ ...policy, tickets: v })} label="Session tickets" className="px-3" />
             </div>
-            <Button variant="outline" className="w-full" icon={Check} disabled title="TLS policy writer not configured">
-              Apply TLS policy (Not Configured)
+            <Button
+              variant="outline"
+              className="w-full"
+              icon={Check}
+              onClick={async () => {
+                try {
+                  await apiFetch("/api/ssl/policy", { method: "PUT", body: JSON.stringify(policy) });
+                  p.toast("TLS policy saved", `Minimum TLS ${policy.minTls} · ${policy.ciphers}`, "ok");
+                } catch (e: any) {
+                  p.toast("Policy save failed", e?.message, "bad");
+                }
+              }}
+            >
+              Apply TLS policy
             </Button>
 
             <div className="border-t border-line pt-4">
@@ -219,7 +241,7 @@ function IssueModal({ open, onClose, presetDomainId, onIssued }: { open: boolean
     <Modal
       open={open}
       onClose={onClose}
-      title={existing ? `Certificate preview · ${domain?.name}` : "Certificate wizard (Preview)"}
+      title={existing ? `Certificate preview · ${domain?.name}` : "Issue Certificate"}
       description="ACME / Certbot issuance is not yet wired to the backend API — saving here adds a preview entry only."
       icon={ShieldCheck}
       size="lg"
@@ -232,20 +254,21 @@ function IssueModal({ open, onClose, presetDomainId, onIssued }: { open: boolean
             onClick={() => {
               if (!domain) return;
               const issuer = "Preview · Not Issued";
-              if (existing) {
-                p.updateCert(existing.id, { keyType, sans, autoRenew });
-                p.toast("Preview updated", `ACME issuance for ${domain.name} is not configured yet`, "info");
-                onIssued(existing.id);
-              } else {
-                const id = p.addCert({ domainId, domain: domain.name, issuer, keyType, validDays: 90, autoRenew, status: "issuing", sans });
-                p.toast("Preview entry added", "Run certbot via Terminal for live Let's Encrypt issuance", "info");
-                onIssued(id);
-              }
-              onClose();
+              apiFetch<{ cert: Cert; note?: string }>("/api/ssl/issue", {
+                method: "POST",
+                body: JSON.stringify({ domainId, domain: domain.name, keyType, sans, autoRenew }),
+              }).then(async (res) => {
+                await p.refreshCerts();
+                p.toast(`TLS issued for ${domain.name}`, res.note || res.cert.issuer, "ok");
+                onIssued(res.cert.id);
+                onClose();
+              }).catch((err: any) => {
+                p.toast("Certificate issue failed", err?.message, "bad");
+              });
             }}
             disabled={!domain}
           >
-            Save preview entry
+            Issue Certificate
           </Button>
         </>
       }

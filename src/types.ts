@@ -12,7 +12,10 @@ export type Page =
   | "logs"
   | "terminal"
   | "cloudflare"
-  | "deploy"
+  | "projects"
+  | "analytics"
+  | "security"
+  | "customize"
   | "settings"
   | "apps";
 
@@ -20,7 +23,7 @@ export type DomainStatus = "active" | "provisioning" | "suspended";
 
 export interface DnsRecord {
   id: string;
-  type: "A" | "AAAA" | "CNAME" | "MX" | "TXT";
+  type: "A" | "AAAA" | "CNAME" | "MX" | "TXT" | "NS";
   host: string;
   value: string;
   ttl: number;
@@ -91,6 +94,7 @@ export interface Database {
 }
 
 export type ProviderId =
+  | "nvidia"
   | "openai"
   | "anthropic"
   | "gemini"
@@ -211,4 +215,14 @@ export interface Prefs {
   billingAlerts: boolean;
   twoFactor: boolean;
   ipWhitelist: string[];
+}
+
+export interface PanelCustomization {
+  panelName: string;
+  tagline: string;
+  planName: string;
+  storageLabel: string;
+  accentColor: string;
+  logoText: string;
+  footerText: string;
 }

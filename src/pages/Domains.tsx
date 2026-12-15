@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, ArrowUpRight, Check, ExternalLink, FileText, FolderOpen, Globe, HardDrive, Network, Plus, Power, RefreshCw, RotateCcw, Search, ShieldCheck, Trash2 } from "lucide-react";
 import { usePanel } from "../store";
+import { apiFetch } from "../utils/api";
 import { fmtDate, fmtMB, uid } from "../data/mock";
 import type { Domain, DnsRecord } from "../types";
 import { Badge, Button, Card, ConfirmModal, CopyButton, Drawer, Dropdown, EmptyState, Field, IconBtn, Input, KV, Modal, PageHeader, Progress, RadioCard, Select, Stat, Stepper, Tabs, Td, Th, TaskList, Toggle, Checkbox, type Tone } from "../components/ui";
@@ -389,7 +390,7 @@ function DomainDrawer({ domainId, onClose }: { domainId: string | null; onClose:
     p.toast("ACME / Certbot not wired", `Automated SSL issuance for ${d.name} is not configured in /api/domains yet`, "info");
   };
 
-  const updateDns = (dns: DnsRecord[]) => p.updateDomain(d.id, { dns });
+  const updateDns = (dns: DnsRecord[]) => { p.updateDomain(d.id, { dns }); apiFetch(`/api/domains/${d.id}`, { method: "PATCH", body: JSON.stringify({ dns }) }).catch(() => {}); };
   const addRecord = () => {
     if (!rec.host.trim() || !rec.value.trim()) return;
     updateDns([...d.dns, { id: uid(), type: rec.type as DnsRecord["type"], host: rec.host.trim(), value: rec.value.trim(), ttl: rec.ttl }]);
@@ -556,7 +557,7 @@ function DomainDrawer({ domainId, onClose }: { domainId: string | null; onClose:
             <div className="rounded-xl border border-dashed border-line-2 p-3">
               <p className="text-xs font-medium text-fg mb-2">Add a record</p>
               <div className="grid grid-cols-2 sm:grid-cols-[110px_1fr_1.4fr_110px_auto] gap-2">
-                <Select h="sm" value={rec.type} onChange={(v) => setRec({ ...rec, type: v })} options={["A", "AAAA", "CNAME", "MX", "TXT"].map((t) => ({ value: t, label: t }))} />
+                <Select h="sm" value={rec.type} onChange={(v) => setRec({ ...rec, type: v })} options={["A", "AAAA", "CNAME", "MX", "TXT", "NS"].map((t) => ({ value: t, label: t }))} />
                 <Input value={rec.host} onChange={(e) => setRec({ ...rec, host: e.target.value })} placeholder="@" className="h-9 font-mono text-xs" />
                 <Input value={rec.value} onChange={(e) => setRec({ ...rec, value: e.target.value })} placeholder={rec.type === "A" ? serverIp : "value"} className="h-9 font-mono text-xs" />
                 <Select h="sm" value={String(rec.ttl)} onChange={(v) => setRec({ ...rec, ttl: Number(v) })} options={[300, 3600, 14400, 86400].map((t) => ({ value: String(t), label: t >= 3600 ? `${t / 3600}h` : `${t / 60}m` }))} />

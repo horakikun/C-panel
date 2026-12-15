@@ -16,6 +16,8 @@ import {
   Save,
   Search,
   Server,
+  Archive,
+  Shield,
   Trash2,
   Upload,
 } from "lucide-react";
@@ -97,6 +99,8 @@ export function Files() {
   const [editing, setEditing] = useState<{ fullPath: string; name: string; content: string; original: string } | null>(null);
   const [saving, setSaving] = useState(false);
   const [del, setDel] = useState<FsItem | null>(null);
+  const [chmodItem, setChmodItem] = useState<FsItem | null>(null);
+  const [chmodMode, setChmodMode] = useState("755");
   const [ftpOpen, setFtpOpen] = useState(false);
   const [ftpUsers, setFtpUsers] = useState<FtpUser[]>([]);
   const [ftpUserInput, setFtpUserInput] = useState("");
@@ -480,6 +484,26 @@ export function Files() {
                       ) : (
                         <IconBtn icon={Pencil} label="Rename" className="h-8 w-8" onClick={() => { setRenaming(n.name); setRenameTo(n.name); }} />
                       )}
+                      <IconBtn icon={Shield} label="Permissions (chmod)" className="h-8 w-8" onClick={() => { setChmodItem(n); setChmodMode(n.type === "dir" ? "755" : "644"); }} />
+                      <IconBtn
+                        icon={Archive}
+                        label={/\.(zip|tar\.gz|tgz)$/i.test(n.name) ? "Extract archive" : "Compress (.tar.gz)"}
+                        className="h-8 w-8"
+                        onClick={async () => {
+                          const target = joinPath(currentDir, n.name);
+                          const isArch = /\.(zip|tar\.gz|tgz)$/i.test(n.name);
+                          try {
+                            await apiFetch(isArch ? "/api/files/extract" : "/api/files/compress", {
+                              method: "POST",
+                              body: JSON.stringify({ path: target }),
+                            });
+                            p.toast(isArch ? "Archive extracted" : "Compressed", n.name, "ok");
+                            await loadDir(currentDir);
+                          } catch (err: any) {
+                            p.toast("Archive error", err.message, "bad");
+                          }
+                        }}
+                      />
                       <IconBtn icon={Download} label="Download" className="h-8 w-8" onClick={() => downloadFile(n)} />
                       <IconBtn icon={Trash2} label="Delete" className="h-8 w-8 hover:text-bad" onClick={() => setDel(n)} />
                     </div>
@@ -597,6 +621,38 @@ export function Files() {
             </table>
           </div>
         </div>
+      </Modal>
+
+      <Modal
+        open={!!chmodItem}
+        onClose={() => setChmodItem(null)}
+        title={`Change permissions · ${chmodItem?.name ?? ""}`}
+        size="sm"
+        icon={Shield}
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setChmodItem(null)}>Cancel</Button>
+            <Button
+              onClick={async () => {
+                if (!chmodItem) return;
+                try {
+                  await apiFetch("/api/files/chmod", { method: "POST", body: JSON.stringify({ path: joinPath(currentDir, chmodItem.name), mode: chmodMode }) });
+                  p.toast("Permissions updated", `${chmodItem.name} -> ${chmodMode}`, "ok");
+                  setChmodItem(null);
+                  await loadDir(currentDir);
+                } catch (err: any) {
+                  p.toast("chmod failed", err.message, "bad");
+                }
+              }}
+            >
+              Apply chmod
+            </Button>
+          </>
+        }
+      >
+        <Field label="Octal Mode (e.g. 755 for folders, 644 for files)">
+          <Input value={chmodMode} onChange={(e) => setChmodMode(e.target.value.replace(/[^0-7]/g, "").slice(0, 4))} className="font-mono" />
+        </Field>
       </Modal>
 
       <ConfirmModal
