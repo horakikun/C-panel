@@ -1,6 +1,19 @@
-# Horeki c-Panel v4.0 — Open-Source Self-Hosted Linux Control Panel
+# Horeki c-Panel v4.1 — Open-Source Self-Hosted Linux Control Panel
 
 **Horeki c-Panel** is a modern, lightweight, production-ready Linux web hosting control panel built with **React 19, TypeScript, Tailwind CSS v4**, and a zero-bloat **Node.js / Express** system agent (`horeki-api`). It gives you full root control over websites, Nginx virtual hosts, SSL/TLS certificates, databases, Telegram bots & custom apps, real-time `/proc` telemetry, Cloudflare & Google Analytics style monitoring, backups, firewall rules, and Bring-Your-Own-AI assistants.
+
+
+---
+
+## What's New in v4.1 — Ultimate Customization Engine
+
+- **Theme Engine & Skins Marketplace:** 8 one-click visual skins (Horeki Violet, OLED True Black, Midnight Cyber, Terminal Matrix, Aurora Ocean, Sunset Neon, Paper Minimal, Pastel Glass) + full semantic color pickers, auto-shade generator, and live **WCAG AA/AAA contrast checker**.
+- **Typography, Shape & Surface Controls:** Dynamic Google Fonts loader, global font scale, border-radius slider (`0px–24px`), card surface styles (`glass`, `solid`, `bordered`, `flat`), background patterns (`grid`, `dots`, `mesh`, `none`), film grain opacity, and animation speed controls.
+- **Layout & Navigation Builder:** Left/Right sidebar toggle, resizable sidebar width (`220px–320px`), sticky/compact header modes, header quick-action toggles, content density & max-width presets, and custom external sidebar links.
+- **Agency White-Label Branding:** Custom logo URL, live favicon override, brand name, tagline, plan/storage labels, and optional branded footer bar.
+- **Module Toggle & Alert Webhooks:** Show/hide individual panel modules cleanly and configure Discord, Slack, Telegram, or Custom HTTP webhooks with a live **Test Delivery** endpoint (`/api/customization/test-webhook`).
+- **Accessibility & i18n:** High-contrast mode, color-blind vision filters (Deuteranopia, Protanopia, Tritanopia), and full RTL (`dir="rtl"`) layout support.
+- **Live Custom CSS & Theme Versioning:** Real-time `<style>` injection escape hatch, server-side named Theme Snapshots (`/api/customization/snapshots`), and `.json` / `.css` theme export & import.
 
 ---
 

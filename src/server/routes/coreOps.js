@@ -379,38 +379,197 @@ export function registerCoreOpsRoutes(app, { requireAuth, loadState, saveState, 
     }
   });
 
-  // ── 7. Panel Customization & Branding ──
+  // ── 7. Panel Customization, Skins, Snapshots & Webhooks (v4.1) ──
   const DEFAULT_CUSTOMIZATION = {
     panelName: 'Horeki',
-    tagline: 'c-Panel v4.0',
+    tagline: 'c-Panel v4.1',
     planName: 'Self-Hosted Node',
     storageLabel: 'NVMe',
     accentColor: '#8b5cf6',
+    secondaryColor: '#7c4dff',
+    okColor: '#34d399',
+    warnColor: '#fbbf24',
+    badColor: '#fb7185',
+    infoColor: '#38bdf8',
+    bgOverride: '',
+    bg2Override: '',
+    skinId: 'horeki-dark',
     logoText: 'H',
-    footerText: 'Horeki Open-Source Cloud Control Panel',
+    logoUrl: '',
+    faviconUrl: '',
+    footerText: 'Horeki Open-Source Cloud Control Panel · v4.1',
+    showFooter: false,
+    fontFamily: 'Inter',
+    monoFont: 'JetBrains Mono',
+    fontScale: 1,
+    borderRadius: 16,
+    cardStyle: 'glass',
+    bgPattern: 'grid',
+    noiseOpacity: 0.04,
+    animSpeed: 1,
+    sidebarPosition: 'left',
+    sidebarWidth: 268,
+    headerSticky: true,
+    headerCompact: false,
+    showHeaderSearch: true,
+    showHeaderAi: true,
+    showHeaderAddDomain: true,
+    contentDensity: 'comfortable',
+    contentMaxWidth: '1600px',
+    disabledModules: [],
+    customMenuLinks: [],
+    webhooks: [],
+    highContrast: false,
+    colorBlindMode: 'none',
+    rtl: false,
+    customCss: '',
   };
+
+  const hexOr = (val, fallback) => (/^#[0-9a-fA-F]{6}$/.test(String(val || '')) ? String(val) : fallback);
+  const optHex = (val) => (/^#[0-9a-fA-F]{6}$/.test(String(val || '')) ? String(val) : '');
+
+  function sanitizeCustomization(b, prev = {}) {
+    const merged = { ...DEFAULT_CUSTOMIZATION, ...prev, ...(b || {}) };
+    const protectedMods = new Set(['overview', 'customize', 'settings']);
+    const disabledModules = Array.isArray(merged.disabledModules)
+      ? merged.disabledModules.map(String).filter((m) => !protectedMods.has(m)).slice(0, 20)
+      : [];
+    const customMenuLinks = Array.isArray(merged.customMenuLinks)
+      ? merged.customMenuLinks
+          .filter((l) => l && typeof l.label === 'string' && typeof l.url === 'string')
+          .slice(0, 15)
+          .map((l) => ({
+            id: String(l.id || crypto.randomUUID()),
+            label: String(l.label).trim().slice(0, 32),
+            url: String(l.url).trim().slice(0, 250),
+            newTab: Boolean(l.newTab ?? true),
+          }))
+      : [];
+    const webhooks = Array.isArray(merged.webhooks)
+      ? merged.webhooks
+          .filter((w) => w && typeof w.url === 'string')
+          .slice(0, 12)
+          .map((w) => ({
+            id: String(w.id || crypto.randomUUID()),
+            name: String(w.name || 'Webhook').trim().slice(0, 40),
+            type: ['discord', 'slack', 'telegram', 'custom'].includes(w.type) ? w.type : 'custom',
+            url: String(w.url).trim().slice(0, 400),
+            enabled: Boolean(w.enabled ?? true),
+            events: Array.isArray(w.events) ? w.events.map(String).slice(0, 10) : ['login', 'backup', 'crash'],
+          }))
+      : [];
+
+    return {
+      panelName: String(merged.panelName || DEFAULT_CUSTOMIZATION.panelName).slice(0, 40),
+      tagline: String(merged.tagline || DEFAULT_CUSTOMIZATION.tagline).slice(0, 40),
+      planName: String(merged.planName || DEFAULT_CUSTOMIZATION.planName).slice(0, 40),
+      storageLabel: String(merged.storageLabel || DEFAULT_CUSTOMIZATION.storageLabel).slice(0, 24),
+      accentColor: hexOr(merged.accentColor, DEFAULT_CUSTOMIZATION.accentColor),
+      secondaryColor: hexOr(merged.secondaryColor, DEFAULT_CUSTOMIZATION.secondaryColor),
+      okColor: hexOr(merged.okColor, DEFAULT_CUSTOMIZATION.okColor),
+      warnColor: hexOr(merged.warnColor, DEFAULT_CUSTOMIZATION.warnColor),
+      badColor: hexOr(merged.badColor, DEFAULT_CUSTOMIZATION.badColor),
+      infoColor: hexOr(merged.infoColor, DEFAULT_CUSTOMIZATION.infoColor),
+      bgOverride: optHex(merged.bgOverride),
+      bg2Override: optHex(merged.bg2Override),
+      skinId: String(merged.skinId || 'horeki-dark').slice(0, 32),
+      logoText: String(merged.logoText || 'H').slice(0, 3).toUpperCase(),
+      logoUrl: String(merged.logoUrl || '').trim().slice(0, 400),
+      faviconUrl: String(merged.faviconUrl || '').trim().slice(0, 400),
+      footerText: String(merged.footerText || DEFAULT_CUSTOMIZATION.footerText).slice(0, 120),
+      showFooter: Boolean(merged.showFooter),
+      fontFamily: String(merged.fontFamily || 'Inter').slice(0, 40),
+      monoFont: String(merged.monoFont || 'JetBrains Mono').slice(0, 40),
+      fontScale: Math.max(0.85, Math.min(1.25, Number(merged.fontScale) || 1)),
+      borderRadius: Math.max(0, Math.min(28, Number(merged.borderRadius ?? 16))),
+      cardStyle: ['glass', 'solid', 'bordered', 'flat'].includes(merged.cardStyle) ? merged.cardStyle : 'glass',
+      bgPattern: ['grid', 'dots', 'mesh', 'none'].includes(merged.bgPattern) ? merged.bgPattern : 'grid',
+      noiseOpacity: Math.max(0, Math.min(0.15, Number(merged.noiseOpacity ?? 0.04))),
+      animSpeed: Math.max(0, Math.min(2, Number(merged.animSpeed ?? 1))),
+      sidebarPosition: merged.sidebarPosition === 'right' ? 'right' : 'left',
+      sidebarWidth: Math.max(210, Math.min(340, Number(merged.sidebarWidth) || 268)),
+      headerSticky: Boolean(merged.headerSticky ?? true),
+      headerCompact: Boolean(merged.headerCompact ?? false),
+      showHeaderSearch: Boolean(merged.showHeaderSearch ?? true),
+      showHeaderAi: Boolean(merged.showHeaderAi ?? true),
+      showHeaderAddDomain: Boolean(merged.showHeaderAddDomain ?? true),
+      contentDensity: ['comfortable', 'compact', 'dense'].includes(merged.contentDensity) ? merged.contentDensity : 'comfortable',
+      contentMaxWidth: ['1280px', '1600px', '100%'].includes(merged.contentMaxWidth) ? merged.contentMaxWidth : '1600px',
+      disabledModules,
+      customMenuLinks,
+      webhooks,
+      highContrast: Boolean(merged.highContrast),
+      colorBlindMode: ['none', 'deuteranopia', 'protanopia', 'tritanopia'].includes(merged.colorBlindMode) ? merged.colorBlindMode : 'none',
+      rtl: Boolean(merged.rtl),
+      customCss: String(merged.customCss || '').slice(0, 15000),
+    };
+  }
 
   app.get('/api/customization', requireAuth, (_req, res) => {
     const state = loadState();
-    res.json({ customization: { ...DEFAULT_CUSTOMIZATION, ...(state.customization || {}) } });
+    res.json({
+      customization: sanitizeCustomization(state.customization || {}),
+      snapshots: state.themeSnapshots || [],
+    });
   });
 
   app.put('/api/customization', requireAuth, (req, res) => {
     const state = loadState();
-    const b = req.body || {};
-    state.customization = {
-      ...DEFAULT_CUSTOMIZATION,
-      ...(state.customization || {}),
-      panelName: String(b.panelName || DEFAULT_CUSTOMIZATION.panelName).slice(0, 40),
-      tagline: String(b.tagline || DEFAULT_CUSTOMIZATION.tagline).slice(0, 40),
-      planName: String(b.planName || DEFAULT_CUSTOMIZATION.planName).slice(0, 40),
-      storageLabel: String(b.storageLabel || DEFAULT_CUSTOMIZATION.storageLabel).slice(0, 24),
-      accentColor: /^#[0-9a-fA-F]{6}$/.test(String(b.accentColor || '')) ? b.accentColor : DEFAULT_CUSTOMIZATION.accentColor,
-      logoText: String(b.logoText || 'H').slice(0, 3).toUpperCase(),
-      footerText: String(b.footerText || DEFAULT_CUSTOMIZATION.footerText).slice(0, 100),
-    };
+    state.customization = sanitizeCustomization(req.body || {}, state.customization || {});
     saveState(state);
     res.json({ ok: true, customization: state.customization });
+  });
+
+  app.get('/api/customization/snapshots', requireAuth, (_req, res) => {
+    const state = loadState();
+    res.json({ snapshots: state.themeSnapshots || [] });
+  });
+
+  app.post('/api/customization/snapshots', requireAuth, (req, res) => {
+    const state = loadState();
+    if (!Array.isArray(state.themeSnapshots)) state.themeSnapshots = [];
+    const name = String(req.body?.name || `Snapshot ${state.themeSnapshots.length + 1}`).trim().slice(0, 48);
+    const config = sanitizeCustomization(req.body?.config || state.customization || {});
+    const snap = { id: crypto.randomUUID(), name, createdAt: new Date().toISOString(), config };
+    state.themeSnapshots.unshift(snap);
+    state.themeSnapshots = state.themeSnapshots.slice(0, 20);
+    saveState(state);
+    res.status(201).json({ ok: true, snapshot: snap, snapshots: state.themeSnapshots });
+  });
+
+  app.delete('/api/customization/snapshots/:id', requireAuth, (req, res) => {
+    const state = loadState();
+    state.themeSnapshots = (state.themeSnapshots || []).filter((s) => s.id !== req.params.id);
+    saveState(state);
+    res.json({ ok: true, snapshots: state.themeSnapshots });
+  });
+
+  app.post('/api/customization/test-webhook', requireAuth, async (req, res) => {
+    const url = String(req.body?.url || '').trim();
+    const type = String(req.body?.type || 'custom');
+    if (!/^https?:\/\//i.test(url)) {
+      return res.status(400).json({ error: 'Valid http(s) webhook URL required' });
+    }
+    const payload =
+      type === 'discord'
+        ? { content: '✅ **Horeki c-Panel v4.1** webhook test succeeded!' }
+        : type === 'slack'
+          ? { text: '✅ *Horeki c-Panel v4.1* webhook test succeeded!' }
+          : { event: 'test', panel: 'Horeki c-Panel v4.1', timestamp: new Date().toISOString(), message: 'Webhook test succeeded' };
+    try {
+      const r = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(10000),
+      });
+      if (!r.ok) {
+        return res.status(400).json({ error: `Webhook endpoint returned HTTP ${r.status}` });
+      }
+      res.json({ ok: true, status: r.status });
+    } catch (err) {
+      res.status(502).json({ error: err.message || 'Webhook delivery failed' });
+    }
   });
 
   // ── 8. Crash & Error Diagnostics ──

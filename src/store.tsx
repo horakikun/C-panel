@@ -18,6 +18,7 @@ import type {
 } from "./types";
 import * as M from "./data/mock";
 import { apiFetch, getToken, setToken } from "./utils/api";
+import { DEFAULT_CUSTOMIZATION, applyCustomizationToDOM } from "./lib/themeEngine";
 
 export interface NavParams {
   [k: string]: string | boolean | number | undefined;
@@ -155,15 +156,7 @@ function pageFromPath(pathname: string): Page {
 
 const Ctx = createContext<PanelValue | null>(null);
 
-const defaultCustomization: PanelCustomization = {
-  panelName: "Horeki",
-  tagline: "c-Panel v4.0",
-  planName: "Self-Hosted Node",
-  storageLabel: "NVMe",
-  accentColor: "#8b5cf6",
-  logoText: "H",
-  footerText: "Horeki Open-Source Cloud Control Panel",
-};
+const defaultCustomization: PanelCustomization = DEFAULT_CUSTOMIZATION;
 
 const defaultPrefs: Prefs = {
   refresh: true,
@@ -299,10 +292,13 @@ export function PanelProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const setCustomization = useCallback((c: PanelCustomization) => {
-    setCustomizationState(c);
-    document.documentElement.style.setProperty("--accent", c.accentColor);
-    document.documentElement.style.setProperty("--accent-2", c.accentColor);
+    const merged = { ...DEFAULT_CUSTOMIZATION, ...c };
+    setCustomizationState(merged);
+    applyCustomizationToDOM(merged);
   }, [setCustomizationState]);
+  useEffect(() => {
+    applyCustomizationToDOM(customization);
+  }, [customization]);
   const setPrefs = useCallback((patch: Partial<Prefs>) => setPrefsState((p) => ({ ...p, ...patch })), []);
 
   useEffect(() => {

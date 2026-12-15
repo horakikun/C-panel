@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import {
   Activity, Archive, BarChart3, Bell, Bot, Boxes, Check, ChevronRight, Clock, Command, CornerDownLeft, Database, FolderOpen, Globe, Home, LayoutDashboard, LogOut, Mail, Menu,
-  Moon, Palette, PanelLeftClose, PanelLeftOpen, Plus, Search, Settings, ShieldAlert, ShieldCheck, Sparkles, Sun, Terminal, User as UserIcon, X,
+  ExternalLink, Moon, Palette, PanelLeftClose, PanelLeftOpen, Plus, Search, Settings, ShieldAlert, ShieldCheck, Sparkles, Sun, Terminal, User as UserIcon, X,
   Cloud, Package } from "lucide-react";
 import { usePanel } from "../store";
 import type { Page } from "../types";
@@ -42,14 +42,22 @@ function fmtGB(bytes: number) {
 }
 
 export function Shell({ children }: { children: React.ReactNode }) {
+  const { customization: cust } = usePanel();
+  const isRight = cust.sidebarPosition === "right";
+  const maxW = cust.contentMaxWidth === "1280px" ? "max-w-[1280px]" : cust.contentMaxWidth === "100%" ? "max-w-none" : "max-w-[1600px]";
   return (
     <div className="min-h-screen app-bg">
       <div className="noise" />
-      <div className="relative z-[1] flex min-h-screen">
+      <div className={cn("relative z-[1] flex min-h-screen", isRight && "flex-row-reverse")}>
         <DesktopSidebar />
         <div className="flex-1 min-w-0 flex flex-col">
           <Topbar />
-          <main className="flex-1 w-full max-w-[1600px] mx-auto px-4 md:px-6 lg:px-8 py-6 pb-16">{children}</main>
+          <main className={cn("flex-1 w-full mx-auto px-4 md:px-6 lg:px-8 py-6 pb-16", maxW)}>{children}</main>
+          {cust.showFooter && (
+            <footer className="px-6 py-3 border-t border-line/60 text-xs text-fg-3 text-center">
+              {cust.footerText}
+            </footer>
+          )}
         </div>
       </div>
       <MobileSidebar />
@@ -60,9 +68,10 @@ export function Shell({ children }: { children: React.ReactNode }) {
 
 /* ───────── Sidebar ───────── */
 function DesktopSidebar() {
-  const { sidebarCollapsed: c } = usePanel();
+  const { sidebarCollapsed: c, customization } = usePanel();
+  const widthPx = c ? 86 : Math.max(210, Math.min(340, customization.sidebarWidth || 268));
   return (
-    <aside className={cn("hidden lg:flex flex-col sticky top-0 h-screen p-3 shrink-0 transition-[width] duration-300", c ? "w-[86px]" : "w-[268px]")}>
+    <aside style={{ width: `${widthPx}px` }} className="hidden lg:flex flex-col sticky top-0 h-screen p-3 shrink-0 transition-[width] duration-300">
       <SidebarContent collapsed={c} />
     </aside>
   );
@@ -100,7 +109,11 @@ function SidebarContent({ collapsed }: { collapsed: boolean }) {
   return (
     <div className="glass rounded-2xl flex flex-col h-full overflow-hidden">
       <div className={cn("flex items-center gap-2.5 h-14 border-b border-line", collapsed ? "justify-center px-0" : "px-4")}>
-        <Logo size={32} />
+        {p.customization.logoUrl ? (
+          <img src={p.customization.logoUrl} alt={p.customization.panelName} className="h-8 w-8 rounded-lg object-cover shrink-0" />
+        ) : (
+          <Logo size={32} />
+        )}
         {!collapsed && (
           <div className="min-w-0 flex-1">
             <p className="text-sm font-semibold text-fg leading-none truncate">{p.customization.panelName}</p>
@@ -118,7 +131,11 @@ function SidebarContent({ collapsed }: { collapsed: boolean }) {
       )}
 
       <nav className="flex-1 overflow-y-auto px-2 py-3 space-y-4">
-        {NAV.map((sec) => (
+        {NAV.map((sec) => {
+          const disabledSet = new Set(p.customization.disabledModules || []);
+          const visibleItems = sec.items.filter((id) => !disabledSet.has(id) || id === "overview" || id === "customize" || id === "settings");
+          if (visibleItems.length === 0) return null;
+          return (
           <div key={sec.section}>
             {!collapsed ? (
               <p className="px-3 mb-1.5 text-[10px] font-semibold uppercase tracking-[0.14em] text-fg-3">{sec.section}</p>
@@ -126,7 +143,7 @@ function SidebarContent({ collapsed }: { collapsed: boolean }) {
               <div className="mx-2 mb-2 h-px bg-line" />
             )}
             <ul className="space-y-0.5">
-              {sec.items.map((id) => {
+              {visibleItems.map((id) => {
                 const meta = PAGE_META[id];
                 const active = p.page === id;
                 const b = badge(id);
@@ -155,7 +172,36 @@ function SidebarContent({ collapsed }: { collapsed: boolean }) {
               })}
             </ul>
           </div>
-        ))}
+          );
+        })}
+        {(p.customization.customMenuLinks || []).length > 0 && (
+          <div>
+            {!collapsed ? (
+              <p className="px-3 mb-1.5 text-[10px] font-semibold uppercase tracking-[0.14em] text-fg-3">Links</p>
+            ) : (
+              <div className="mx-2 mb-2 h-px bg-line" />
+            )}
+            <ul className="space-y-0.5">
+              {(p.customization.customMenuLinks || []).map((lk) => (
+                <li key={lk.id}>
+                  <a
+                    href={lk.url}
+                    target={lk.newTab ? "_blank" : undefined}
+                    rel={lk.newTab ? "noopener noreferrer" : undefined}
+                    title={collapsed ? lk.label : undefined}
+                    className={cn(
+                      "flex w-full items-center rounded-xl text-sm font-medium text-fg-2 hover:text-fg hover:bg-hover transition h-9",
+                      collapsed ? "justify-center px-0" : "gap-3 px-3"
+                    )}
+                  >
+                    <ExternalLink className="h-4 w-4 shrink-0" />
+                    {!collapsed && <span className="flex-1 text-left truncate">{lk.label}</span>}
+                  </a>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
       </nav>
 
       {!collapsed && (
@@ -205,12 +251,13 @@ function SidebarContent({ collapsed }: { collapsed: boolean }) {
 /* ───────── Topbar (Clean single-surface sticky header) ───────── */
 function Topbar() {
   const p = usePanel();
+  const c = p.customization;
   const meta = PAGE_META[p.page] || PAGE_META.overview;
   const openPalette = () => window.dispatchEvent(new CustomEvent("horeki:palette"));
   const ai = p.assistants[0];
   return (
-    <header className="sticky top-0 z-40 px-4 md:px-6 lg:px-8 pt-3 pb-1">
-      <div className="glass-2 rounded-2xl h-14 flex items-center gap-2 px-3 shadow-sm">
+    <header className={cn(c.headerSticky !== false ? "sticky top-0" : "relative", "z-40 px-4 md:px-6 lg:px-8 pt-3 pb-1")}>
+      <div className={cn("glass-2 rounded-2xl flex items-center gap-2 px-3 shadow-sm", c.headerCompact ? "h-12" : "h-14")}>
         <IconBtn icon={Menu} label="Menu" className="lg:hidden" onClick={() => p.setMobileNavOpen(true)} />
         <div className="flex items-center gap-1.5 text-sm min-w-0">
           <button onClick={() => p.navigate("overview")} className="p-1 text-fg-3 hover:text-fg transition" aria-label="Home">
@@ -220,26 +267,34 @@ function Topbar() {
           <span className="font-medium text-fg truncate">{meta.label}</span>
         </div>
         <div className="flex-1" />
-        <button onClick={openPalette} className="hidden md:flex items-center gap-2 h-9 px-3 rounded-xl border border-line bg-field text-xs text-fg-3 hover:border-line-2 hover:text-fg-2 w-64 transition">
-          <Search className="h-3.5 w-3.5" />
-          <span className="flex-1 text-left">Search panel…</span>
-          <Kbd>⌘K</Kbd>
-        </button>
-        <IconBtn icon={Search} label="Search" className="md:hidden" onClick={openPalette} />
-        <Button
-          variant="subtle"
-          size="sm"
-          icon={Sparkles}
-          onClick={() => (ai ? p.setAiOpen(true) : p.navigate("ai", { attach: true }))}
-        >
-          <span className="hidden sm:inline">{ai ? `Ask ${ai.name}` : "Attach AI"}</span>
-          <span className="sm:hidden">AI</span>
-        </Button>
+        {c.showHeaderSearch !== false && (
+          <>
+            <button onClick={openPalette} className="hidden md:flex items-center gap-2 h-9 px-3 rounded-xl border border-line bg-field text-xs text-fg-3 hover:border-line-2 hover:text-fg-2 w-64 transition">
+              <Search className="h-3.5 w-3.5" />
+              <span className="flex-1 text-left">Search panel…</span>
+              <Kbd>⌘K</Kbd>
+            </button>
+            <IconBtn icon={Search} label="Search" className="md:hidden" onClick={openPalette} />
+          </>
+        )}
+        {c.showHeaderAi !== false && (
+          <Button
+            variant="subtle"
+            size="sm"
+            icon={Sparkles}
+            onClick={() => (ai ? p.setAiOpen(true) : p.navigate("ai", { attach: true }))}
+          >
+            <span className="hidden sm:inline">{ai ? `Ask ${ai.name}` : "Attach AI"}</span>
+            <span className="sm:hidden">AI</span>
+          </Button>
+        )}
         <IconBtn icon={p.theme === "dark" ? Sun : Moon} label="Toggle theme" onClick={() => p.setTheme(p.theme === "dark" ? "light" : "dark")} />
         <Notifications />
-        <Button size="sm" icon={Plus} onClick={() => p.navigate("domains", { create: true })} className="hidden sm:inline-flex">
-          Add domain
-        </Button>
+        {c.showHeaderAddDomain !== false && (
+          <Button size="sm" icon={Plus} onClick={() => p.navigate("domains", { create: true })} className="hidden sm:inline-flex">
+            Add domain
+          </Button>
+        )}
       </div>
     </header>
   );

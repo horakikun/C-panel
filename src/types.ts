@@ -217,12 +217,70 @@ export interface Prefs {
   ipWhitelist: string[];
 }
 
+export interface CustomMenuLink {
+  id: string;
+  label: string;
+  url: string;
+  newTab: boolean;
+}
+
+export interface WebhookChannel {
+  id: string;
+  name: string;
+  type: "discord" | "slack" | "telegram" | "custom";
+  url: string;
+  enabled: boolean;
+  events: string[];
+}
+
+export interface ThemeSnapshot {
+  id: string;
+  name: string;
+  createdAt: string;
+  config: PanelCustomization;
+}
+
 export interface PanelCustomization {
   panelName: string;
   tagline: string;
   planName: string;
   storageLabel: string;
   accentColor: string;
+  secondaryColor?: string;
+  okColor?: string;
+  warnColor?: string;
+  badColor?: string;
+  infoColor?: string;
+  bgOverride?: string;
+  bg2Override?: string;
+  skinId?: string;
   logoText: string;
+  logoUrl?: string;
+  faviconUrl?: string;
   footerText: string;
+  showFooter?: boolean;
+  fontFamily?: string;
+  monoFont?: string;
+  fontScale?: number;
+  borderRadius?: number;
+  cardStyle?: "glass" | "solid" | "bordered" | "flat";
+  bgPattern?: "grid" | "dots" | "mesh" | "none";
+  noiseOpacity?: number;
+  animSpeed?: number;
+  sidebarPosition?: "left" | "right";
+  sidebarWidth?: number;
+  headerSticky?: boolean;
+  headerCompact?: boolean;
+  showHeaderSearch?: boolean;
+  showHeaderAi?: boolean;
+  showHeaderAddDomain?: boolean;
+  contentDensity?: "comfortable" | "compact" | "dense";
+  contentMaxWidth?: "1280px" | "1600px" | "100%";
+  disabledModules?: Page[];
+  customMenuLinks?: CustomMenuLink[];
+  webhooks?: WebhookChannel[];
+  highContrast?: boolean;
+  colorBlindMode?: "none" | "deuteranopia" | "protanopia" | "tritanopia";
+  rtl?: boolean;
+  customCss?: string;
 }

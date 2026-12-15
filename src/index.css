@@ -305,3 +305,84 @@
     transition-duration: 0.01ms !important;
   }
 }
+
+/* ───────────────────────── v4.1 Customization Engine Extensions ───────────────────────── */
+:root {
+  --radius-base: 16px;
+  --noise-opacity: 0.04;
+  --anim-mult: 1;
+}
+
+.noise {
+  opacity: var(--noise-opacity, 0.04) !important;
+}
+
+/* Card surface presets */
+[data-card-style="solid"] .glass {
+  background: var(--bg-2);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+[data-card-style="bordered"] .glass {
+  background: color-mix(in oklab, var(--bg-2) 85%, transparent);
+  border-color: var(--line-2);
+  box-shadow: none;
+}
+[data-card-style="flat"] .glass {
+  background: var(--field);
+  border-color: transparent;
+  box-shadow: none;
+  backdrop-filter: none;
+}
+
+/* Dynamic border radius override */
+.glass, .glass-2 {
+  border-radius: var(--radius-base, 16px);
+}
+
+/* Background patterns */
+[data-bg-pattern="none"] .app-bg::after {
+  background-image: none;
+}
+[data-bg-pattern="dots"] .app-bg::after {
+  background-image: radial-gradient(var(--line-2) 1px, transparent 1px);
+  background-size: 24px 24px;
+}
+[data-bg-pattern="mesh"] .app-bg::before {
+  background:
+    radial-gradient(900px 600px at 10% 0%, color-mix(in oklab, var(--accent) 28%, transparent), transparent 60%),
+    radial-gradient(800px 600px at 95% 15%, color-mix(in oklab, var(--info) 22%, transparent), transparent 55%),
+    radial-gradient(900px 600px at 50% 100%, color-mix(in oklab, var(--ok) 15%, transparent), transparent 60%);
+}
+
+/* Density modes */
+[data-density="compact"] main {
+  padding-top: 1rem;
+  padding-bottom: 2.5rem;
+}
+[data-density="dense"] main {
+  padding-top: 0.75rem;
+  padding-bottom: 2rem;
+}
+[data-density="dense"] td,
+[data-density="dense"] th {
+  padding-top: 0.45rem;
+  padding-bottom: 0.45rem;
+}
+
+/* Accessibility: High Contrast & Color-Blind Modes */
+[data-high-contrast="true"] {
+  --line: rgba(255, 255, 255, 0.28);
+  --line-2: rgba(255, 255, 255, 0.45);
+  --text-2: #e2e8f0;
+  --text-3: #cbd5e1;
+}
+[data-theme="light"][data-high-contrast="true"] {
+  --line: rgba(0, 0, 0, 0.3);
+  --line-2: rgba(0, 0, 0, 0.55);
+  --text-2: #0f172a;
+  --text-3: #1e293b;
+}
+[data-colorblind="deuteranopia"] body { filter: saturate(0.85) hue-rotate(-14deg); }
+[data-colorblind="protanopia"] body { filter: saturate(0.82) hue-rotate(12deg); }
+[data-colorblind="tritanopia"] body { filter: saturate(0.85) hue-rotate(42deg); }
