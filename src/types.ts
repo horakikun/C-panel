@@ -12,27 +12,18 @@ export type Page =
   | "logs"
   | "terminal"
   | "cloudflare"
-  | "deploy"
+  | "projects"
+  | "analytics"
+  | "security"
+  | "customize"
   | "settings"
-  | "apps"
-  | "studio";
-
-export interface StudioConfig {
-  brandName: string;
-  brandSubtitle: string;
-  accent: string;
-  accentHover: string;
-  density: "comfortable" | "compact";
-  fontScale: number;
-  startPage: Page;
-  hiddenPages: Page[];
-}
+  | "apps";
 
 export type DomainStatus = "active" | "provisioning" | "suspended";
 
 export interface DnsRecord {
   id: string;
-  type: "A" | "AAAA" | "CNAME" | "MX" | "TXT";
+  type: "A" | "AAAA" | "CNAME" | "MX" | "TXT" | "NS";
   host: string;
   value: string;
   ttl: number;
@@ -103,6 +94,7 @@ export interface Database {
 }
 
 export type ProviderId =
+  | "nvidia"
   | "openai"
   | "anthropic"
   | "gemini"
@@ -191,6 +183,8 @@ export interface EmailAccount {
   used: number;
   forwarders: string[];
   status: "active" | "suspended";
+  provisioned?: boolean;
+  provisionedAt?: string;
 }
 
 export interface CronJob {
@@ -202,6 +196,8 @@ export interface CronJob {
   nextRun: string;
   status: "active" | "paused";
   notify: boolean;
+  lastExitCode?: number | null;
+  lastRunOk?: boolean;
 }
 
 export interface Backup {
@@ -223,4 +219,72 @@ export interface Prefs {
   billingAlerts: boolean;
   twoFactor: boolean;
   ipWhitelist: string[];
+}
+
+export interface CustomMenuLink {
+  id: string;
+  label: string;
+  url: string;
+  newTab: boolean;
+}
+
+export interface WebhookChannel {
+  id: string;
+  name: string;
+  type: "discord" | "slack" | "telegram" | "custom";
+  url: string;
+  enabled: boolean;
+  events: string[];
+}
+
+export interface ThemeSnapshot {
+  id: string;
+  name: string;
+  createdAt: string;
+  config: PanelCustomization;
+}
+
+export interface PanelCustomization {
+  panelName: string;
+  tagline: string;
+  planName: string;
+  storageLabel: string;
+  accentColor: string;
+  secondaryColor?: string;
+  okColor?: string;
+  warnColor?: string;
+  badColor?: string;
+  infoColor?: string;
+  bgOverride?: string;
+  bg2Override?: string;
+  skinId?: string;
+  logoText: string;
+  logoUrl?: string;
+  faviconUrl?: string;
+  footerText: string;
+  showFooter?: boolean;
+  fontFamily?: string;
+  monoFont?: string;
+  fontScale?: number;
+  borderRadius?: number;
+  cardStyle?: "glass" | "solid" | "bordered" | "flat";
+  bgPattern?: "grid" | "dots" | "mesh" | "none";
+  noiseOpacity?: number;
+  animSpeed?: number;
+  sidebarPosition?: "left" | "right";
+  sidebarWidth?: number;
+  headerSticky?: boolean;
+  headerCompact?: boolean;
+  showHeaderSearch?: boolean;
+  showHeaderAi?: boolean;
+  showHeaderAddDomain?: boolean;
+  contentDensity?: "comfortable" | "compact" | "dense";
+  contentMaxWidth?: "1280px" | "1600px" | "100%";
+  disabledModules?: Page[];
+  customMenuLinks?: CustomMenuLink[];
+  webhooks?: WebhookChannel[];
+  highContrast?: boolean;
+  colorBlindMode?: "none" | "deuteranopia" | "protanopia" | "tritanopia";
+  rtl?: boolean;
+  customCss?: string;
 }

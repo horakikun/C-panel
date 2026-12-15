@@ -1,22 +1,6 @@
-import { useEffect, useId, useRef, useState, type MouseEvent } from "react";
+import { useId, useState, type MouseEvent } from "react";
 import { cn } from "../utils/cn";
-
-export function useSize<T extends HTMLElement>() {
-  const ref = useRef<T>(null);
-  const [size, setSize] = useState({ w: 0, h: 0 });
-  useEffect(() => {
-    const el = ref.current;
-    if (!el) return;
-    const ro = new ResizeObserver((entries) => {
-      const r = entries[0].contentRect;
-      setSize({ w: r.width, h: r.height });
-    });
-    ro.observe(el);
-    setSize({ w: el.clientWidth, h: el.clientHeight });
-    return () => ro.disconnect();
-  }, []);
-  return [ref, size] as const;
-}
+import { useSize } from "./useSize";
 
 function smoothPath(pts: { x: number; y: number }[]) {
   if (!pts.length) return "";
@@ -297,16 +281,21 @@ export function Donut({ segments, size = 120, thickness = 14, center }: { segmen
   const total = Math.max(1, segments.reduce((a, s) => a + s.value, 0));
   const r = (size - thickness) / 2;
   const c = 2 * Math.PI * r;
-  let offset = 0;
+  const offsets = segments.map((s) => {
+    const len = (s.value / total) * c;
+    return len;
+  });
   return (
     <div className="relative shrink-0" style={{ width: size, height: size }}>
       <svg width={size} height={size} className="-rotate-90">
         <circle cx={size / 2} cy={size / 2} r={r} fill="none" stroke="var(--field)" strokeWidth={thickness} />
-        {segments.map((s) => {
-          const len = (s.value / total) * c;
-          const el = <circle key={s.label} cx={size / 2} cy={size / 2} r={r} fill="none" stroke={s.color} strokeWidth={thickness} strokeDasharray={`${len} ${c - len}`} strokeDashoffset={-offset} strokeLinecap="butt" className="transition-all duration-700" />;
-          offset += len;
-          return el;
+        {segments.map((s, i) => {
+          let offset = 0;
+          for (let j = 0; j < i; j++) offset += offsets[j];
+          const len = offsets[i];
+          return (
+            <circle key={s.label} cx={size / 2} cy={size / 2} r={r} fill="none" stroke={s.color} strokeWidth={thickness} strokeDasharray={`${len} ${c - len}`} strokeDashoffset={-offset} strokeLinecap="butt" className="transition-all duration-700" />
+          );
         })}
       </svg>
       {center && (

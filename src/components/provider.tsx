@@ -2,7 +2,9 @@ import type { Provider, ProviderId } from "../types";
 import { PROVIDERS } from "../data/mock";
 import { cn } from "../utils/cn";
 
-export const providerOf = (id: ProviderId): Provider => PROVIDERS.find((x) => x.id === id) ?? PROVIDERS[0];
+export function providerOf(id: ProviderId): Provider {
+  return PROVIDERS.find((x) => x.id === id) ?? PROVIDERS[0];
+}
 
 export function ProviderMark({ provider, size = 36, className }: { provider: ProviderId; size?: number; className?: string }) {
   const p = providerOf(provider);

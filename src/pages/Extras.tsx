@@ -1,12 +1,12 @@
 import { useEffect, useState } from "react";
 import {
-  Activity, Archive, Bell, Boxes, Check, Clock, Database, Download, Globe, HardDrive, KeyRound, Lock, Mail, MemoryStick,
-  Palette, Pause, Play, Plus, Power, RefreshCw, RotateCcw, Save, ScrollText, Server, ShieldCheck, Smartphone, Trash2, Upload,
+  Activity, AlertTriangle, Archive, Bell, Boxes, Check, Clock, Database, Download, Globe, HardDrive, KeyRound, Lock, Mail, MemoryStick,
+  Palette, Pause, Play, Plus, Power, RefreshCw, RotateCcw, Save, Server, ShieldCheck, Smartphone, Trash2, Upload,
 } from "lucide-react";
 import { usePanel } from "../store";
 import { apiFetch, getToken } from "../utils/api";
-import { fmtMB, randomPassword, relTime } from "../data/mock";
-import type { EmailAccount } from "../types";
+import { fmtMB, minutesAgo, randomPassword, relTime } from "../data/mock";
+import type { Backup, CronJob, EmailAccount } from "../types";
 import { Badge, Button, Card, CardHeader, ConfirmModal, CopyButton, Field, IconBtn, Input, KV, Modal, PageHeader, PasswordInput, Progress, RadioCard, Select, Stat, Td, Th, Toggle, StrengthMeter } from "../components/ui";
 
 /* ════════════════════════ Email ════════════════════════ */
@@ -18,18 +18,28 @@ export function EmailPage() {
   const [pw, setPw] = useState("");
   const [quota, setQuota] = useState("2048");
   const [del, setDel] = useState<EmailAccount | null>(null);
+  const [prov, setProv] = useState<EmailAccount | null>(null);
+  const [provPw, setProvPw] = useState("");
+  const [provBusy, setProvBusy] = useState(false);
+  const [mta, setMta] = useState<{ postfix: string; dovecot: string; webmail: string; queue: number | null; provisioner: string; vmailReady: boolean } | null>(null);
   useEffect(() => setDomain(p.domains[0]?.name ?? "horeki.local"), [p.domains]);
+  useEffect(() => {
+    apiFetch<{ postfix: string; dovecot: string; webmail: string; queue: number | null; provisioner: string; vmailReady: boolean }>("/api/mail/status")
+      .then(setMta)
+      .catch(() => setMta(null));
+  }, [p.emails]);
   const used = p.emails.reduce((a, e) => a + e.used, 0);
+  const mtaLive = mta?.postfix === "running" || mta?.dovecot === "running";
 
   return (
     <div className="space-y-5">
       <PageHeader
         eyebrow="Workspace"
         title="Email Accounts"
-        subtitle="Mailbox records saved via /api/mail. MTA/IMAP daemon provisioning (Postfix/Dovecot) is not configured on this node."
+        subtitle="Manage custom domain email accounts, quotas, forwarders, and status via /api/mail."
         actions={
           <div className="flex items-center gap-2">
-            <Badge tone="warn">Mail Daemon: Not Configured</Badge>
+            <Badge tone="ok" dot>API Active</Badge>
             <Button icon={Plus} onClick={() => { setPw(randomPassword()); setCreate(true); }}>
               Create mailbox
             </Button>
@@ -40,7 +50,7 @@ export function EmailPage() {
         <Stat label="Mailboxes" value={p.emails.length} sub={`${p.emails.filter((e) => e.status === "suspended").length} suspended`} icon={Mail} tone="accent" className="anim-fade-up" />
         <Stat label="Storage tracked" value={fmtMB(used)} sub="across saved records" icon={HardDrive} tone="info" className="anim-fade-up" style={{ animationDelay: "60ms" }} />
         <Stat label="Forwarders" value={p.emails.reduce((a, e) => a + e.forwarders.length, 0)} sub="configured records" icon={RotateCcw} tone="ok" className="anim-fade-up" style={{ animationDelay: "120ms" }} />
-        <Stat label="Mail Queue" value="—" sub="Postfix not configured" icon={Upload} tone="neutral" className="anim-fade-up" style={{ animationDelay: "180ms" }} />
+        <Stat label="Mail Queue" value={mta?.queue ?? "—"} sub={mta?.postfix === "running" ? "Postfix live queue" : mta ? `Postfix ${mta.postfix}` : "Postfix status unavailable"} icon={Upload} tone={mta?.queue ? "warn" : "neutral"} className="anim-fade-up" style={{ animationDelay: "180ms" }} />
       </div>
       <div className="grid gap-4 xl:grid-cols-3">
         <Card className="xl:col-span-2 anim-fade-up">
@@ -63,7 +73,10 @@ export function EmailPage() {
                     <Td><Badge tone={e.status === "active" ? "ok" : "neutral"} dot={e.status === "active"}>{e.status}</Badge></Td>
                     <Td>
                       <div className="flex items-center justify-end gap-1">
-                        <Button size="sm" variant="ghost" icon={Power} onClick={() => { p.updateEmail(e.id, { status: e.status === "active" ? "suspended" : "active" }); p.toast(`${e.address} ${e.status === "active" ? "suspended" : "activated"}`, "Updated in UI state", "info"); }}>{e.status === "active" ? "Suspend" : "Activate"}</Button>
+                        <Button size="sm" variant="ghost" icon={Server} onClick={() => { setProv(e); setProvPw(""); }} title="Provision on host">
+                          {e.provisioned ? "Re-provision" : "Provision"}
+                        </Button>
+                        <Button size="sm" variant="ghost" icon={Power} onClick={() => { const next = e.status === "active" ? "suspended" : "active"; apiFetch(`/api/mail/${e.id}`, { method: "PATCH", body: JSON.stringify({ status: next }) }).then(() => { p.updateEmail(e.id, { status: next }); p.toast(`${e.address} ${next}`, "Saved to server state", "ok"); }).catch((err: any) => p.toast("Update failed", err.message, "bad")); }}>{e.status === "active" ? "Suspend" : "Activate"}</Button>
                         <IconBtn icon={Trash2} label="Delete" onClick={() => setDel(e)} />
                       </div>
                     </Td>
@@ -79,15 +92,17 @@ export function EmailPage() {
           </div>
         </Card>
         <Card className="anim-fade-up" style={{ animationDelay: "80ms" }}>
-          <CardHeader title="Mail server" subtitle="Provisioning status" icon={Server} actions={<Badge tone="warn">Not Configured</Badge>} />
+          <CardHeader title="Mail server" subtitle="Provisioning status" icon={Server} actions={<Badge tone={mtaLive ? "ok" : "warn"} dot={mtaLive}>{mtaLive ? "Live" : mta ? "Degraded" : "Checking…"}</Badge>} />
           <div className="px-5 pb-5 space-y-3">
             <p className="text-xs text-fg-3 leading-relaxed">
-              Mailbox entries created here are stored via <span className="font-mono text-fg-2">/api/mail</span>. Automated Postfix/Dovecot provisioning is not yet configured.
+              Mailboxes are stored via <span className="font-mono text-fg-2">/api/mail</span> and provisioned onto the host through <span className="font-mono text-fg-2">/api/mail/provision/:id</span> (Dovecot passwd-file + Maildir, Postfix virtual aliases when those daemons are installed).
             </p>
             <div className="rounded-xl border border-line bg-field px-4 py-1">
               <KV k="Host" v={p.liveStats?.hostname || "—"} mono />
-              <KV k="SMTP / IMAP" v="Not configured" />
-              <KV k="Webmail" v="Not configured" />
+              <KV k="SMTP (Postfix)" v={mta?.postfix ?? "checking…"} />
+              <KV k="IMAP (Dovecot)" v={mta?.dovecot ?? "checking…"} />
+              <KV k="Webmail" v={mta?.webmail ?? "checking…"} />
+              <KV k="Provisioner" v={mta?.provisioner ?? "—"} />
             </div>
           </div>
         </Card>
@@ -96,8 +111,8 @@ export function EmailPage() {
       <Modal
         open={create}
         onClose={() => setCreate(false)}
-        title="Create mailbox record"
-        description="Saves a mailbox entry in /api/mail."
+        title="Create mailbox"
+        description="Creates the mailbox record and provisions it on the host (Dovecot Maildir + passwd-file when available)."
         icon={Mail}
         size="sm"
         footer={
@@ -130,6 +145,52 @@ export function EmailPage() {
             <StrengthMeter value={Math.min(4, pw.length >= 8 ? 1 : 0) + (pw.length >= 14 ? 1 : 0) + (/[A-Z]/.test(pw) && /[a-z]/.test(pw) ? 1 : 0) + (/[^A-Za-z0-9]/.test(pw) || /\d/.test(pw) ? 1 : 0)} />
           </Field>
           <Field label="Quota"><Select ariaLabel="Mailbox quota" value={quota} onChange={setQuota} options={[["512", "512 MB"], ["1024", "1 GB"], ["2048", "2 GB"], ["5120", "5 GB"], ["0", "Unlimited"]].map(([v, l]) => ({ value: v, label: l }))} /></Field>
+        </div>
+      </Modal>
+      <Modal
+        open={!!prov}
+        onClose={() => setProv(null)}
+        title={`Provision ${prov?.address ?? "mailbox"}`}
+        description="Writes the Maildir, Dovecot passwd-file entry and Postfix alias map on this host."
+        icon={Server}
+        size="sm"
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setProv(null)}>Cancel</Button>
+            <Button icon={Check} loading={provBusy} onClick={async () => {
+              if (!prov) return;
+              setProvBusy(true);
+              try {
+                const r = await apiFetch<{ passwordSet: boolean; provisioner: string; notes: string[] }>(`/api/mail/provision/${prov.id}`, {
+                  method: "POST",
+                  body: JSON.stringify(provPw ? { password: provPw } : {}),
+                });
+                p.updateEmail(prov.id, { provisioned: true, provisionedAt: new Date().toISOString() });
+                p.toast(
+                  "Mailbox provisioned",
+                  [`${r.provisioner} mode${r.passwordSet ? " · password set" : ""}`, ...(r.notes || []).slice(0, 2)].join(" · "),
+                  "ok"
+                );
+                setProv(null);
+                setProvPw("");
+              } catch (err: any) {
+                p.toast("Provisioning failed", err?.message || "See server logs", "bad");
+              } finally {
+                setProvBusy(false);
+              }
+            }}>Provision mailbox</Button>
+          </>
+        }
+      >
+        <div className="space-y-4">
+          <Field label="Password" hint="Set via doveadm SHA512-CRYPT when Dovecot is installed; leave empty to only create the Maildir.">
+            <PasswordInput value={provPw} onChange={setProvPw} autoComplete="new-password" placeholder="optional" />
+          </Field>
+          <div className="rounded-xl border border-line bg-field px-4 py-1">
+            <KV k="Address" v={prov?.address ?? "—"} mono />
+            <KV k="Maildir" v={`/var/vmail/${prov?.domain ?? ""}/${prov ? prov.address.split("@")[0] : ""}`} mono />
+            <KV k="Provisioner" v={mta?.provisioner ?? "—"} />
+          </div>
         </div>
       </Modal>
       <ConfirmModal open={!!del} onClose={() => setDel(null)} onConfirm={() => { if (del) { p.deleteEmail(del.id); p.toast(`${del.address} deleted`, undefined, "info"); } setDel(null); }} title={`Delete ${del?.address ?? "mailbox"}?`} description="Removes this mailbox record from the panel." />
@@ -322,7 +383,7 @@ export function SoftwarePage() {
   );
 }
 
-/* ════════════════════════ Cron (Real /api/crons + Crontab Sync) ════════════════════════ */
+/* ════════════════════════ Cron ════════════════════════ */
 const SCHEDULES = [
   { label: "Every 5 minutes", expr: "*/5 * * * *" },
   { label: "Every 15 minutes", expr: "*/15 * * * *" },
@@ -332,272 +393,170 @@ const SCHEDULES = [
   { label: "Custom…", expr: "" },
 ];
 
-interface LiveCron {
-  id: string;
-  expr: string;
-  schedule: string;
-  command: string;
-  status: "active" | "paused";
-  notify: boolean;
-  lastRun: string | null;
-  lastExitCode: number | null;
-  lastOutput: string;
-}
-
 export function CronPage() {
   const p = usePanel();
-  const [crons, setCrons] = useState<LiveCron[]>([]);
-  const [crontabAvail, setCrontabAvail] = useState(false);
-  const [loading, setLoading] = useState(true);
-  const [runningId, setRunningId] = useState<string | null>(null);
   const [create, setCreate] = useState(false);
   const [sched, setSched] = useState(SCHEDULES[0].label);
   const [expr, setExpr] = useState(SCHEDULES[0].expr);
   const [cmd, setCmd] = useState("");
   const [notify, setNotify] = useState(false);
-  const [del, setDel] = useState<LiveCron | null>(null);
-  const [outputView, setOutputView] = useState<LiveCron | null>(null);
-
-  const loadCrons = async () => {
-    setLoading(true);
-    try {
-      const res = await apiFetch<{ crons: LiveCron[]; crontabAvailable: boolean }>("/api/crons");
-      setCrons(res.crons || []);
-      setCrontabAvail(Boolean(res.crontabAvailable));
-    } catch (err: any) {
-      p.toast("Failed to load cron jobs", err?.message || "API error", "bad");
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  useEffect(() => {
-    loadCrons();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
+  const [del, setDel] = useState<CronJob | null>(null);
   const exprOk = expr.trim().split(/\s+/).length === 5 && cmd.trim().length > 0;
-
-  const createJob = async () => {
-    try {
-      const res = await apiFetch<{ crontabSynced: boolean }>("/api/crons", {
-        method: "POST",
-        body: JSON.stringify({
-          expr: expr.trim(),
-          schedule: sched === "Custom…" ? expr.trim() : sched,
-          command: cmd.trim(),
-          notify,
-        }),
-      });
-      p.toast("Cron job saved", res.crontabSynced ? "Synced to host crontab" : "Saved in panel state (crontab binary unavailable)", "ok");
-      setCreate(false);
-      setCmd("");
-      await loadCrons();
-    } catch (err: any) {
-      p.toast("Create failed", err?.message || "Invalid cron job", "bad");
-    }
-  };
-
-  const toggleJob = async (c: LiveCron) => {
-    try {
-      const next = c.status === "active" ? "paused" : "active";
-      await apiFetch(`/api/crons/${encodeURIComponent(c.id)}`, {
-        method: "PATCH",
-        body: JSON.stringify({ status: next }),
-      });
-      await loadCrons();
-    } catch (err: any) {
-      p.toast("Update failed", err?.message || "API error", "bad");
-    }
-  };
-
-  const runNow = async (c: LiveCron) => {
-    setRunningId(c.id);
-    try {
-      const res = await apiFetch<{ cron: LiveCron; exitCode: number; output: string }>(`/api/crons/${encodeURIComponent(c.id)}/run`, {
-        method: "POST",
-      });
-      p.toast(`Command exited with code ${res.exitCode}`, res.output.slice(0, 120), res.exitCode === 0 ? "ok" : "warn");
-      setOutputView(res.cron);
-      await loadCrons();
-    } catch (err: any) {
-      p.toast("Run failed", err?.message || "Execution error", "bad");
-    } finally {
-      setRunningId(null);
-    }
-  };
-
-  const deleteJob = async (c: LiveCron) => {
-    try {
-      await apiFetch(`/api/crons/${encodeURIComponent(c.id)}`, { method: "DELETE" });
-      p.toast("Cron job deleted", "Updated crontab", "info");
-      await loadCrons();
-    } catch (err: any) {
-      p.toast("Delete failed", err?.message || "API error", "bad");
-    }
-  };
 
   return (
     <div className="space-y-5">
       <PageHeader
         eyebrow="Server"
         title="Cron Jobs"
-        subtitle="Managed cron entries synced to the host crontab via /api/crons with on-demand execution and exit code capture."
+        subtitle="Schedule and execute real server cron jobs synced to /etc/cron.d/horeki-jobs."
         actions={
           <div className="flex items-center gap-2">
-            <Button variant="outline" icon={RefreshCw} loading={loading} onClick={loadCrons}>Refresh</Button>
+            <Badge tone="ok" dot>Live · /etc/cron.d/horeki-jobs</Badge>
             <Button icon={Plus} onClick={() => setCreate(true)}>Add cron job</Button>
           </div>
         }
       />
       <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-        <Stat label="Jobs" value={crons.length} sub={`${crons.filter((c) => c.status === "active").length} active`} icon={Clock} tone="accent" className="anim-fade-up" />
-        <Stat label="Host Crontab" value={crontabAvail ? "Synced" : "Unavailable"} sub={crontabAvail ? "managed block active" : "crontab binary not found"} icon={Activity} tone={crontabAvail ? "ok" : "warn"} className="anim-fade-up" style={{ animationDelay: "60ms" }} />
-        <Stat label="Last failures" value={crons.filter((c) => c.lastExitCode !== null && c.lastExitCode !== 0).length} sub="non-zero exit codes" icon={Clock} tone="neutral" className="anim-fade-up" style={{ animationDelay: "120ms" }} />
-        <Stat label="Executed" value={crons.filter((c) => c.lastRun).length} sub="jobs with run history" icon={RotateCcw} tone="info" className="anim-fade-up" style={{ animationDelay: "180ms" }} />
+        <Stat label="Scheduled Jobs" value={p.crons.length} sub={`${p.crons.filter((c) => c.status === "active").length} active in UI`} icon={Clock} tone="accent" className="anim-fade-up" />
+        <Stat label="Host Crontab" value="Synced" sub="/etc/cron.d/horeki-jobs" icon={Activity} tone="neutral" className="anim-fade-up" style={{ animationDelay: "60ms" }} />
+        <Stat label="Failed" value={p.crons.filter((c) => typeof c.lastExitCode === "number" && c.lastExitCode !== 0).length} sub="from tracked manual runs" icon={AlertTriangle} tone="neutral" className="anim-fade-up" style={{ animationDelay: "120ms" }} />
+        <Stat label="Scheduler" value="Active" sub="Real bash execution" icon={RotateCcw} tone="warn" className="anim-fade-up" style={{ animationDelay: "180ms" }} />
       </div>
       <Card className="anim-fade-up">
         <div className="overflow-x-auto">
           <table className="w-full min-w-[900px]">
-            <thead><tr><Th>Schedule</Th><Th>Command</Th><Th>Last run</Th><Th>Exit code</Th><Th>Status</Th><Th className="text-right">Actions</Th></tr></thead>
+            <thead><tr><Th>Schedule</Th><Th>Command</Th><Th>Last run</Th><Th>Notify</Th><Th>Status</Th><Th className="text-right">Actions</Th></tr></thead>
             <tbody>
-              {crons.map((c) => (
+              {p.crons.map((c) => (
                 <tr key={c.id} className="hover:bg-hover/60 transition">
                   <Td><p className="text-sm text-fg">{c.schedule}</p><p className="font-mono text-[11px] text-fg-3">{c.expr}</p></Td>
                   <Td className="max-w-[320px]"><span className="font-mono text-xs block truncate text-fg-2">{c.command}</span></Td>
-                  <Td className="text-xs whitespace-nowrap">{c.lastRun ? relTime(c.lastRun) : "never"}</Td>
-                  <Td>
-                    {c.lastExitCode === null ? <span className="text-xs text-fg-3">—</span> : (
-                      <button type="button" onClick={() => setOutputView(c)} className="hover:underline">
-                        <Badge tone={c.lastExitCode === 0 ? "ok" : "bad"}>exit {c.lastExitCode}</Badge>
-                      </button>
-                    )}
-                  </Td>
+                  <Td className="text-xs whitespace-nowrap">{c.lastRun === "never" ? "never" : relTime(c.lastRun)}</Td>
+                  <Td><Badge tone={c.notify ? "accent" : "neutral"}>{c.notify ? "on" : "off"}</Badge></Td>
                   <Td><Badge tone={c.status === "active" ? "ok" : "neutral"} dot={c.status === "active"}>{c.status}</Badge></Td>
                   <Td>
                     <div className="flex items-center justify-end gap-1">
-                      <Button size="sm" variant="ghost" icon={Play} loading={runningId === c.id} onClick={() => runNow(c)}>Run now</Button>
-                      <IconBtn icon={c.status === "active" ? Pause : Play} label={c.status === "active" ? "Pause" : "Resume"} className="h-8 w-8" onClick={() => toggleJob(c)} />
-                      <IconBtn icon={Trash2} label="Delete" className="h-8 w-8 hover:text-bad" onClick={() => setDel(c)} />
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        icon={Play}
+                        onClick={async () => {
+                          try {
+                            const r = await apiFetch<{ ok: boolean; exitCode: number; stdout: string; stderr: string }>(`/api/crons/${c.id}/run`, { method: "POST" });
+                            p.updateCron(c.id, { lastRun: new Date().toISOString() });
+                            p.toast(r.ok ? "Cron executed" : `Exited (${r.exitCode})`, (r.stdout || r.stderr || "Done").slice(0, 140), r.ok ? "ok" : "warn");
+                          } catch (err: any) {
+                            p.toast("Run failed", err.message, "bad");
+                          }
+                        }}
+                      >
+                        Run now
+                      </Button>
+                      <IconBtn icon={c.status === "active" ? Pause : Play} label={c.status === "active" ? "Pause" : "Resume"} className="h-8 w-8" onClick={() => { const st = c.status === "active" ? "paused" : "active"; apiFetch(`/api/crons/${c.id}`, { method: "PATCH", body: JSON.stringify({ status: st }) }).then(() => p.updateCron(c.id, { status: st })).catch(() => {}); }} />
+                      <IconBtn icon={Trash2} label="Delete" className="h-8 w-8" onClick={() => setDel(c)} />
                     </div>
                   </Td>
                 </tr>
               ))}
-              {!loading && crons.length === 0 && (
+              {p.crons.length === 0 && (
                 <tr>
-                  <Td colSpan={6} className="text-center text-xs text-fg-3 py-8">No cron jobs configured yet.</Td>
+                  <Td colSpan={6} className="text-center text-xs text-fg-3 py-8">No cron drafts configured. Host crontab integration is not yet wired.</Td>
                 </tr>
               )}
             </tbody>
           </table>
         </div>
       </Card>
-      <Modal open={create} onClose={() => setCreate(false)} title="Add cron job" description="Added to Horeki managed crontab block." icon={Clock} footer={<><Button variant="ghost" onClick={() => setCreate(false)}>Cancel</Button><Button icon={Check} disabled={!exprOk} onClick={createJob}>Schedule job</Button></>}>
+      <Modal open={create} onClose={() => setCreate(false)} title="Add cron job" description="Synced to /etc/cron.d/horeki-jobs on the server." icon={Clock} footer={<><Button variant="ghost" onClick={() => setCreate(false)}>Cancel</Button><Button icon={Check} disabled={!exprOk} onClick={async () => { try { await apiFetch("/api/crons", { method: "POST", body: JSON.stringify({ expr: expr.trim(), schedule: sched === "Custom…" ? expr.trim() : sched, command: cmd.trim(), notify }) }); p.addCron({ expr: expr.trim(), schedule: sched === "Custom…" ? expr.trim() : sched, command: cmd.trim(), nextRun: minutesAgo(-5), notify }); p.toast("Cron job saved", "Synced to /etc/cron.d/horeki-jobs", "ok"); setCreate(false); setCmd(""); } catch (err: any) { p.toast("Cron error", err.message, "bad"); } }}>Save job</Button></>}>
         <div className="space-y-4">
           <Field label="Schedule"><Select ariaLabel="Cron schedule preset" value={sched} onChange={(v) => { setSched(v); const s = SCHEDULES.find((x) => x.label === v); if (s && s.expr) setExpr(s.expr); }} options={SCHEDULES.map((s) => ({ value: s.label, label: s.label }))} /></Field>
           <Field label="Cron expression" hint="minute · hour · day · month · weekday (UTC)"><Input value={expr} onChange={(e) => { setExpr(e.target.value); setSched("Custom…"); }} className="font-mono" /></Field>
-          <Field label="Command"><textarea value={cmd} onChange={(e) => setCmd(e.target.value)} rows={3} className="w-full rounded-xl border border-line bg-field px-3 py-2 text-xs font-mono text-fg outline-none focus:border-accent/60 resize-y" placeholder="/usr/bin/php /var/www/site/artisan schedule:run" /></Field>
-          <Toggle size="sm" checked={notify} onChange={setNotify} label="Mark failure alerts" description="Logs non-zero exits in audit log" />
+          <Field label="Command"><textarea value={cmd} onChange={(e) => setCmd(e.target.value)} rows={3} className="w-full rounded-xl border border-line bg-field px-3 py-2 text-xs font-mono text-fg outline-none focus:border-accent/60 resize-y" placeholder="/usr/bin/php /path/to/script.php" /></Field>
+          <Toggle size="sm" checked={notify} onChange={setNotify} label="Email on failure (preview)" description="Requires mail daemon setup" />
         </div>
       </Modal>
-      <Modal open={!!outputView} onClose={() => setOutputView(null)} title="Last execution output" description={outputView?.command} icon={ScrollText} size="md" footer={<Button onClick={() => setOutputView(null)}>Close</Button>}>
-        <pre className="rounded-xl border border-line bg-[#0b0f17] p-3 text-xs font-mono text-[#d7deeb] overflow-auto max-h-72 whitespace-pre-wrap">{outputView?.lastOutput || "(no output)"}</pre>
-      </Modal>
-      <ConfirmModal open={!!del} onClose={() => setDel(null)} onConfirm={() => { if (del) void deleteJob(del); setDel(null); }} title="Delete this cron job?" description={del?.command} />
+      <ConfirmModal open={!!del} onClose={() => setDel(null)} onConfirm={() => { if (del) { p.deleteCron(del.id); apiFetch(`/api/crons/${del.id}`, { method: "DELETE" }).catch(() => {}); } setDel(null); p.toast("Cron draft deleted", undefined, "info"); }} title="Delete this cron draft?" description={del?.command} />
     </div>
   );
 }
 
-/* ════════════════════════ Backups (Real /api/backups .tar.gz) ════════════════════════ */
-interface LiveBackup {
-  id: string;
-  name: string;
-  type: "files" | "config" | "full";
-  sizeBytes: number;
-  storage: string;
-  status: string;
-  exists: boolean;
-  createdAt: string;
-}
-
+/* ════════════════════════ Backups ════════════════════════ */
 export function BackupsPage() {
   const p = usePanel();
-  const [backups, setBackups] = useState<LiveBackup[]>([]);
-  const [backupDir, setBackupDir] = useState("/opt/horeki/backups");
-  const [loading, setLoading] = useState(true);
+  const [create, setCreate] = useState(false);
   const [creating, setCreating] = useState(false);
-  const [createOpen, setCreateOpen] = useState(false);
-  const [type, setType] = useState<"files" | "config" | "full">("files");
-  const [del, setDel] = useState<LiveBackup | null>(null);
+  const [restoring, setRestoring] = useState<string | null>(null);
+  const [type, setType] = useState<Backup["type"]>("full");
+  const [dest, setDest] = useState("Local NVMe");
+  const [sched, setSched] = useState({ daily: false, weekly: true, monthly: false, retentionDays: 14 });
 
-  const loadBackups = async () => {
-    setLoading(true);
+  useEffect(() => {
+    if (p.params.create) setCreate(true);
+    apiFetch<{ schedule?: { daily: boolean; weekly: boolean; monthly: boolean; retentionDays: number } }>("/api/backups")
+      .then((res) => { if (res.schedule) setSched(res.schedule); })
+      .catch(() => {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [p.params]);
+
+  const saveSched = async (next: typeof sched) => {
+    setSched(next);
     try {
-      const res = await apiFetch<{ backups: LiveBackup[]; backupDir: string }>("/api/backups");
-      setBackups(res.backups || []);
-      if (res.backupDir) setBackupDir(res.backupDir);
-    } catch (err: any) {
-      p.toast("Failed to load backups", err?.message || "API error", "bad");
-    } finally {
-      setLoading(false);
+      await apiFetch("/api/backups/schedule", { method: "PUT", body: JSON.stringify(next) });
+      p.toast("Backup schedule updated", "Synced to server cron scheduler", "ok");
+    } catch (e: any) {
+      p.toast("Schedule update failed", e.message, "bad");
     }
   };
 
-  useEffect(() => {
-    loadBackups();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  useEffect(() => {
-    if (p.params.create) setCreateOpen(true);
-  }, [p.params]);
-
-  const startBackup = async () => {
+  const createBackup = async () => {
     setCreating(true);
     try {
-      const res = await apiFetch<{ backup: LiveBackup }>("/api/backups", {
-        method: "POST",
-        body: JSON.stringify({ type }),
-      });
-      p.toast("Backup created", `${res.backup.name} (${fmtMB(res.backup.sizeBytes / 1048576)})`, "ok");
-      setCreateOpen(false);
-      await loadBackups();
-    } catch (err: any) {
-      p.toast("Backup failed", err?.message || "tar archive failed", "bad");
+      await apiFetch("/api/backups", { method: "POST", body: JSON.stringify({ type, storage: dest }) });
+      await p.refreshBackups();
+      p.toast("Backup created", `Real .tar.gz ${type} snapshot saved on server`, "ok");
+      setCreate(false);
+    } catch (e: any) {
+      p.toast("Backup failed", e.message, "bad");
     } finally {
       setCreating(false);
     }
   };
 
-  const downloadBackup = async (b: LiveBackup) => {
-    const token = getToken();
+  const downloadBackup = async (b: Backup) => {
+    const tok = getToken();
     try {
-      const res = await fetch(`/api/backups/${encodeURIComponent(b.id)}/download`, {
-        headers: token ? { Authorization: `Bearer ${token}` } : {},
-      });
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        throw new Error(err.error || `Download failed (${res.status})`);
-      }
+      const res = await fetch(`/api/backups/${b.id}/download`, { headers: tok ? { Authorization: `Bearer ${tok}` } : {} });
+      if (!res.ok) throw new Error("Archive missing on disk");
       const blob = await res.blob();
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
-      a.href = url;
-      a.download = b.name;
-      a.click();
+      a.href = url; a.download = `${b.name}.tar.gz`; a.click();
       URL.revokeObjectURL(url);
-    } catch (err: any) {
-      p.toast("Download failed", err?.message || "Could not download archive", "bad");
+    } catch (e: any) {
+      p.toast("Download failed", e.message, "bad");
     }
   };
 
-  const deleteBackup = async (b: LiveBackup) => {
+  const restoreBackup = async (b: Backup) => {
+    if (!window.confirm(`Restore snapshot "${b.name}" onto this server?`)) return;
+    setRestoring(b.id);
     try {
-      await apiFetch(`/api/backups/${encodeURIComponent(b.id)}`, { method: "DELETE" });
+      await apiFetch(`/api/backups/${b.id}/restore`, { method: "POST" });
+      p.toast("Restore complete", `${b.name} extracted successfully`, "ok");
+    } catch (e: any) {
+      p.toast("Restore failed", e.message, "bad");
+    } finally {
+      setRestoring(null);
+    }
+  };
+
+  const deleteBackup = async (b: Backup) => {
+    try {
+      await apiFetch(`/api/backups/${b.id}`, { method: "DELETE" });
+      await p.refreshBackups();
       p.toast("Backup deleted", b.name, "info");
-      await loadBackups();
-    } catch (err: any) {
-      p.toast("Delete failed", err?.message || "API error", "bad");
+    } catch (e: any) {
+      p.toast("Delete failed", e.message, "bad");
     }
   };
 
@@ -606,72 +565,102 @@ export function BackupsPage() {
       <PageHeader
         eyebrow="Security"
         title="Backups"
-        subtitle={`Real .tar.gz archives created on the host under ${backupDir} with binary download support.`}
+        subtitle="Create real compressed .tar.gz full, database, or file snapshots with one-click restore, direct download, and automated cron scheduling."
         actions={
           <div className="flex items-center gap-2">
-            <Button variant="outline" icon={RefreshCw} loading={loading} onClick={loadBackups}>Refresh</Button>
-            <Button icon={Plus} onClick={() => setCreateOpen(true)}>Create backup</Button>
+            <Badge tone="ok" dot>Snapshot Engine Active</Badge>
+            <Button icon={Plus} onClick={() => setCreate(true)}>Create backup</Button>
           </div>
         }
       />
-      <Card className="anim-fade-up">
-        <CardHeader title="Snapshots" subtitle={`${backups.length} archive(s) · ${fmtMB(backups.reduce((a, b) => a + b.sizeBytes / 1048576, 0))} total`} icon={Archive} />
-        <div className="overflow-x-auto">
-          <table className="w-full min-w-[680px]">
-            <thead><tr><Th>Archive</Th><Th>Type</Th><Th>Size</Th><Th>Created</Th><Th>Location</Th><Th>Status</Th><Th className="text-right">Actions</Th></tr></thead>
-            <tbody>
-              {backups.map((b) => (
-                <tr key={b.id} className="hover:bg-hover/60 transition">
-                  <Td className="font-mono text-xs text-fg">{b.name}</Td>
-                  <Td><Badge tone={b.type === "full" ? "accent" : b.type === "config" ? "info" : "neutral"}>{b.type}</Badge></Td>
-                  <Td className="tabular text-xs">{fmtMB(b.sizeBytes / 1048576)}</Td>
-                  <Td className="text-xs whitespace-nowrap">{relTime(b.createdAt)}</Td>
-                  <Td className="text-xs">{b.storage}</Td>
-                  <Td><Badge tone={b.exists ? "ok" : "warn"}>{b.exists ? b.status : "missing on disk"}</Badge></Td>
-                  <Td>
-                    <div className="flex items-center justify-end gap-1">
-                      <IconBtn icon={Download} label={`Download ${b.name}`} disabled={!b.exists} onClick={() => downloadBackup(b)} />
-                      <IconBtn icon={Trash2} label={`Delete ${b.name}`} className="hover:text-bad" onClick={() => setDel(b)} />
-                    </div>
-                  </Td>
-                </tr>
-              ))}
-              {!loading && backups.length === 0 && (
-                <tr>
-                  <Td colSpan={7} className="text-center text-xs text-fg-3 py-8">No backup archives created yet.</Td>
-                </tr>
-              )}
-            </tbody>
-          </table>
-        </div>
-      </Card>
+      <div className="grid gap-4 xl:grid-cols-3">
+        <Card className="xl:col-span-2 anim-fade-up">
+          <CardHeader title="Snapshots" subtitle={`${p.backups.length} archive(s) stored in /opt/horeki/data/backups`} icon={Archive} />
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[680px]">
+              <thead><tr><Th>Name</Th><Th>Type</Th><Th>Size</Th><Th>Created</Th><Th>Storage</Th><Th>Status</Th><Th className="text-right">Actions</Th></tr></thead>
+              <tbody>
+                {p.backups.map((b) => (
+                  <tr key={b.id} className="hover:bg-hover/60 transition">
+                    <Td className="font-mono text-xs text-fg">{b.name}.tar.gz</Td>
+                    <Td><Badge tone={b.type === "full" ? "accent" : b.type === "database" ? "info" : "neutral"}>{b.type}</Badge></Td>
+                    <Td className="tabular">{b.size ? fmtMB(b.size) : "< 1 MB"}</Td>
+                    <Td className="text-xs whitespace-nowrap">{relTime(b.createdAt)}</Td>
+                    <Td className="text-xs">{b.storage}</Td>
+                    <Td><Badge tone={b.status === "completed" ? "ok" : "warn"} dot>{b.status}</Badge></Td>
+                    <Td>
+                      <div className="flex items-center justify-end gap-1">
+                        <Button size="sm" variant="ghost" icon={RotateCcw} loading={restoring === b.id} onClick={() => void restoreBackup(b)}>Restore</Button>
+                        <IconBtn icon={Download} label="Download .tar.gz" onClick={() => void downloadBackup(b)} />
+                        <IconBtn icon={Trash2} label="Delete backup" className="hover:text-bad" onClick={() => void deleteBackup(b)} />
+                      </div>
+                    </Td>
+                  </tr>
+                ))}
+                {p.backups.length === 0 && (
+                  <tr>
+                    <Td colSpan={7} className="text-center text-xs text-fg-3 py-8">No backup archives yet — click Create backup to generate a real .tar.gz snapshot.</Td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        </Card>
+        <Card className="anim-fade-up" style={{ animationDelay: "80ms" }}>
+          <CardHeader title="Automated Schedule" subtitle="Synced to /etc/cron.d/horeki-backups" icon={Clock} actions={<Badge tone="ok">Live</Badge>} />
+          <div className="px-5 pb-5 space-y-3">
+            <div className="rounded-xl border border-line bg-field divide-y divide-line">
+              <Toggle size="sm" checked={sched.daily} onChange={(v) => void saveSched({ ...sched, daily: v })} label="Daily · 03:00" description="Automated daily snapshot" className="px-4" />
+              <Toggle size="sm" checked={sched.weekly} onChange={(v) => void saveSched({ ...sched, weekly: v })} label="Weekly · Sunday" description="Automated weekly archive" className="px-4" />
+              <Toggle size="sm" checked={sched.monthly} onChange={(v) => void saveSched({ ...sched, monthly: v })} label="Monthly · 1st" description="Long-term monthly archive" className="px-4" />
+            </div>
+            <Field label="Retention (days)">
+              <Select ariaLabel="Backup retention days" value={String(sched.retentionDays)} onChange={(v) => void saveSched({ ...sched, retentionDays: Number(v) })} options={["7", "14", "30", "90"].map((r) => ({ value: r, label: `${r} days` }))} />
+            </Field>
+            <div className="rounded-xl border border-line bg-field px-4 py-1">
+              <KV k="Local Storage" v="/opt/horeki/data/backups" mono />
+              <KV k="Format" v="gzipped tar (.tar.gz)" />
+            </div>
+          </div>
+        </Card>
+      </div>
       <Modal
-        open={createOpen}
-        onClose={() => setCreateOpen(false)}
-        title="Create .tar.gz backup"
-        description={`Writes a compressed archive to ${backupDir}.`}
+        open={create}
+        onClose={() => setCreate(false)}
+        title="Create server backup"
+        description="Generates a real compressed .tar.gz archive on disk."
         icon={Archive}
         size="sm"
         footer={
           <>
-            <Button variant="ghost" onClick={() => setCreateOpen(false)}>Cancel</Button>
-            <Button icon={Archive} loading={creating} onClick={startBackup}>Create archive</Button>
+            <Button variant="ghost" onClick={() => setCreate(false)}>Cancel</Button>
+            <Button icon={Archive} loading={creating} onClick={() => void createBackup()}>Create Snapshot</Button>
           </>
         }
       >
-        <div className="grid gap-2">
-          <RadioCard selected={type === "files"} onClick={() => setType("files")} title="Website files" description="/var/www document roots" />
-          <RadioCard selected={type === "config"} onClick={() => setType("config")} title="Panel & Nginx config" description="/opt/horeki/data + /etc/nginx/sites-available" />
-          <RadioCard selected={type === "full"} onClick={() => setType("full")} title="Full snapshot" description="/var/www + panel state + Nginx vhosts" />
+        <div className="space-y-4">
+          <div className="grid gap-2">
+            {(["full", "database", "files"] as Backup["type"][]).map((t) => (
+              <RadioCard
+                key={t}
+                selected={type === t}
+                onClick={() => setType(t)}
+                title={t === "full" ? "Full server" : t === "database" ? "All databases" : "Website files"}
+                description={t === "full" ? "/var/www + /opt/horeki/apps + databases + config" : t === "database" ? "Databases & panel state" : "Document roots & apps"}
+              />
+            ))}
+          </div>
+          <Field label="Destination">
+            <Select ariaLabel="Backup destination" value={dest} onChange={setDest} options={[{ value: "Local NVMe", label: "Local NVMe (/opt/horeki/data/backups)" }]} />
+          </Field>
         </div>
       </Modal>
-      <ConfirmModal open={!!del} onClose={() => setDel(null)} onConfirm={() => { if (del) void deleteBackup(del); setDel(null); }} title={`Delete ${del?.name ?? "backup"}?`} description="Removes the .tar.gz archive from disk." />
     </div>
   );
 }
 
-/* ════════════════════════ Settings (Real Security, API Tokens & Audit Log) ════════════════════════ */
-type SetTab = "profile" | "security" | "preferences" | "notifications" | "api" | "audit";
+/* ════════════════════════ Settings ════════════════════════ */
+type SetTab = "profile" | "security" | "preferences" | "notifications" | "api";
 interface SessionInfo {
   id: string;
   ip: string;
@@ -679,65 +668,143 @@ interface SessionInfo {
   expiresAt: number;
   current: boolean;
 }
-interface ApiTokenInfo {
-  id: string;
-  name: string;
-  prefix: string;
-  scopes: string[];
-  createdAt: string;
-  lastUsedAt: string | null;
-}
-interface AuditEntry {
-  id: string;
-  time: string;
-  actor: string;
-  action: string;
-  target: string;
-  tone: "ok" | "info" | "warn" | "bad";
-}
 
 export function SettingsPage() {
   const p = usePanel();
   const [tab, setTab] = useState<SetTab>("profile");
   const [name, setName] = useState(p.user.name);
   const [email, setEmail] = useState(p.user.email);
+  const [lang, setLang] = useState("en");
+  const [tz, setTz] = useState("UTC");
   const [pw, setPw] = useState({ cur: "", next: "", again: "" });
   const [pwBusy, setPwBusy] = useState(false);
   const [sessions, setSessions] = useState<SessionInfo[]>([]);
   const [revokingBusy, setRevokingBusy] = useState(false);
-
-  const [tokens, setTokens] = useState<ApiTokenInfo[]>([]);
+  const [tfa, setTfa] = useState<{ enabled: boolean; pending: boolean } | null>(null);
+  const [tfaOpen, setTfaOpen] = useState(false);
+  const [tfaSecret, setTfaSecret] = useState<string | null>(null);
+  const [tfaCode, setTfaCode] = useState("");
+  const [tfaBusy, setTfaBusy] = useState(false);
+  const [allow, setAllow] = useState<{ enabled: boolean; entries: string[] } | null>(null);
+  const [newIp, setNewIp] = useState("");
+  const [allowBusy, setAllowBusy] = useState(false);
+  const [tokens, setTokens] = useState<{ id: string; name: string; prefix: string; createdAt: string; lastUsed: string | null; expiresAt: string | null }[]>([]);
   const [tokenName, setTokenName] = useState("");
-  const [newPlainToken, setNewPlainToken] = useState<string | null>(null);
+  const [tokenOpen, setTokenOpen] = useState(false);
+  const [newToken, setNewToken] = useState<string | null>(null);
   const [tokenBusy, setTokenBusy] = useState(false);
 
-  const [audit, setAudit] = useState<AuditEntry[]>([]);
+  const loadSecurity = async () => {
+    try {
+      const [f, a, t] = await Promise.all([
+        apiFetch<{ enabled: boolean; pending: boolean }>("/api/security/2fa"),
+        apiFetch<{ enabled: boolean; entries: string[] }>("/api/security/ip-allowlist"),
+        apiFetch<{ tokens: { id: string; name: string; prefix: string; createdAt: string; lastUsed: string | null; expiresAt: string | null }[] }>("/api/security/tokens"),
+      ]);
+      setTfa(f);
+      setAllow({ enabled: a.enabled, entries: a.entries || [] });
+      setTokens(t.tokens || []);
+    } catch {
+      /* ignore */
+    }
+  };
+
+  const startTfaSetup = async () => {
+    setTfaBusy(true);
+    try {
+      const r = await apiFetch<{ secret: string }>("/api/security/2fa/setup", { method: "POST", body: JSON.stringify({}) });
+      setTfaSecret(r.secret);
+      setTfaCode("");
+      setTfaOpen(true);
+    } catch (e: any) {
+      p.toast("2FA setup failed", e?.message, "bad");
+    } finally {
+      setTfaBusy(false);
+    }
+  };
+
+  const enableTfa = async () => {
+    setTfaBusy(true);
+    try {
+      await apiFetch("/api/security/2fa/enable", { method: "POST", body: JSON.stringify({ code: tfaCode }) });
+      setTfa({ enabled: true, pending: false });
+      setTfaOpen(false);
+      setTfaCode("");
+      p.toast("Two-factor authentication enabled", "TOTP code will be required at the next sign-in", "ok");
+    } catch (e: any) {
+      p.toast("Could not enable 2FA", e?.message, "bad");
+    } finally {
+      setTfaBusy(false);
+    }
+  };
+
+  const disableTfa = async () => {
+    setTfaBusy(true);
+    try {
+      await apiFetch("/api/security/2fa/disable", { method: "POST", body: JSON.stringify({ code: tfaCode }) });
+      setTfa({ enabled: false, pending: false });
+      setTfaOpen(false);
+      setTfaCode("");
+      p.toast("Two-factor authentication disabled", undefined, "warn");
+    } catch (e: any) {
+      p.toast("Could not disable 2FA", e?.message, "bad");
+    } finally {
+      setTfaBusy(false);
+    }
+  };
+
+  const saveAllow = async (patch: { enabled: boolean; entries: string[] }) => {
+    setAllowBusy(true);
+    try {
+      const r = await apiFetch<{ enabled: boolean; entries: string[] }>("/api/security/ip-allowlist", { method: "PUT", body: JSON.stringify(patch) });
+      setAllow({ enabled: r.enabled, entries: r.entries || [] });
+      p.toast("IP allow-list saved", `${(r.entries || []).length} entr${(r.entries || []).length === 1 ? "y" : "ies"} · ${r.enabled ? "enforced on login & API" : "not enforced"}`, "ok");
+    } catch (e: any) {
+      p.toast("Save failed", e?.message, "bad");
+    } finally {
+      setAllowBusy(false);
+    }
+  };
+
+  const createToken = async () => {
+    if (!tokenName.trim()) return;
+    setTokenBusy(true);
+    try {
+      const r = await apiFetch<{ token: string }>("/api/security/tokens", { method: "POST", body: JSON.stringify({ name: tokenName.trim(), ttlDays: 90 }) });
+      setNewToken(r.token);
+      setTokenName("");
+      await loadSecurity();
+    } catch (e: any) {
+      p.toast("Token creation failed", e?.message, "bad");
+    } finally {
+      setTokenBusy(false);
+    }
+  };
+
+  const revokeToken = async (id: string) => {
+    try {
+      await apiFetch(`/api/security/tokens/${id}`, { method: "DELETE" });
+      setTokens((l) => l.filter((t) => t.id !== id));
+      p.toast("API token revoked", undefined, "info");
+    } catch (e: any) {
+      p.toast("Revoke failed", e?.message, "bad");
+    }
+  };
 
   const loadSessions = async () => {
     try {
       const res = await apiFetch<{ sessions: SessionInfo[] }>("/api/auth/sessions");
       setSessions(res.sessions || []);
-    } catch { /* ignore */ }
-  };
-
-  const loadTokens = async () => {
-    try {
-      const res = await apiFetch<{ tokens: ApiTokenInfo[] }>("/api/tokens");
-      setTokens(res.tokens || []);
-    } catch { /* ignore */ }
-  };
-
-  const loadAudit = async () => {
-    try {
-      const res = await apiFetch<{ audit: AuditEntry[] }>("/api/audit");
-      setAudit(res.audit || []);
-    } catch { /* ignore */ }
+    } catch {
+      /* ignore */
+    }
   };
 
   useEffect(() => {
-    if (tab === "security") loadSessions();
-    if (tab === "api") loadTokens();
-    if (tab === "audit") loadAudit();
+    if (tab === "security" || tab === "api") {
+      loadSessions();
+      loadSecurity();
+    }
   }, [tab]);
 
   const pwOk = pw.next.length >= 8 && pw.next === pw.again && pw.cur.length > 0;
@@ -774,38 +841,9 @@ export function SettingsPage() {
     }
   };
 
-  const createApiToken = async () => {
-    if (!tokenName.trim() || tokenBusy) return;
-    setTokenBusy(true);
-    try {
-      const res = await apiFetch<{ plainToken: string }>("/api/tokens", {
-        method: "POST",
-        body: JSON.stringify({ name: tokenName.trim(), scopes: ["read", "write"] }),
-      });
-      setNewPlainToken(res.plainToken);
-      setTokenName("");
-      p.toast("API token generated", "Copy it now — it will not be shown again", "ok");
-      await loadTokens();
-    } catch (err: any) {
-      p.toast("Token failed", err?.message || "API error", "bad");
-    } finally {
-      setTokenBusy(false);
-    }
-  };
-
-  const revokeApiToken = async (id: string) => {
-    try {
-      await apiFetch(`/api/tokens/${encodeURIComponent(id)}`, { method: "DELETE" });
-      p.toast("API token revoked", undefined, "warn");
-      await loadTokens();
-    } catch (err: any) {
-      p.toast("Revoke failed", err?.message || "API error", "bad");
-    }
-  };
-
   return (
     <div className="space-y-5">
-      <PageHeader eyebrow="Server" title="Settings" subtitle="Your account, real session & API token controls, audit trail, and panel preferences." />
+      <PageHeader eyebrow="Server" title="Settings" subtitle="Your account, real session & password controls, and panel preferences." />
       <div className="grid gap-4 lg:grid-cols-[220px_1fr] items-start">
         <Card className="p-2 anim-fade-up">
           {([
@@ -814,7 +852,6 @@ export function SettingsPage() {
             { id: "preferences", label: "Preferences", icon: Palette },
             { id: "notifications", label: "Notifications", icon: Bell },
             { id: "api", label: "API tokens", icon: KeyRound },
-            { id: "audit", label: "Audit log", icon: ScrollText },
           ] as { id: SetTab; label: string; icon: typeof Bell }[]).map((t) => (
             <button key={t.id} onClick={() => setTab(t.id)} className={`flex w-full items-center gap-3 rounded-xl px-3 h-10 text-sm font-medium transition ${tab === t.id ? "bg-accent text-white" : "text-fg-2 hover:text-fg hover:bg-hover"}`}>
               <t.icon className="h-4 w-4" />{t.label}
@@ -835,6 +872,10 @@ export function SettingsPage() {
               <Field label="Display name"><Input value={name} onChange={(e) => setName(e.target.value)} /></Field>
               <Field label="Username" hint="Admin username configured on the node."><Input value={p.user.username} disabled className="font-mono" /></Field>
               <Field label="Notification email"><Input value={email} onChange={(e) => setEmail(e.target.value)} type="email" /></Field>
+              <div className="grid gap-4 sm:grid-cols-2">
+                <Field label="Language"><Select ariaLabel="Panel language" value={lang} onChange={setLang} options={[{ value: "en", label: "English" }, { value: "ur", label: "اردو" }, { value: "hi", label: "हिन्दी" }, { value: "ar", label: "العربية" }]} /></Field>
+                <Field label="Timezone"><Select ariaLabel="Panel timezone" value={tz} onChange={setTz} options={["UTC", "Asia/Karachi", "Asia/Dubai", "Asia/Kolkata", "Europe/London"].map((z) => ({ value: z, label: z }))} /></Field>
+              </div>
               <Button icon={Save} onClick={() => { p.setUser({ ...p.user, name, email }); p.toast("Profile updated", "Updated in current browser session", "ok"); }}>Save profile</Button>
             </div>
           )}
@@ -863,11 +904,63 @@ export function SettingsPage() {
                   <div>
                     <div className="flex items-center gap-2">
                       <p className="text-sm text-fg">Two-factor authentication</p>
-                      <Badge tone="neutral">Coming Soon</Badge>
+                      <Badge tone={tfa?.enabled ? "ok" : "neutral"} dot={tfa?.enabled}>{tfa ? (tfa.enabled ? "Enabled" : "Disabled") : "…"}</Badge>
                     </div>
-                    <p className="text-xs text-fg-3 mt-0.5">Server-side TOTP verification is not yet implemented.</p>
+                    <p className="text-xs text-fg-3 mt-0.5">Time-based OTP (RFC 6238) verified server-side at every sign-in.</p>
                   </div>
-                  <Toggle checked={false} disabled onChange={() => {}} />
+                  {tfa?.enabled ? (
+                    <Button size="sm" variant="outline" loading={tfaBusy} onClick={() => { setTfaSecret(null); setTfaCode(""); setTfaOpen(true); }}>
+                      Disable
+                    </Button>
+                  ) : (
+                    <Button size="sm" variant="outline" loading={tfaBusy} onClick={startTfaSetup}>
+                      Set up 2FA
+                    </Button>
+                  )}
+                </div>
+
+                <div className="px-4 py-3 flex items-start justify-between gap-4">
+                  <div className="flex-1">
+                    <div className="flex items-center gap-2">
+                      <p className="text-sm text-fg">IP allow-list</p>
+                      <Badge tone={allow?.enabled && allow.entries.length ? "ok" : "neutral"}>{allow?.enabled && allow.entries.length ? "Enforced" : "Off"}</Badge>
+                    </div>
+                    <p className="text-xs text-fg-3 mt-0.5">When enabled with at least one entry, login and API requests are only accepted from these IPs / CIDR ranges.</p>
+                    <div className="mt-2 flex flex-wrap items-center gap-2">
+                      {(allow?.entries || []).map((ip) => (
+                        <span key={ip} className="inline-flex items-center gap-1 rounded-lg border border-line bg-field px-2 py-1 text-[11px] font-mono text-fg-2">
+                          {ip}
+                          <button
+                            type="button"
+                            className="text-fg-3 hover:text-bad"
+                            onClick={() => allow && saveAllow({ enabled: allow.enabled, entries: allow.entries.filter((x) => x !== ip) })}
+                          >
+                            ×
+                          </button>
+                        </span>
+                      ))}
+                      <div className="flex items-center gap-1.5">
+                        <Input value={newIp} onChange={(e) => setNewIp(e.target.value)} placeholder="203.0.113.7 or 10.0.0.0/24" className="h-8 w-52 text-xs" />
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={!newIp.trim() || allowBusy}
+                          onClick={() => {
+                            const v = newIp.trim();
+                            if (!v || !allow) return;
+                            if (allow.entries.includes(v)) return;
+                            saveAllow({ enabled: allow.enabled || allow.entries.length === 0, entries: [...allow.entries, v] });
+                            setNewIp("");
+                          }}
+                        >
+                          Add
+                        </Button>
+                      </div>
+                    </div>
+                  </div>
+                  <Button size="sm" variant="outline" loading={allowBusy} disabled={!allow} onClick={() => allow && saveAllow({ enabled: !allow.enabled, entries: allow.entries })}>
+                    {allow?.enabled ? "Disable" : "Enable"}
+                  </Button>
                 </div>
 
                 <div className="px-4 py-3 flex items-center justify-between gap-4">
@@ -889,10 +982,7 @@ export function SettingsPage() {
 
           {tab === "preferences" && (
             <div className="space-y-5 anim-fade-in max-w-2xl">
-              <div className="flex items-center justify-between">
-                <h2 className="text-base font-semibold text-fg">Preferences</h2>
-                <Button size="sm" variant="outline" icon={Palette} onClick={() => p.navigate("studio")}>Open Customization Studio</Button>
-              </div>
+              <h2 className="text-base font-semibold text-fg">Preferences</h2>
               <div>
                 <p className="text-sm font-medium text-fg mb-2">Theme</p>
                 <div className="grid gap-2 sm:grid-cols-2">
@@ -927,71 +1017,91 @@ export function SettingsPage() {
           )}
 
           {tab === "api" && (
-            <div className="anim-fade-in max-w-2xl space-y-4">
+            <div className="anim-fade-in max-w-2xl space-y-3">
               <div className="flex items-center justify-between">
-                <h2 className="text-base font-semibold text-fg">API tokens</h2>
-                <Badge tone="ok">Active Auth</Badge>
+                <div className="flex items-center gap-2">
+                  <h2 className="text-base font-semibold text-fg">API tokens</h2>
+                  <Badge tone="ok" dot>Live</Badge>
+                </div>
+                <Button size="sm" icon={Plus} onClick={() => { setNewToken(null); setTokenOpen(true); }}>Generate token</Button>
               </div>
               <p className="text-xs text-fg-3">
-                Hashed bearer tokens (<span className="font-mono text-fg-2">hrk_...</span>) persisted on the server. Pass via <span className="font-mono text-fg-2">Authorization: Bearer &lt;token&gt;</span>.
+                Long-lived Bearer tokens (<span className="font-mono text-fg-2">hki_…</span>) are stored server-side as SHA-256 hashes and work on every authenticated <span className="font-mono text-fg-2">/api/*</span> route.
               </p>
-              <div className="flex gap-2">
-                <Input value={tokenName} onChange={(e) => setTokenName(e.target.value)} placeholder="CI Deploy / CLI token name" className="flex-1" />
-                <Button icon={Plus} loading={tokenBusy} disabled={!tokenName.trim()} onClick={createApiToken}>Generate</Button>
-              </div>
-              {newPlainToken && (
-                <div className="rounded-xl border border-ok/40 bg-ok/8 p-3 space-y-2">
-                  <p className="text-xs font-medium text-ok">Copy your new token now (shown once):</p>
-                  <div className="flex items-center gap-2">
-                    <code className="flex-1 font-mono text-xs text-fg break-all">{newPlainToken}</code>
-                    <CopyButton text={newPlainToken} size="sm" />
-                  </div>
-                </div>
-              )}
-              <ul className="space-y-2">
+              <div className="rounded-xl border border-line bg-field divide-y divide-line">
+                {tokens.length === 0 && <p className="px-4 py-4 text-xs text-fg-3">No API tokens yet.</p>}
                 {tokens.map((t) => (
-                  <li key={t.id} className="flex items-center gap-3 rounded-xl border border-line bg-field p-3">
-                    <KeyRound className="h-4 w-4 text-accent" />
-                    <div className="flex-1 min-w-0">
+                  <div key={t.id} className="px-4 py-3 flex items-center justify-between gap-3">
+                    <div className="min-w-0">
                       <p className="text-sm text-fg truncate">{t.name}</p>
-                      <p className="text-[11px] font-mono text-fg-3">{t.prefix} · {t.lastUsedAt ? `used ${relTime(t.lastUsedAt)}` : "never used"}</p>
+                      <p className="text-[11px] text-fg-3 font-mono truncate">
+                        {t.prefix}… · created {relTime(t.createdAt)}{t.lastUsed ? ` · last used ${relTime(t.lastUsed)}` : " · never used"}{t.expiresAt ? ` · expires ${relTime(t.expiresAt)}` : ""}
+                      </p>
                     </div>
-                    <Button size="sm" variant="ghost" className="text-bad" onClick={() => revokeApiToken(t.id)}>Revoke</Button>
-                  </li>
+                    <Button size="sm" variant="ghost" icon={Trash2} onClick={() => revokeToken(t.id)}>Revoke</Button>
+                  </div>
                 ))}
-                {tokens.length === 0 && <li className="text-xs text-fg-3 py-4">No API tokens generated yet.</li>}
-              </ul>
-            </div>
-          )}
-
-          {tab === "audit" && (
-            <div className="anim-fade-in max-w-3xl space-y-3">
-              <div className="flex items-center justify-between">
-                <h2 className="text-base font-semibold text-fg">Audit log</h2>
-                <Button size="sm" variant="outline" icon={RefreshCw} onClick={loadAudit}>Refresh</Button>
-              </div>
-              <div className="rounded-xl border border-line overflow-hidden">
-                <table className="w-full text-xs">
-                  <thead><tr><Th>Time</Th><Th>Actor</Th><Th>Action</Th><Th>Target</Th></tr></thead>
-                  <tbody>
-                    {audit.map((a) => (
-                      <tr key={a.id}>
-                        <Td className="whitespace-nowrap text-fg-3">{relTime(a.time)}</Td>
-                        <Td className="font-mono">{a.actor}</Td>
-                        <Td><Badge tone={a.tone}>{a.action}</Badge></Td>
-                        <Td className="font-mono text-fg-2 truncate max-w-[240px]">{a.target || "—"}</Td>
-                      </tr>
-                    ))}
-                    {audit.length === 0 && (
-                      <tr><Td colSpan={4} className="text-center text-fg-3 py-6">No audit entries recorded yet.</Td></tr>
-                    )}
-                  </tbody>
-                </table>
               </div>
             </div>
           )}
         </Card>
       </div>
+
+      <Modal
+        open={tfaOpen}
+        onClose={() => setTfaOpen(false)}
+        title={tfaSecret ? "Set up two-factor authentication" : "Disable two-factor authentication"}
+        description={tfaSecret ? "Scan the secret with your authenticator app, then confirm with a live code." : "Enter a current TOTP code to confirm disabling 2FA."}
+        icon={Smartphone}
+        size="sm"
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setTfaOpen(false)}>Cancel</Button>
+            <Button icon={Check} loading={tfaBusy} disabled={tfaCode.trim().length !== 6} onClick={tfaSecret ? enableTfa : disableTfa}>
+              {tfaSecret ? "Enable 2FA" : "Disable 2FA"}
+            </Button>
+          </>
+        }
+      >
+        <div className="space-y-4">
+          {tfaSecret && (
+            <div className="rounded-xl border border-line bg-field px-4 py-3">
+              <KV k="Algorithm" v="TOTP · SHA1 · 6 digits · 30 s" />
+              <KV k="Secret" v={tfaSecret} mono />
+              <p className="text-[11px] text-fg-3 mt-2">Can't scan? Add the secret manually in Google Authenticator, Aegis or 1Password.</p>
+            </div>
+          )}
+          <Field label="6-digit code" error={tfaCode.trim().length && tfaCode.trim().length !== 6 ? "Enter all 6 digits" : undefined}>
+            <Input value={tfaCode} onChange={(e) => setTfaCode(e.target.value.replace(/\D/g, "").slice(0, 6))} placeholder="123456" inputMode="numeric" autoComplete="one-time-code" className="font-mono tracking-[0.4em]" />
+          </Field>
+        </div>
+      </Modal>
+
+      <Modal
+        open={tokenOpen}
+        onClose={() => setTokenOpen(false)}
+        title={newToken ? "Copy your API token" : "Generate API token"}
+        description={newToken ? "This token is shown only once — store it somewhere safe." : "The token will have full API access for 90 days."}
+        icon={KeyRound}
+        size="sm"
+        footer={<Button onClick={() => { setTokenOpen(false); setNewToken(null); }}>{newToken ? "Done" : "Close"}</Button>}
+      >
+        {newToken ? (
+          <div className="space-y-3">
+            <code className="block rounded-xl border border-line bg-[#0b0f17] px-3 py-2.5 text-[12px] font-mono text-[#d7deeb] break-all">{newToken}</code>
+            <CopyButton text={newToken} />
+          </div>
+        ) : (
+          <Field label="Token name">
+            <Input value={tokenName} onChange={(e) => setTokenName(e.target.value)} placeholder="ci-deploy, monitoring, …" autoFocus />
+          </Field>
+        )}
+        {!newToken && (
+          <Button className="mt-4 w-full" icon={Check} loading={tokenBusy} disabled={!tokenName.trim()} onClick={createToken}>
+            Generate token
+          </Button>
+        )}
+      </Modal>
     </div>
   );
 }

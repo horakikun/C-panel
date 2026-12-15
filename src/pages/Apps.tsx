@@ -1,11 +1,37 @@
 import { useEffect, useId, useMemo, useState } from "react";
-import { Package, Search, Grid3X3, RefreshCw, Play, Square, RotateCw, Settings2, FolderOpen, Terminal as TerminalIcon, GitBranch, Download, Server, Wrench, Bot, Layers, X } from "lucide-react";
+import { Package, Search, Grid3X3, RefreshCw, Play, Square, RotateCw, Settings2, FolderOpen, Terminal as TerminalIcon, GitBranch, Download, Server, Wrench, Bot, Layers, X, Trash2 } from "lucide-react";
 import { usePanel } from "../store";
 import { apiFetch } from "../utils/api";
 import { Badge, Button, Card, IconBtn } from "../components/ui";
 import { cn } from "../utils/cn";
 
-const categoryMeta: Record<string, { icon: any; color: string }> = {
+interface Service {
+  id: string;
+  name: string;
+  version: string;
+  unit: string;
+  status: "active" | "inactive";
+  pid: string | number;
+  uptime: string;
+  expectedPorts: string[];
+  ports: string[];
+  portOk: boolean;
+  healthy: boolean;
+  configPath: string;
+  appDir: string;
+}
+
+interface CatalogItem {
+  id: string;
+  name: string;
+  desc: string;
+  category: string;
+  type: string;
+  installed: boolean;
+  version: string;
+}
+
+const categoryMeta: Record<string, { icon: React.ComponentType<{ className?: string }>; color: string }> = {
   "Web Server": { icon: Server, color: "#8b5cf6" },
   Runtime: { icon: Layers, color: "#06b6d4" },
   Database: { icon: Server, color: "#f59e0b" },
@@ -23,7 +49,7 @@ async function getStreamTicket(): Promise<string> {
 
 export function AppsPage() {
   const [tab, setTab] = useState<"store" | "installed" | "github" | "settings">("installed");
-  const [services, setServices] = useState<any[]>([]);
+  const [services, setServices] = useState<Service[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -33,13 +59,14 @@ export function AppsPage() {
     try {
       const d = await apiFetch("/api/apps/services");
       setServices(d.services || []);
-    } catch (err: any) {
-      setError(err?.message || "Failed to query services");
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "Failed to query services");
     } finally {
       setLoading(false);
     }
   };
   useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect
     refreshServices();
   }, []);
 
@@ -72,14 +99,14 @@ export function AppsPage() {
       <div className="glass rounded-2xl border border-line">
         <div className="flex items-center gap-1 p-2 border-b border-line overflow-x-auto">
           {[
-            { k: "store", label: "Store (Catalog)", icon: Package, count: 0 },
-            { k: "installed", label: "Installed / Manager", icon: Grid3X3, count: installedCount },
-            { k: "github", label: "GitHub Deploy", icon: GitBranch, count: githubApps },
-            { k: "settings", label: "Updates & Settings", icon: Settings2, count: 0 },
+            { k: "store" as const, label: "Store (Catalog)", icon: Package, count: 0 },
+            { k: "installed" as const, label: "Installed / Manager", icon: Grid3X3, count: installedCount },
+            { k: "github" as const, label: "GitHub Deploy", icon: GitBranch, count: githubApps },
+            { k: "settings" as const, label: "Updates & Settings", icon: Settings2, count: 0 },
           ].map((t) => (
             <button
               key={t.k}
-              onClick={() => setTab(t.k as any)}
+              onClick={() => setTab(t.k)}
               className={cn(
                 "flex items-center gap-2 px-3 h-9 rounded-xl text-sm font-medium transition border",
                 tab === t.k ? "bg-accent text-white border-accent" : "text-fg-2 hover:text-fg hover:bg-hover border-transparent"
@@ -115,18 +142,46 @@ function StoreTab({ onInstalled }: { onInstalled: () => void }) {
   const p = usePanel();
   const [q, setQ] = useState("");
   const [cats, setCats] = useState("All");
-  const [items, setItems] = useState<any[]>([]);
+  const [items, setItems] = useState<CatalogItem[]>([]);
   const [loading, setLoading] = useState(true);
+  const [source, setSource] = useState<string>("local");
   const [installing, setInstalling] = useState<string | null>(null);
+  const [deleting, setDeleting] = useState<string | null>(null);
   const [log, setLog] = useState<string>("");
 
-  useEffect(() => {
+  const loadCatalog = async (refresh = false) => {
     setLoading(true);
-    apiFetch("/api/apps/store/catalog")
-      .then((d) => setItems(d.items || []))
-      .catch((err: any) => p.toast("Catalog error", err?.message || "Failed to load catalog", "bad"))
-      .finally(() => setLoading(false));
-  }, [p]);
+    try {
+      const d = await apiFetch(`/api/apps/store/catalog${refresh ? "?refresh=1" : ""}`);
+      setItems(d.items || []);
+      if (d.source) setSource(d.source);
+    } catch (err: unknown) {
+      p.toast("Catalog error", err instanceof Error ? err.message : "Failed to load catalog", "bad");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    loadCatalog(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const uninstallModule = async (id: string, name: string) => {
+    if (!window.confirm(`Uninstall / delete "${name}" (${id})?`)) return;
+    setDeleting(id);
+    try {
+      await apiFetch(`/api/apps/${encodeURIComponent(id)}`, { method: "DELETE" });
+      p.toast("Module removed", `${name} uninstalled`, "ok");
+      await loadCatalog(false);
+      onInstalled();
+    } catch (err: unknown) {
+      p.toast("Uninstall failed", err instanceof Error ? err.message : "Could not uninstall module", "bad");
+    } finally {
+      setDeleting(null);
+    }
+  };
 
   const categories = ["All", "Web Server", "Runtime", "Database", "DevOps", "AI & Automation", "App Projects", "Security", "Tools"];
   const filtered = useMemo(
@@ -153,9 +208,9 @@ function StoreTab({ onInstalled }: { onInstalled: () => void }) {
         es.close();
         setInstalling(null);
       };
-    } catch (err: any) {
+    } catch (err: unknown) {
       setInstalling(null);
-      p.toast("Install failed", err?.message || "Could not start installation", "bad");
+      p.toast("Install failed", err instanceof Error ? err.message : "Could not start installation", "bad");
     }
   };
 
@@ -177,6 +232,12 @@ function StoreTab({ onInstalled }: { onInstalled: () => void }) {
             <option key={c}>{c}</option>
           ))}
         </select>
+        <Button size="sm" variant="outline" icon={RefreshCw} onClick={() => loadCatalog(true)} disabled={loading}>
+          Refresh ({items.length})
+        </Button>
+      </div>
+      <div className="flex items-center justify-between text-xs text-fg-3">
+        <span>Showing {filtered.length} of {items.length} global modules · source: <span className="font-mono text-fg-2">{source}</span></span>
       </div>
 
       {loading ? (
@@ -203,10 +264,26 @@ function StoreTab({ onInstalled }: { onInstalled: () => void }) {
                     </Badge>
                   </div>
                 </div>
-                <div className="mt-3 flex items-center gap-2">
-                  <Button size="sm" icon={Download} onClick={() => startInstall(it.id)} disabled={!!installing}>
+                <div className="mt-3 flex items-center gap-2 flex-wrap">
+                  <Button size="sm" icon={Download} onClick={() => startInstall(it.id)} disabled={!!installing || !!deleting}>
                     {installing === it.id ? "Installing..." : it.installed ? "Reinstall" : "Install"}
                   </Button>
+                  {it.installed && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      icon={Trash2}
+                      disabled={!!installing || deleting === it.id}
+                      onClick={() => uninstallModule(it.id, it.name)}
+                    >
+                      {deleting === it.id ? "Removing..." : "Uninstall"}
+                    </Button>
+                  )}
+                  {it.type && (
+                    <Badge tone="neutral" className="text-[10px] ml-auto uppercase">
+                      {it.type}
+                    </Badge>
+                  )}
                 </div>
                 {installing === it.id && (
                   <pre className="mt-3 text-xs font-mono bg-field border border-line rounded-xl p-2 h-32 overflow-auto whitespace-pre-wrap">{log}</pre>
@@ -220,9 +297,9 @@ function StoreTab({ onInstalled }: { onInstalled: () => void }) {
   );
 }
 
-function InstalledTab({ services, loading, onRefresh }: { services: any[]; loading: boolean; onRefresh: () => void }) {
+function InstalledTab({ services, loading, onRefresh }: { services: Service[]; loading: boolean; onRefresh: () => void }) {
   const p = usePanel();
-  const [modal, setModal] = useState<any>(null);
+  const [modal, setModal] = useState<Service | null>(null);
   const [busy, setBusy] = useState<Record<string, boolean>>({});
 
   const control = async (id: string, action: string) => {
@@ -234,8 +311,22 @@ function InstalledTab({ services, loading, onRefresh }: { services: any[]; loadi
       });
       p.toast(`${id} ${action}ed`, `systemd ${action} completed`, "ok");
       onRefresh();
-    } catch (err: any) {
-      p.toast(`Failed to ${action} ${id}`, err?.message || "systemctl error", "bad");
+    } catch (err: unknown) {
+      p.toast(`Failed to ${action} ${id}`, err instanceof Error ? err.message : "systemctl error", "bad");
+    } finally {
+      setBusy((b) => ({ ...b, [id]: false }));
+    }
+  };
+
+  const removeService = async (id: string, name: string) => {
+    if (!window.confirm(`Uninstall / delete module "${name}" (${id})?`)) return;
+    setBusy((b) => ({ ...b, [id]: true }));
+    try {
+      await apiFetch(`/api/apps/${encodeURIComponent(id)}`, { method: "DELETE" });
+      p.toast(`${name} removed`, "Module deleted successfully", "ok");
+      onRefresh();
+    } catch (err: unknown) {
+      p.toast(`Failed to remove ${name}`, err instanceof Error ? err.message : "Uninstall error", "bad");
     } finally {
       setBusy((b) => ({ ...b, [id]: false }));
     }
@@ -293,6 +384,7 @@ function InstalledTab({ services, loading, onRefresh }: { services: any[]; loadi
                 />
                 <IconBtn icon={TerminalIcon} label="Open Terminal" onClick={() => p.navigate("terminal")} />
                 <IconBtn icon={Settings2} label={`Manage ${s.name}`} onClick={() => setModal(s)} />
+                <IconBtn icon={Trash2} label={`Uninstall ${s.name}`} disabled={busy[serviceId]} onClick={() => removeService(serviceId, s.name)} />
               </div>
             </Card>
           );
@@ -303,7 +395,7 @@ function InstalledTab({ services, loading, onRefresh }: { services: any[]; loadi
   );
 }
 
-function ManageModal({ service, onClose, onChanged }: { service: any; onClose: () => void; onChanged: () => void }) {
+function ManageModal({ service, onClose, onChanged }: { service: Service; onClose: () => void; onChanged: () => void }) {
   const p = usePanel();
   const titleId = useId();
   const serviceId = service.id || service.name;
@@ -320,8 +412,8 @@ function ManageModal({ service, onClose, onChanged }: { service: any; onClose: (
       const d = await apiFetch(`/api/apps/${encodeURIComponent(serviceId)}/config`);
       setCfg(d.content || "");
       if (d.path) setCfgPath(d.path);
-    } catch (err: any) {
-      p.toast("Config read failed", err?.message || "Could not read config", "bad");
+    } catch (err: unknown) {
+      p.toast("Config read failed", err instanceof Error ? err.message : "Could not read config", "bad");
     } finally {
       setLoadingCfg(false);
     }
@@ -336,8 +428,8 @@ function ManageModal({ service, onClose, onChanged }: { service: any; onClose: (
       });
       p.toast("Config saved", `${cfgPath || serviceId} validated and reloaded`, "ok");
       onChanged();
-    } catch (err: any) {
-      p.toast("Config save rolled back", err?.message || "Validation failed; previous config restored", "bad");
+    } catch (err: unknown) {
+      p.toast("Config save rolled back", err instanceof Error ? err.message : "Validation failed; previous config restored", "bad");
     } finally {
       setSavingCfg(false);
     }
@@ -347,8 +439,8 @@ function ManageModal({ service, onClose, onChanged }: { service: any; onClose: (
     try {
       const d = await apiFetch(`/api/apps/${encodeURIComponent(serviceId)}/logs?lines=200`);
       setLog(d.logs || "");
-    } catch (err: any) {
-      p.toast("Log error", err?.message || "Failed to read logs", "bad");
+    } catch (err: unknown) {
+      p.toast("Log error", err instanceof Error ? err.message : "Failed to read logs", "bad");
     }
   };
 
@@ -360,13 +452,15 @@ function ManageModal({ service, onClose, onChanged }: { service: any; onClose: (
       });
       p.toast(`${service.name} ${action}ed`, undefined, "ok");
       onChanged();
-    } catch (err: any) {
-      p.toast("Action failed", err?.message || "systemctl error", "bad");
+    } catch (err: unknown) {
+      p.toast("Action failed", err instanceof Error ? err.message : "systemctl error", "bad");
     }
   };
 
   useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect
     if (tab === "config") loadCfg();
+    // eslint-disable-next-line react-hooks/set-state-in-effect
     if (tab === "logs") tailLog();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tab]);
@@ -410,6 +504,24 @@ function ManageModal({ service, onClose, onChanged }: { service: any; onClose: (
                 </Button>
                 <Button size="sm" icon={RotateCw} onClick={() => runAction("restart")}>
                   Restart
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  icon={Trash2}
+                  onClick={async () => {
+                    if (!window.confirm(`Uninstall / delete "${service.name}" (${serviceId})?`)) return;
+                    try {
+                      await apiFetch(`/api/apps/${encodeURIComponent(serviceId)}`, { method: "DELETE" });
+                      p.toast(`${service.name} removed`, "Module deleted successfully", "ok");
+                      onChanged();
+                      onClose();
+                    } catch (err: any) {
+                      p.toast("Uninstall failed", err?.message || "Could not remove module", "bad");
+                    }
+                  }}
+                >
+                  Delete / Uninstall
                 </Button>
               </div>
             </div>
@@ -482,7 +594,7 @@ function GitHubTab({ onDeployed }: { onDeployed: () => void }) {
         const d = JSON.parse(e.data);
         setLog((prev) => prev + d.message + "\n");
       };
-      es.addEventListener("done", (ev: any) => {
+      es.addEventListener("done", (ev: MessageEvent) => {
         es.close();
         setRunning(false);
         try {
@@ -501,9 +613,9 @@ function GitHubTab({ onDeployed }: { onDeployed: () => void }) {
         es.close();
         setRunning(false);
       };
-    } catch (err: any) {
+    } catch (err: unknown) {
       setRunning(false);
-      p.toast("Deploy request failed", err?.message || "Invalid input", "bad");
+      p.toast("Deploy request failed", err instanceof Error ? err.message : "Invalid input", "bad");
     }
   };
 

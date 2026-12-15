@@ -1,242 +1,15 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { Bot, CornerDownLeft, Plus, RotateCcw, Send, Sparkles } from "lucide-react";
-import { usePanel, type PanelValue } from "../store";
-import type { Assistant, ProviderId } from "../types";
-import { fmtMB, nowIso, uid } from "../data/mock";
+import { usePanel } from "../store";
+import type { ProviderId } from "../types";
+import { nowIso, uid } from "../data/mock";
 import { cn } from "../utils/cn";
-import { Badge, Button, CodeBlock, Drawer, IconBtn, Select } from "../components/ui";
-import { ProviderMark, providerOf } from "../components/provider";
+import { apiFetch } from "../utils/api";
+import { Badge, Button, CodeBlock, Drawer, IconBtn, Select } from "./ui";
+import { ProviderMark, providerOf } from "./provider";
+import { describeAccess, type ReplyAction } from "./ai-helpers";
 
-/* ───────────────────────── Reply engine ───────────────────────── */
-export interface ReplyAction {
-  label: string;
-  run: () => void;
-}
-interface Reply {
-  text: string;
-  actions?: ReplyAction[];
-}
-const fence = (lang: string, lines: string[]) => ["```" + lang, ...lines, "```"].join("\n");
-
-export function describeAccess(c: Assistant["context"]) {
-  const parts = [c.metrics && "live server metrics", c.domains && "your domains and SSL state", c.databases && "database names and sizes"].filter(Boolean) as string[];
-  if (!parts.length) return "nothing yet — grant context in AI Assistants";
-  return parts.length === 1 ? parts[0] : parts.slice(0, -1).join(", ") + " and " + parts[parts.length - 1];
-}
-
-export function buildReply(q: string, p: PanelValue, a: Assistant): Reply {
-  const s = q.toLowerCase();
-  const has = (...w: string[]) => w.some((x) => s.includes(x));
-  const cx = a.context;
-  const act = (label: string, run: () => void): ReplyAction[] => (cx.actions ? [{ label, run }] : []);
-  const noAccess = (what: string): Reply => ({ text: `You haven't granted me access to ${what}. Turn it on in **AI Assistants → Context permissions** and I'll take a look.` });
-
-  if (!cx.metrics && !cx.domains && !cx.databases) {
-    return { text: `I'm connected as **${a.name}** (${a.model}), but I can't see any panel data yet. Grant context permissions on the AI Assistants page and I can answer questions about this specific server instead of giving generic advice.` };
-  }
-
-  const liveIp = p.liveStats?.ips?.publicIpv4 || p.liveStats?.ips?.localIpv4 || "your server IP";
-  const liveHost = p.liveStats?.hostname || "this server";
-  const liveCores = p.liveStats?.cpu?.cores ?? "—";
-  const liveRamGb = p.liveStats?.memory?.totalBytes ? (p.liveStats.memory.totalBytes / 1024 ** 3).toFixed(1) : "—";
-
-  if (has("ssl", "https", "certificate", "tls", "padlock", "lets encrypt", "let's encrypt")) {
-    if (!cx.domains) return noAccess("domains and certificates");
-    const rows = p.domains.map((d) => {
-      const c = p.certs.find((x) => x.domainId === d.id);
-      const left = c ? c.validDays - c.issuedDaysAgo : null;
-      const state = !c ? "no certificate" : c.status === "expired" ? "**expired**" : c.status === "issuing" ? "issuing now" : `${left} days left`;
-      return `- **${d.name}** — ${state}${c && !c.autoRenew && c.status !== "expired" ? " · auto-renew is off" : ""}`;
-    });
-    const problems = p.certs.filter((c) => c.status === "expired" || (c.status === "active" && c.validDays - c.issuedDaysAgo <= 15));
-    const unsecured = p.domains.filter((d) => !d.ssl && !p.certs.some((c) => c.domainId === d.id));
-    const advice = problems.length
-      ? `**${problems.length} certificate${problems.length > 1 ? "s need" : " needs"} attention:** ${problems.map((c) => c.domain).join(" and ")}.`
-      : unsecured.length
-        ? `**${unsecured.length} domain${unsuredLen(unsecured.length)} still on plain HTTP:** ${unsecured.map((d) => d.name).join(", ")}. Make sure the A record points to \`${liveIp}\`.`
-        : `No SSL alerts in current panel state.`;
-    return {
-      text: [`Here's the TLS state of your ${p.domains.length} domains (local preview):`, "", ...rows, "", advice].join("\n"),
-      actions: [
-        ...(problems[0] ? act(`Open SSL for ${problems[0].domain}`, () => p.navigate("ssl")) : []),
-        ...act("Open SSL manager", () => p.navigate("ssl")),
-      ],
-    };
-  }
-
-  if (has("database", "mysql", "postgres", "maria", "sql", "schema")) {
-    if (!cx.databases) return noAccess("databases");
-    const rows = p.dbs.map((d) => `- \`${d.name}\` — ${d.kind}, ${fmtMB(d.size)}, ${d.tables.length} tables, ${d.status}`);
-    const stopped = p.dbs.filter((d) => d.status === "stopped");
-    const biggest = [...p.dbs].sort((x, y) => y.size - x.size)[0];
-    return {
-      text: [
-        `You have **${p.dbs.length} databases** (${fmtMB(p.dbs.reduce((n, d) => n + d.size, 0))} in total):`,
-        "",
-        ...rows,
-        "",
-        stopped.length
-          ? `${stopped.map((d) => "`" + d.name + "`").join(", ")} ${stopped.length > 1 ? "are" : "is"} stopped — start ${stopped.length > 1 ? "them" : "it"} from the Databases page if an app still depends on ${stopped.length > 1 ? "them" : "it"}.`
-          : "All instances are running.",
-        `Your largest database is \`${biggest?.name}\`; I'd schedule a weekly \`OPTIMIZE TABLE\` on it and keep the daily S3 backup on.`,
-      ].join("\n"),
-      actions: [...act("Create a database", () => p.navigate("databases", { create: true })), ...act("Open query console", () => p.navigate("databases", { open: p.dbs[0]?.id }))],
-    };
-  }
-
-  if (has("domain", "subdomain", "dns", "point", "wordpress", "deploy", "site", "website")) {
-    if (!cx.domains) return noAccess("domains");
-    const rows = p.domains.slice(0, 6).map((d) => `- **${d.name}** — ${d.app} (${d.status})`);
-    return {
-      text: [
-        `I can see **${p.domains.length} hosted domains**:`,
-        "",
-        ...rows,
-        "",
-        `To add a new one:`,
-        `1. Open **Websites & Domains → Add domain** and enter the domain name.`,
-        `2. Keep the default document root under \`/var/www\` or set a custom path under \`/var/www\`, and pick PHP or static.`,
-        `3. At your registrar, create \`A @ → ${liveIp}\` and \`A www → ${liveIp}\`.`,
-        "",
-        `The site answers on its preview URL immediately and switches to the real domain as soon as DNS propagates (usually 5–10 minutes).`,
-      ].join("\n"),
-      actions: act("Add a domain", () => p.navigate("domains", { create: true })),
-    };
-  }
-
-  if (has("cpu", "slow", "performance", "load", "lag", "spike", "memory", "ram", "speed", "optimize", "optimise")) {
-    if (!cx.metrics) return noAccess("live server metrics");
-    const cpu = Math.round(p.metrics.cpu[p.metrics.cpu.length - 1] ?? 0);
-    const mem = Math.round(p.metrics.mem[p.metrics.mem.length - 1] ?? 0);
-    const hot = p.metrics.cores.map((v, i) => ({ v, i })).filter((c) => c.v !== null && c.v > 70).map((c) => `core ${c.i + 1}`);
-    return {
-      text: [
-        `Live telemetry on **${liveHost}**: **CPU is at ${cpu}%** across ${liveCores} vCPU${hot.length ? ` (${hot.join(", ")} busiest)` : ""} and **memory at ${mem}%** (of ${liveRamGb} GB total).`,
-        "",
-        cpu > 80
-          ? "CPU is elevated — inspect active processes and Nginx logs in **Logs & Monitoring**."
-          : "CPU and memory load are within normal range.",
-      ].join("\n"),
-      actions: [...act("Open live monitoring", () => p.navigate("logs")), ...act("Software & PHP", () => p.navigate("software"))],
-    };
-  }
-
-  if (has("nginx", "proxy", "reverse", "config", "upstream", "502")) {
-    const d = p.domains.find((x) => x.app.includes("Node")) ?? p.domains[0];
-    const name = d?.name ?? "app.example.com";
-    return {
-      text: [
-        `Here's a reverse-proxy vhost for **${name}** that matches this server's TLS policy:`,
-        "",
-        fence("nginx", [
-          `# /etc/nginx/conf.d/${name}.conf`,
-          "server {",
-          "    listen 443 ssl http2;",
-          `    server_name ${name};`,
-          "",
-          `    ssl_certificate     /etc/letsencrypt/live/${name}/fullchain.pem;`,
-          `    ssl_certificate_key /etc/letsencrypt/live/${name}/privkey.pem;`,
-          "    ssl_protocols       TLSv1.2 TLSv1.3;",
-          "",
-          "    location / {",
-          "        proxy_pass http://127.0.0.1:3000;",
-          "        proxy_http_version 1.1;",
-          "        proxy_set_header Host $host;",
-          "        proxy_set_header X-Real-IP $remote_addr;",
-          "        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;",
-          "        proxy_set_header X-Forwarded-Proto $scheme;",
-          "        proxy_set_header Upgrade $http_upgrade;",
-          '        proxy_set_header Connection "upgrade";',
-          "    }",
-          "}",
-        ]),
-        "",
-        `Test with \`nginx -t\` before reloading. If you see **502**, the upstream isn't listening on port 3000 — check the PM2 process.`,
-      ].join("\n"),
-      actions: act("Open File Manager", () => p.navigate("files")),
-    };
-  }
-
-  if (has("htaccess", "redirect")) {
-    return {
-      text: ["Add this to `.htaccess` in the document root to force HTTPS:", "", fence("apache", ["RewriteEngine On", "RewriteCond %{HTTPS} off", "RewriteRule ^(.*)$ https://%{HTTP_HOST}%{REQUEST_URI} [L,R=301]"]), "", "The panel's **Force HTTPS** toggle does the same thing in nginx, so you only need this on Apache domains."].join("\n"),
-      actions: act("Open domains", () => p.navigate("domains")),
-    };
-  }
-
-  if (has("log", "error", "500", "fatal", "crash", "fail", "down")) {
-    return {
-      text: [
-        `Local AI preview cannot read server log files directly on its own.`,
-        "",
-        `Open **Logs & Monitoring** and click **Explain errors with AI** to inspect real live lines from Nginx, Panel API, or System logs.`,
-      ].join("\n"),
-      actions: act("Open logs", () => p.navigate("logs")),
-    };
-  }
-
-  if (has("backup", "restore", "snapshot")) {
-    return {
-      text: `Backup orchestration is currently in **Preview / Not Configured** mode. Use the **Terminal** or server CLI for manual \`tar\` / \`mysqldump\` snapshots.`,
-      actions: act("Open Backups", () => p.navigate("backups")),
-    };
-  }
-
-  if (has("mail", "email", "smtp", "imap")) {
-    return {
-      text: `You have **${p.emails.length} mailbox record(s)** saved via \`/api/mail\`. Note that Postfix/Dovecot mail daemon provisioning is currently **Not Configured**.`,
-      actions: act("Open Email Accounts", () => p.navigate("email")),
-    };
-  }
-
-  if (has("cron", "schedule", "every", "timer")) {
-    return {
-      text: `Cron job management is currently in **Preview / Not Configured** mode. Inspect or edit host crontabs directly in **Terminal**.`,
-      actions: act("Open Cron Jobs", () => p.navigate("cron")),
-    };
-  }
-
-  if (has("php", "version", "upgrade")) {
-    return {
-      text: `Check live detected PHP-FPM service status and version on **Software & PHP** or **App & Module Store**.`,
-      actions: act("Software & PHP", () => p.navigate("software")),
-    };
-  }
-
-  if (has("security", "hack", "malware", "firewall", "2fa", "brute", "attack", "secure")) {
-    return {
-      text: [
-        `Security status on **${liveHost}**:`,
-        "",
-        `- Password hashing: salted \`scrypt\` with 24h session TTL and login rate limiting.`,
-        `- Change password & revoke active sessions in **Settings → Security**.`,
-        `- 2FA and IP allow-list are marked **Coming Soon** (not yet enforced server-side).`,
-      ].join("\n"),
-      actions: act("Open security settings", () => p.navigate("settings")),
-    };
-  }
-
-  if (/^(hi|hello|hey|salam|hola|assalam|aoa)\b/.test(s) || has("who are you", "what can you do", "help me", "capabilities")) {
-    return { text: `I'm **${a.name}** (Local Preview Mode · ${providerOf(a.provider).name} \`${a.model}\`). Outbound AI API proxying is not yet configured; I can still summarize live panel state (${describeAccess(cx)}) and jump to tools.`, actions: [...act("Review SSL state", () => p.navigate("ssl")), ...act("Check performance", () => p.navigate("logs"))] };
-  }
-
-  return {
-    text: [
-      `Local preview assistant on **${liveHost}** (access: ${describeAccess(cx)}).`,
-      "",
-      "Ask about:",
-      "- Live CPU/RAM performance",
-      `- Nginx reverse-proxy snippet for ${p.domains[0]?.name ?? "my app"}`,
-      "- How to point a new domain here",
-      "- Current panel security controls",
-    ].join("\n"),
-    actions: act("Show my domains", () => p.navigate("domains")),
-  };
-}
-function unsuredLen(n: number) {
-  return n === 1 ? " is" : "s are";
-}
-
+export { describeAccess };
 
 /* ───────────────────────── Markdown-lite ───────────────────────── */
 function inline(s: string): ReactNode[] {
@@ -318,7 +91,11 @@ export function RichText({ text }: { text: string }) {
   return (
     <>
       {parts.map((part, i) =>
-        i % 2 === 1 ? <CodeBlock key={i} code={part.replace(/^[a-z.+-]+\n/, "")} lang={part.split("\n")[0].trim()} /> : <Blocks key={i} text={part} />
+        i % 2 === 1 ? (
+          <CodeBlock key={i} code={part.replace(/^[a-z.+-]+\n/, "")} lang={part.split("\n")[0].trim()} />
+        ) : (
+          <Blocks key={i} text={part} />
+        )
       )}
     </>
   );
@@ -332,41 +109,75 @@ interface Msg {
   actions?: ReplyAction[];
 }
 
-const SUGGESTIONS = ["Which SSL certificates are expiring?", "Why might my site be slow right now?", "Write an nginx reverse-proxy config", "How do I add a domain and point DNS?", "Summarise today's error log", "Review my database setup"];
+const SUGGESTIONS = [
+  "Which SSL certificates are expiring?",
+  "Why might my site be slow right now?",
+  "Write an nginx reverse-proxy config",
+  "How do I add a domain and point DNS?",
+  "Summarise today's error log",
+  "Review my database setup",
+];
 
 export function ChatPanel({ className }: { className?: string }) {
   const p = usePanel();
   const [activeId, setActiveId] = useState(p.assistants[0]?.id ?? "");
   const assistant = p.assistants.find((a) => a.id === activeId) ?? p.assistants[0];
-  const [msgs, setMsgs] = useState<Msg[]>([]);
+  const [msgs, setMsgs] = useState<Msg[]>(() => {
+    if (!assistant) return [];
+    return [{
+      id: uid(),
+      role: "assistant",
+      text: `Hi ${p.user.username} — I'm **${assistant.name}** on \`${assistant.model}\`. I'm attached to this panel and can see ${describeAccess(assistant.context)}. Ask me anything about this server, or pick a prompt below.`,
+    }];
+  });
   const [input, setInput] = useState("");
   const [typing, setTyping] = useState(false);
   const listRef = useRef<HTMLDivElement>(null);
   const timer = useRef<number | null>(null);
-  const aid = assistant?.id;
 
-  useEffect(() => {
-    if (!assistant) return;
-    setMsgs([{ id: uid(), role: "assistant", text: `Hi ${p.user.username} — I'm **${assistant.name}** on \`${assistant.model}\`. I'm attached to this panel and can see ${describeAccess(assistant.context)}. Ask me anything about this server, or pick a prompt below.` }]);
-    setTyping(false);
-  }, [aid]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  const send = (text: string) => {
+  const send = useCallback(async (text: string) => {
     const t = text.trim();
     if (!t || typing || !assistant) return;
     const a = assistant;
-    setMsgs((m) => [...m, { id: uid(), role: "user", text: t }]);
+    const nextMsgs: Msg[] = [...msgs, { id: uid(), role: "user", text: t }];
+    setMsgs(nextMsgs);
     setInput("");
     setTyping(true);
-    timer.current = window.setTimeout(() => {
-      const reply = buildReply(t, p, a);
-      setMsgs((m) => [...m, { id: uid(), role: "assistant", text: reply.text, actions: reply.actions }]);
+    try {
+      const res = await apiFetch<{ reply: string; latencyMs?: number; requests?: number }>("/api/ai/chat", {
+        method: "POST",
+        body: JSON.stringify({
+          assistantId: a.id,
+          messages: nextMsgs.map((m) => ({ role: m.role, content: m.text })),
+        }),
+      });
+      setMsgs((m) => [...m, { id: uid(), role: "assistant", text: res.reply }]);
+      p.updateAssistant(a.id, {
+        requests: res.requests ?? a.requests + 1,
+        latency: res.latencyMs ?? a.latency,
+        lastUsed: nowIso(),
+        status: "connected",
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : "AI provider request failed";
+      setMsgs((m) => [
+        ...m,
+        {
+          id: uid(),
+          role: "assistant",
+          text: `**Provider Error:** ${msg}\n\nVerify your API key, model name, and base URL in **AI Assistants**.`,
+          actions: [{ label: "Open AI Settings", run: () => p.navigate("ai") }],
+        },
+      ]);
+      p.updateAssistant(a.id, { status: "error" });
+    } finally {
       setTyping(false);
-      p.updateAssistant(a.id, { requests: a.requests + 1, lastUsed: nowIso() });
-    }, 700 + Math.min(900, t.length * 5));
-  };
+    }
+  }, [assistant, msgs, typing, p]);
   const sendRef = useRef(send);
-  sendRef.current = send;
+  useEffect(() => {
+    sendRef.current = send;
+  }, [send]);
   useEffect(() => {
     const h = (e: Event) => {
       const d = (e as CustomEvent).detail;
@@ -414,8 +225,22 @@ export function ChatPanel({ className }: { className?: string }) {
             {prov.name} · {assistant.latency} ms
           </p>
         </div>
-        {p.assistants.length > 1 && <Select h="sm" value={assistant.id} onChange={(v) => setActiveId(v)} options={p.assistants.map((a) => ({ value: a.id, label: a.name }))} className="w-40 hidden sm:block" />}
-        <Select h="sm" value={assistant.model} onChange={(v) => p.updateAssistant(assistant.id, { model: v })} options={prov.models.map((m) => ({ value: m, label: m }))} className="w-44 hidden sm:block" />
+        {p.assistants.length > 1 && (
+          <Select
+            h="sm"
+            value={assistant.id}
+            onChange={(v) => setActiveId(v)}
+            options={p.assistants.map((a) => ({ value: a.id, label: a.name }))}
+            className="w-40 hidden sm:block"
+          />
+        )}
+        <Select
+          h="sm"
+          value={assistant.model}
+          onChange={(v) => p.updateAssistant(assistant.id, { model: v })}
+          options={prov.models.map((m) => ({ value: m, label: m }))}
+          className="w-44 hidden sm:block"
+        />
         <IconBtn icon={RotateCcw} label="New chat" onClick={() => setMsgs([{ id: uid(), role: "assistant", text: `Conversation cleared. What should we look at on **${p.liveStats?.hostname || "this server"}**?` }])} />
       </div>
 
@@ -500,7 +325,7 @@ export function ChatPanel({ className }: { className?: string }) {
             </Button>
           </div>
         </div>
-        <p className="mt-2 text-[10px] text-fg-3 text-center">Local preview mode — outbound API proxy for {prov.name} is not yet configured.</p>
+        <p className="mt-2 text-[10px] text-fg-3 text-center">Connected via live server-side proxy · {prov.name} ({assistant.model})</p>
       </div>
     </div>
   );
@@ -528,5 +353,3 @@ export function AIChatDrawer() {
     </Drawer>
   );
 }
-
-

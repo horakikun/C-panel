@@ -75,6 +75,36 @@ export function LogsPage() {
   const [ifaceSel, setIfaceSel] = useState("");
   const [diskSel, setDiskSel] = useState("");
   const [sort, setSort] = useState<{ key: SortKey; dir: 1 | -1 }>({ key: "cpuPercent", dir: -1 });
+  const [clearingCache, setClearingCache] = useState(false);
+  const [dropCaches, setDropCaches] = useState<"unknown" | "writable" | "restricted" | "missing">("unknown");
+  const clearCacheInFlight = useRef(false);
+
+  const clearMemoryCache = async () => {
+    if (clearCacheInFlight.current) return;
+    if (dropCaches === "restricted" || dropCaches === "missing") {
+      p.toast("Cache not cleared", "Restricted in unprivileged LXC", "warn");
+      return;
+    }
+    clearCacheInFlight.current = true;
+    setClearingCache(true);
+    try {
+      const res = await apiFetch<{ ok: boolean; restricted?: boolean; dropCaches?: "unknown" | "writable" | "restricted" | "missing"; message?: string }>(
+        "/api/monitoring/clear-cache",
+        { method: "POST" }
+      );
+      if (res.dropCaches) setDropCaches(res.dropCaches);
+      p.toast("Memory cache cleared", res.message || "Linux page-cache dropped", "ok");
+    } catch (err: any) {
+      const msg = err?.message || "Restricted in unprivileged LXC";
+      if (err?.status === 403 || /unprivileged|restricted|root/i.test(msg)) {
+        setDropCaches("restricted");
+      }
+      p.toast("Cache not cleared", msg, "warn");
+    } finally {
+      setClearingCache(false);
+      clearCacheInFlight.current = false;
+    }
+  };
 
   /* logs */
   const [logSource, setLogSource] = useState<LogSource>("access");
@@ -107,6 +137,7 @@ export function LogsPage() {
         ]);
         if (!active) return;
         setMetrics(m);
+        if (m.dropCaches) setDropCaches((prev) => (prev === "restricted" ? "restricted" : m.dropCaches!));
         if (pr) setProcData(pr);
         setError(null);
         setHist((h) => {
@@ -362,7 +393,24 @@ export function LogsPage() {
 
           {view === "memory" && mem && (
             <div className="anim-fade-in">
-              <CardHeader title="Memory" subtitle={`${fmtBytes(mem.usedBytes)} used of ${fmtBytes(mem.totalBytes)}${mem.cgroupLimited ? " (cgroup limit applied)" : ""} · swap ${fmtBytes(mem.swap.usedBytes)} / ${fmtBytes(mem.swap.totalBytes)}`} icon={MemoryStick} />
+              <CardHeader
+                title="Memory"
+                subtitle={`${fmtBytes(mem.usedBytes)} used of ${fmtBytes(mem.totalBytes)}${mem.cgroupLimited ? " (cgroup limit applied)" : ""} · swap ${fmtBytes(mem.swap.usedBytes)} / ${fmtBytes(mem.swap.totalBytes)}`}
+                icon={MemoryStick}
+                actions={
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    icon={Trash2}
+                    loading={clearingCache}
+                    disabled={dropCaches === "restricted" || dropCaches === "missing"}
+                    title={dropCaches === "restricted" || dropCaches === "missing" ? "Restricted in unprivileged LXC" : "Drop Linux page cache"}
+                    onClick={clearMemoryCache}
+                  >
+                    {dropCaches === "restricted" || dropCaches === "missing" ? "Cache Restricted (LXC)" : "Clear Cache"}
+                  </Button>
+                }
+              />
               <div className="px-3 pb-2"><LineChart labels={labels} height={190} yMax={100} series={[{ name: "Used %", color: "#38bdf8", data: hist.memPct }]} /></div>
               <div className="px-5 pb-2">
                 <div className="flex h-3.5 w-full overflow-hidden rounded-full bg-hover" role="img" aria-label="Memory composition">

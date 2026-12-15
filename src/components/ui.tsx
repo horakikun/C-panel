@@ -1,26 +1,11 @@
 import { useEffect, useId, useRef, useState, type ButtonHTMLAttributes, type CSSProperties, type ElementType, type HTMLAttributes, type InputHTMLAttributes, type ReactNode } from "react";
 import { AlertTriangle, Check, CheckCircle2, ChevronDown, Circle, Copy, Eye, EyeOff, Info, Loader2, X, XCircle } from "lucide-react";
 import { cn } from "../utils/cn";
+import { toneText, toneSoft, type Tone } from "./ui-tokens";
 
 export type IconType = ElementType;
-export type Tone = "ok" | "warn" | "bad" | "info" | "accent" | "neutral";
-
-export const toneText: Record<Tone, string> = {
-  ok: "text-ok",
-  warn: "text-warn",
-  bad: "text-bad",
-  info: "text-info",
-  accent: "text-accent",
-  neutral: "text-fg-2",
-};
-export const toneSoft: Record<Tone, string> = {
-  ok: "bg-ok/12 text-ok",
-  warn: "bg-warn/12 text-warn",
-  bad: "bg-bad/12 text-bad",
-  info: "bg-info/12 text-info",
-  accent: "bg-accent/12 text-accent",
-  neutral: "bg-hover text-fg-2",
-};
+export type { Tone };
+export { toneText, toneSoft };
 
 /* ───────── Brand ───────── */
 export function Logo({ size = 36, className }: { size?: number; className?: string }) {

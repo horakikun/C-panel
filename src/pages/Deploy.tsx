@@ -311,7 +311,7 @@ export function DeployPage() {
                 ["Database wizard, users, query console", "src/pages/Databases.tsx"],
                 ["AI providers, attach flow, chat UI", "src/pages/AI.tsx · src/components/ai.tsx"],
                 ["What the AI answers", "src/components/ai.tsx → buildReply()"],
-                ["Server name, IP, plan, demo data", "src/data/mock.ts → SPECS"],
+                ["Formatting helpers, DNS template, AI provider catalog", "src/data/mock.ts"],
                 ["All panel actions — where a real backend plugs in", "src/store.tsx"],
                 ["Buttons, modals, tables, toggles", "src/components/ui.tsx"],
                 ["Installer, update command", "deploy/install.sh · deploy/horeki"],

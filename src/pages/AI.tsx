@@ -1,6 +1,7 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Activity, Check, Database, Eye, Globe, KeyRound, Pencil, Plug, Radar, Server, ShieldCheck, Trash2, X, Zap } from "lucide-react";
 import { usePanel } from "../store";
+import { apiFetch } from "../utils/api";
 import { PROVIDERS, relTime, uid } from "../data/mock";
 import type { Assistant, AssistantContext, ProviderId } from "../types";
 import { Badge, Button, Card, CardHeader, ConfirmModal, Field, Input, KV, Modal, PageHeader, PasswordInput, RadioCard, Select, Stepper, Toggle } from "../components/ui";
@@ -19,12 +20,30 @@ export function AIPage() {
   const [attach, setAttach] = useState<{ open: boolean; provider?: ProviderId; edit?: Assistant }>({ open: false });
   const [detach, setDetach] = useState<Assistant | null>(null);
   const [testing, setTesting] = useState<string | null>(null);
+  const attachInitRef = useRef(false);
+
   useEffect(() => {
-    if (p.params.attach) setAttach({ open: true });
+    if (!attachInitRef.current && p.params.attach) {
+      attachInitRef.current = true;
+      setAttach({ open: true });
+    }
   }, [p.params]);
 
-  const test = (a: Assistant) => {
-    p.toast("Connectivity check not configured", `Server-side AI proxy for ${a.name} (${a.model}) is in preview mode`, "info");
+  const test = async (a: Assistant) => {
+    setTesting(a.id);
+    try {
+      const res = await apiFetch<{ ok: boolean; latencyMs: number; reply: string }>("/api/ai/test", {
+        method: "POST",
+        body: JSON.stringify({ id: a.id }),
+      });
+      p.updateAssistant(a.id, { status: "connected", latency: res.latencyMs });
+      p.toast(`${a.name} connected`, `Responded in ${res.latencyMs} ms`, "ok");
+    } catch (err: unknown) {
+      p.updateAssistant(a.id, { status: "error" });
+      p.toast("Connection failed", err instanceof Error ? err.message : "Check API key and model", "bad");
+    } finally {
+      setTesting(null);
+    }
   };
 
   return (
@@ -32,12 +51,12 @@ export function AIPage() {
       <PageHeader
         eyebrow="Workspace"
         title="AI Assistants"
-        subtitle="Preview AI assistant configuration. Server-side encrypted key vault and outbound provider proxy are not yet configured."
+        subtitle="Connect NVIDIA NIM, OpenAI, Anthropic, Gemini, OpenRouter, Groq, or local Ollama via the live server-side proxy."
         actions={
           <div className="flex items-center gap-2">
-            <Badge tone="warn">Preview / Not Configured</Badge>
+            <Badge tone="ok" dot>Live Proxy Active</Badge>
             <Button icon={Plug} onClick={() => setAttach({ open: true })}>
-              Attach AI (Preview)
+              Attach AI
             </Button>
           </div>
         }
@@ -92,9 +111,9 @@ export function AIPage() {
                 ))}
               </div>
               <div className="mt-4 rounded-xl border border-line bg-field px-4 py-1">
-                <KV k="Storage mode" v="In-browser preview state" />
-                <KV k="Server vault" v="Not configured" />
-                <KV k="Data sent" v="None — local preview only" />
+                <KV k="Storage mode" v="Server-side vault (0600)" />
+                <KV k="Server vault" v="Active (/api/ai/*)" />
+                <KV k="Data sent" v="Direct server-to-provider" />
               </div>
             </div>
           </div>
@@ -160,9 +179,9 @@ export function AIPage() {
               <CardHeader title="Configuration model" subtitle="Current status of assistant integration" icon={ShieldCheck} />
               <div className="px-5 pb-5 grid gap-3 sm:grid-cols-3">
                 {[
-                  { i: Server, t: "Local preview only", d: "Assistant profiles currently live in browser memory. Server-side key encryption and proxy are not configured yet." },
-                  { i: Eye, t: "Context scopes", d: "Configure which panel sections an assistant can inspect once the server-side proxy is enabled." },
-                  { i: Activity, t: "No telemetry sent", d: "Prompts stay inside the browser session until an outbound provider integration is configured." },
+                  { i: Server, t: "Server-side vault", d: "Assistant profiles and provider keys are stored in server state via /api/ai/assistants and always returned masked — the full key never reaches the browser again." },
+                  { i: Eye, t: "Context scopes", d: "Choose which panel sections (metrics, domains, databases, actions) an assistant may inspect in its system context." },
+                  { i: Activity, t: "Proxied requests", d: "Chat completions run through /api/ai/chat on the server, which injects live telemetry context before calling your configured provider." },
                 ].map((x) => (
                   <div key={x.t} className="rounded-xl border border-line bg-field p-3">
                     <x.i className="h-4 w-4 text-accent" />
@@ -199,61 +218,84 @@ export function AIPage() {
 /* ───────── Attach wizard ───────── */
 function AttachWizard({ open, provider: preset, edit, onClose }: { open: boolean; provider?: ProviderId; edit?: Assistant; onClose: () => void }) {
   const p = usePanel();
-  const [step, setStep] = useState(0);
-  const [provider, setProvider] = useState<ProviderId>("openai");
-  const [name, setName] = useState("Horeki Copilot");
-  const [apiKey, setApiKey] = useState("");
-  const [baseUrl, setBaseUrl] = useState(PROVIDERS[0].baseUrl);
-  const [model, setModel] = useState(PROVIDERS[0].models[0]);
-  const [ctx, setCtx] = useState<AssistantContext>({ metrics: true, domains: true, databases: true, actions: true });
+  const [provider, setProvider] = useState<ProviderId>(() => preset ?? edit?.provider ?? "openai");
+  const initialProv = providerOf(preset ?? edit?.provider ?? "openai");
+  const [name, setName] = useState(() => edit?.name ?? "Horeki Copilot");
+  const [apiKey, setApiKey] = useState(() => edit?.apiKey ?? "");
+  const [baseUrl, setBaseUrl] = useState(() => edit?.baseUrl ?? initialProv.baseUrl);
+  const [model, setModel] = useState(() => edit?.model ?? initialProv.models[0]);
+  const [ctx, setCtx] = useState<AssistantContext>(() => edit?.context ?? { metrics: true, domains: true, databases: true, actions: true });
   const [test, setTest] = useState<"idle" | "running" | "ok" | "fail">("idle");
   const [latency, setLatency] = useState(0);
+  const [step, setStep] = useState(() => (edit ? 1 : 0));
+  const initRef = useRef(false);
 
   useEffect(() => {
-    if (!open) return;
-    const prov = providerOf(preset ?? edit?.provider ?? "openai");
-    setProvider(prov.id);
-    setStep(edit ? 1 : 0);
-    setName(edit?.name ?? "Horeki Copilot");
-    setApiKey(edit?.apiKey ?? "");
-    setBaseUrl(edit?.baseUrl ?? prov.baseUrl);
-    setModel(edit?.model ?? prov.models[0]);
-    setCtx(edit?.context ?? { metrics: true, domains: true, databases: true, actions: true });
+    if (!open || initRef.current) return;
+    initRef.current = true;
     setTest("idle");
     setLatency(0);
-  }, [open, preset, edit]);
+  }, [open, edit]);
+
   useEffect(() => {
     if (edit || !open) return;
     const prov = providerOf(provider);
+    // eslint-disable-next-line react-hooks/set-state-in-effect
     setBaseUrl(prov.baseUrl);
+    // eslint-disable-next-line react-hooks/set-state-in-effect
     setModel(prov.models[0]);
-  }, [provider]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [provider, open, edit]);
 
   const prov = providerOf(provider);
   const keyOk = !prov.needsKey || apiKey.trim().length >= 8;
   const nameOk = name.trim().length >= 2;
   const mask = (k: string) => (k ? `${k.slice(0, 5)}…${k.slice(-4)}` : "not required");
 
-  const runTest = () => {
-    setTest(keyOk ? "ok" : "fail");
-    setLatency(0);
-  };
-  const finish = () => {
-    if (edit) {
-      p.updateAssistant(edit.id, { name: name.trim(), model, apiKey: mask(apiKey), baseUrl, context: ctx, status: "connected", latency: latency || edit.latency });
-      p.toast(`${name.trim()} updated`, undefined, "ok");
-    } else {
-      p.attachAssistant({ id: uid(), name: name.trim(), provider, model, apiKey: mask(apiKey), baseUrl, context: ctx, status: "connected", latency: latency || 180 });
+  const runTest = async () => {
+    if (!keyOk) { setTest("fail"); return; }
+    setTest("running");
+    try {
+      const res = await apiFetch<{ ok: boolean; latencyMs: number }>("/api/ai/test", {
+        method: "POST",
+        body: JSON.stringify({ id: edit?.id, provider, model, apiKey: apiKey.trim(), baseUrl }),
+      });
+      setLatency(res.latencyMs || 0);
+      setTest("ok");
+    } catch (err: unknown) {
+      setTest("fail");
+      p.toast("Provider test failed", err instanceof Error ? err.message : "Invalid key or model", "bad");
     }
-    onClose();
+  };
+  const finish = async () => {
+    try {
+      const res = await apiFetch<{ assistant: Assistant }>("/api/ai/assistants", {
+        method: "POST",
+        body: JSON.stringify({
+          id: edit?.id || uid(),
+          name: name.trim(),
+          provider,
+          model,
+          apiKey: apiKey.trim(),
+          baseUrl,
+          context: ctx,
+          status: "connected",
+          latency: latency || edit?.latency || 0,
+        }),
+      });
+      await p.refreshAssistants();
+      p.toast(edit ? `${res.assistant.name} updated` : `${res.assistant.name} attached`, `${prov.name} · ${model}`, "ok");
+      onClose();
+    } catch (err: unknown) {
+      p.toast("Save failed", err instanceof Error ? err.message : "Could not save assistant", "bad");
+    }
   };
 
   return (
     <Modal
       open={open}
       onClose={onClose}
-      title={edit ? `Edit ${edit.name}` : "Attach an AI assistant (Preview)"}
-      description={edit ? "Update preview profile and scopes." : "Local preview mode — server-side encrypted vault and live provider proxy are not configured yet."}
+      title={edit ? `Edit ${edit.name}` : "Attach an AI assistant"}
+      description={edit ? "Update preview profile and scopes." : "Keys are stored server-side and proxied securely via /api/ai/chat."}
       icon={Plug}
       size="lg"
       footer={
@@ -323,7 +365,7 @@ function AttachWizard({ open, provider: preset, edit, onClose }: { open: boolean
               </Field>
             </div>
             {prov.needsKey ? (
-              <Field label="API key" hint="Preview only — server-side encrypted storage is not yet configured. Only masked suffix is kept in UI state." error={apiKey && !keyOk ? "Key looks too short" : undefined}>
+              <Field label="API key" hint="Stored server-side with the assistant profile (file mode 0600) and masked on read — only a short suffix is ever displayed." error={apiKey && !keyOk ? "Key looks too short" : undefined}>
                 <PasswordInput value={apiKey} onChange={setApiKey} placeholder={prov.keyPlaceholder} autoComplete="off" />
               </Field>
             ) : (
@@ -357,11 +399,11 @@ function AttachWizard({ open, provider: preset, edit, onClose }: { open: boolean
             <div className="rounded-xl border border-line bg-field p-4">
               <div className="flex items-center justify-between">
                 <div>
-                  <p className="text-sm font-medium text-fg">Preview validation</p>
-                  <p className="text-xs text-fg-3">Validates key format in UI state (outbound request to {prov.name} is not wired yet).</p>
+                  <p className="text-sm font-medium text-fg">Live connectivity test</p>
+                  <p className="text-xs text-fg-3">Sends a real test completion to {prov.name} via /api/ai/test.</p>
                 </div>
                 <Button icon={Radar} loading={test === "running"} onClick={runTest} variant={test === "ok" ? "outline" : "primary"}>
-                  {test === "ok" ? "Validated" : "Validate format"}
+                  {test === "ok" ? "Validated" : "Test live connection"}
                 </Button>
               </div>
               {test === "ok" && (
