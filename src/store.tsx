@@ -11,8 +11,8 @@ import type {
   Metrics,
   Notification,
   Page,
-  PanelCustomization,
   Prefs,
+  StudioConfig,
   Toast,
   User,
 } from "./types";
@@ -58,6 +58,7 @@ export interface PanelValue {
   domains: Domain[];
   addDomain: (d: NewDomain) => string;
   updateDomain: (id: string, patch: Partial<Domain>) => void;
+  toggleDomain: (id: string) => void;
   deleteDomain: (id: string) => void;
   certs: Cert[];
   addCert: (c: NewCert) => string;
@@ -93,13 +94,21 @@ export interface PanelValue {
   setAiOpen: (v: boolean) => void;
   prefs: Prefs;
   setPrefs: (patch: Partial<Prefs>) => void;
-  customization: PanelCustomization;
-  setCustomization: (c: PanelCustomization) => void;
-  refreshBackups: () => Promise<void>;
-  refreshDbs: () => Promise<void>;
-  refreshCerts: () => Promise<void>;
-  refreshAssistants: () => Promise<void>;
+  studio: StudioConfig;
+  saveStudio: (patch: Partial<StudioConfig>) => Promise<void>;
+  resetStudio: () => Promise<void>;
 }
+
+const DEFAULT_STUDIO: StudioConfig = {
+  brandName: "Horeki",
+  brandSubtitle: "c-Panel",
+  accent: "#8b5cf6",
+  accentHover: "#7c4dff",
+  density: "comfortable",
+  fontScale: 100,
+  startPage: "overview",
+  hiddenPages: [],
+};
 
 const PAGE_PATHS: Record<Page, string> = {
   overview: "/",
@@ -116,11 +125,9 @@ const PAGE_PATHS: Record<Page, string> = {
   logs: "/logs",
   terminal: "/terminal",
   cloudflare: "/cloudflare",
-  projects: "/projects",
-  analytics: "/analytics",
-  security: "/security",
-  customize: "/customize",
+  deploy: "/deploy",
   settings: "/settings",
+  studio: "/studio",
 };
 
 const PAGE_LABELS: Record<Page, string> = {
@@ -138,11 +145,9 @@ const PAGE_LABELS: Record<Page, string> = {
   logs: "Logs & Monitoring",
   terminal: "Terminal",
   cloudflare: "Cloudflare",
-  projects: "Apps & Bots",
-  analytics: "Traffic & Edge Analytics",
-  security: "Security & Firewall",
-  customize: "Panel Customization",
+  deploy: "Deploy & updates",
   settings: "Settings",
+  studio: "Customization Studio",
 };
 
 function pageFromPath(pathname: string): Page {
@@ -154,16 +159,6 @@ function pageFromPath(pathname: string): Page {
 }
 
 const Ctx = createContext<PanelValue | null>(null);
-
-const defaultCustomization: PanelCustomization = {
-  panelName: "Horeki",
-  tagline: "c-Panel v4.0",
-  planName: "Self-Hosted Node",
-  storageLabel: "NVMe",
-  accentColor: "#8b5cf6",
-  logoText: "H",
-  footerText: "Horeki Open-Source Cloud Control Panel",
-};
 
 const defaultPrefs: Prefs = {
   refresh: true,
@@ -221,9 +216,37 @@ export function PanelProvider({ children }: { children: ReactNode }) {
     return () => window.removeEventListener("popstate", onPopState);
   }, []);
 
+  const [studio, setStudio] = useState<StudioConfig>(() => {
+    try {
+      const saved = localStorage.getItem("horeki-studio");
+      return saved ? { ...DEFAULT_STUDIO, ...JSON.parse(saved) } : DEFAULT_STUDIO;
+    } catch {
+      return DEFAULT_STUDIO;
+    }
+  });
+
   useEffect(() => {
-    document.title = loggedIn ? `${customization.panelName} — ${PAGE_LABELS[page]}` : `${customization.panelName} — Sign In`;
-  }, [loggedIn, page]);
+    const root = document.documentElement;
+    if (studio.accent && studio.accent !== DEFAULT_STUDIO.accent) {
+      root.style.setProperty("--accent", studio.accent);
+      root.style.setProperty("--accent-2", studio.accentHover || studio.accent);
+    } else {
+      root.style.removeProperty("--accent");
+      root.style.removeProperty("--accent-2");
+    }
+    root.style.fontSize = studio.fontScale && studio.fontScale !== 100 ? `${studio.fontScale}%` : "";
+    root.dataset.density = studio.density || "comfortable";
+    try {
+      localStorage.setItem("horeki-studio", JSON.stringify(studio));
+    } catch {
+      /* ignore */
+    }
+  }, [studio]);
+
+  useEffect(() => {
+    const brand = studio.brandName || "Horeki";
+    document.title = loggedIn ? `${brand} c-Panel — ${PAGE_LABELS[page]}` : `${brand} c-Panel — Sign In`;
+  }, [loggedIn, page, studio.brandName]);
 
   const [toasts, setToasts] = useState<Toast[]>([]);
   const toastSeq = useRef(0);
@@ -296,12 +319,6 @@ export function PanelProvider({ children }: { children: ReactNode }) {
   const [metrics, setMetrics] = useState<Metrics>({ cpu: [], mem: [], rx: [], tx: [], cores: [] }); // real samples only — filled by /api/stats, never seeded
   const [liveStats, setLiveStats] = useState<LiveSystemStats | null>(null);
   const [prefs, setPrefsState] = useState<Prefs>(defaultPrefs);
-  const [customization, setCustomizationState] = useState<PanelCustomization>(defaultCustomization);
-  const setCustomization = useCallback((c: PanelCustomization) => {
-    setCustomizationState(c);
-    document.documentElement.style.setProperty("--accent", c.accentColor);
-    document.documentElement.style.setProperty("--accent-2", c.accentColor);
-  }, []);
   const setPrefs = useCallback((patch: Partial<Prefs>) => setPrefsState((p) => ({ ...p, ...patch })), []);
 
   useEffect(() => {
@@ -369,6 +386,27 @@ export function PanelProvider({ children }: { children: ReactNode }) {
     apiFetch<{ emails: EmailAccount[] }>("/api/mail")
       .then((res) => setEmails(res.emails || []))
       .catch(() => {});
+
+    apiFetch<{ studio: StudioConfig }>("/api/studio")
+      .then((res) => {
+        if (res?.studio) setStudio({ ...DEFAULT_STUDIO, ...res.studio });
+      })
+      .catch(() => {});
+
+    apiFetch<{ audit: Array<{ id: string; time: string; actor: string; action: string; target?: string; tone?: Activity["tone"] }> }>("/api/audit")
+      .then((res) => {
+        if (Array.isArray(res?.audit)) {
+          setActivity(
+            res.audit.map((a) => ({
+              id: a.id,
+              time: a.time,
+              text: `${a.actor}: ${a.action}${a.target ? ` (${a.target})` : ""}`,
+              tone: a.tone || "info",
+            }))
+          );
+        }
+      })
+      .catch(() => {});
   }, [loggedIn, liveStats?.ips?.publicIpv4, liveStats?.ips?.localIpv4]);
 
   const addDomain = useCallback(
@@ -409,6 +447,18 @@ export function PanelProvider({ children }: { children: ReactNode }) {
     [addActivity, toast, liveStats]
   );
   const updateDomain = useCallback((id: string, patch: Partial<Domain>) => setDomains((ds) => ds.map((d) => (d.id === id ? { ...d, ...patch } : d))), []);
+  const toggleDomain = useCallback(
+    (id: string) => {
+      apiFetch<{ domain: { id: string; domain: string; status: string } }>(`/api/domains/${id}/toggle`, { method: "POST" })
+        .then((res) => {
+          const nextStatus = res.domain.status === "active" ? "active" : "suspended";
+          setDomains((ds) => ds.map((d) => (d.id === id ? { ...d, status: nextStatus } : d)));
+          toast(`${res.domain.domain} ${nextStatus}`, "Nginx sites-enabled symlink updated & reloaded", nextStatus === "active" ? "ok" : "warn");
+        })
+        .catch((err) => toast("Toggle failed", err.message, "bad"));
+    },
+    [toast]
+  );
   const deleteDomain = useCallback(
     (id: string) => {
       apiFetch(`/api/domains/${id}`, { method: "DELETE" })
@@ -433,7 +483,7 @@ export function PanelProvider({ children }: { children: ReactNode }) {
     []
   );
   const updateCert = useCallback((id: string, patch: Partial<Cert>) => setCerts((cs) => cs.map((c) => (c.id === id ? { ...c, ...patch } : c))), []);
-  const deleteCert = useCallback((id: string) => { setCerts((cs) => cs.filter((x) => x.id !== id)); apiFetch(`/api/ssl/${id}`, { method: "DELETE" }).catch(() => {}); }, []);
+  const deleteCert = useCallback((id: string) => setCerts((cs) => cs.filter((x) => x.id !== id)), []);
 
   /* databases */
   const [dbs, setDbs] = useState<Database[]>([]);
@@ -447,7 +497,7 @@ export function PanelProvider({ children }: { children: ReactNode }) {
     []
   );
   const updateDb = useCallback((id: string, patch: Partial<Database>) => setDbs((ds) => ds.map((d) => (d.id === id ? { ...d, ...patch } : d))), []);
-  const deleteDb = useCallback((id: string) => { setDbs((ds) => ds.filter((d) => d.id !== id)); apiFetch(`/api/databases/${id}`, { method: "DELETE" }).catch(() => {}); }, []);
+  const deleteDb = useCallback((id: string) => setDbs((ds) => ds.filter((d) => d.id !== id)), []);
 
   /* AI assistants */
   const [assistants, setAssistants] = useState<Assistant[]>([]);
@@ -463,7 +513,6 @@ export function PanelProvider({ children }: { children: ReactNode }) {
   const detachAssistant = useCallback(
     (id: string) => {
       setAssistants((l) => l.filter((a) => a.id !== id));
-      apiFetch(`/api/ai/assistants/${id}`, { method: "DELETE" }).catch(() => {});
       addActivity("AI assistant detached", "warn");
       toast("Assistant detached", "Its API key was removed from this panel", "info");
     },
@@ -512,64 +561,40 @@ export function PanelProvider({ children }: { children: ReactNode }) {
   }, []);
   const updateBackup = useCallback((id: string, patch: Partial<Backup>) => setBackups((l) => l.map((b) => (b.id === id ? { ...b, ...patch } : b))), []);
 
+  const saveStudio = useCallback(
+    async (patch: Partial<StudioConfig>) => {
+      const next = { ...studio, ...patch };
+      const res = await apiFetch<{ studio: StudioConfig }>("/api/studio", {
+        method: "PUT",
+        body: JSON.stringify(next),
+      });
+      setStudio({ ...DEFAULT_STUDIO, ...res.studio });
+    },
+    [studio]
+  );
 
-  const refreshDbs = useCallback(async () => {
-    try {
-      const res = await apiFetch<{ databases: Database[] }>("/api/databases");
-      setDbs(res.databases || []);
-    } catch { /* ignore */ }
+  const resetStudio = useCallback(async () => {
+    const res = await apiFetch<{ studio: StudioConfig }>("/api/studio/reset", { method: "POST" });
+    setStudio({ ...DEFAULT_STUDIO, ...res.studio });
   }, []);
-
-  const refreshBackups = useCallback(async () => {
-    try {
-      const res = await apiFetch<{ backups: Backup[] }>("/api/backups");
-      setBackups(res.backups || []);
-    } catch { /* ignore */ }
-  }, []);
-
-  const refreshCerts = useCallback(async () => {
-    try {
-      const res = await apiFetch<{ certs: Cert[] }>("/api/ssl");
-      setCerts(res.certs || []);
-    } catch { /* ignore */ }
-  }, []);
-
-  const refreshAssistants = useCallback(async () => {
-    try {
-      const res = await apiFetch<{ assistants: Assistant[] }>("/api/ai/assistants");
-      setAssistants(res.assistants || []);
-    } catch { /* ignore */ }
-  }, []);
-
-  useEffect(() => {
-    if (!loggedIn) return;
-    void refreshDbs();
-    void refreshBackups();
-    void refreshCerts();
-    void refreshAssistants();
-    apiFetch<{ crons: CronJob[] }>("/api/crons").then((r) => setCrons(r.crons || [])).catch(() => {});
-    apiFetch<{ customization: PanelCustomization }>("/api/customization")
-      .then((r) => { if (r.customization) setCustomization(r.customization); })
-      .catch(() => {});
-  }, [loggedIn, refreshDbs, refreshBackups, refreshCerts, refreshAssistants, setCustomization]);
 
   const value = useMemo<PanelValue>(
     () => ({
       loggedIn, login, logout, user, setUser, theme, setTheme: setThemeState, page, params, navigate,
       sidebarCollapsed, setSidebarCollapsed, mobileNavOpen, setMobileNavOpen, metrics, liveStats,
-      domains, addDomain, updateDomain, deleteDomain, certs, addCert, updateCert, deleteCert,
+      domains, addDomain, updateDomain, toggleDomain, deleteDomain, certs, addCert, updateCert, deleteCert,
       dbs, addDb, updateDb, deleteDb, assistants, attachAssistant, updateAssistant, detachAssistant,
       emails, addEmail, updateEmail, deleteEmail, crons, addCron, updateCron, deleteCron,
       backups, addBackup, updateBackup, activity, addActivity, notifications, markAllRead,
-      toasts, toast, dismissToast, aiOpen, setAiOpen, prefs, setPrefs, customization, setCustomization, refreshBackups, refreshDbs, refreshCerts, refreshAssistants,
+      toasts, toast, dismissToast, aiOpen, setAiOpen, prefs, setPrefs, studio, saveStudio, resetStudio,
     }),
     [
       loggedIn, login, logout, user, theme, page, params, navigate, sidebarCollapsed, mobileNavOpen, metrics, liveStats,
-      domains, addDomain, updateDomain, deleteDomain, certs, addCert, updateCert, deleteCert,
+      domains, addDomain, updateDomain, toggleDomain, deleteDomain, certs, addCert, updateCert, deleteCert,
       dbs, addDb, updateDb, deleteDb, assistants, attachAssistant, updateAssistant, detachAssistant,
       emails, addEmail, updateEmail, deleteEmail, crons, addCron, updateCron, deleteCron,
       backups, addBackup, updateBackup, activity, addActivity, notifications, markAllRead,
-      toasts, toast, dismissToast, aiOpen, prefs, setPrefs, customization, setCustomization, refreshBackups, refreshDbs, refreshCerts, refreshAssistants,
+      toasts, toast, dismissToast, aiOpen, prefs, setPrefs, studio, saveStudio, resetStudio,
     ]
   );
 

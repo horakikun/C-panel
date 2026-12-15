@@ -1,437 +1,234 @@
-import { useEffect, useRef, useState } from "react";
-import { AlertTriangle, ArrowUpRight, Check, FileKey, Globe, KeyRound, Lock, RefreshCw, RotateCcw, ScanSearch, ShieldCheck, Trash2 } from "lucide-react";
+import { useEffect, useState } from "react";
+import { AlertTriangle, FileKey, Globe, Lock, RefreshCw, RotateCcw, ShieldCheck } from "lucide-react";
 import { usePanel } from "../store";
 import { apiFetch } from "../utils/api";
-import { fmtDate, randomToken } from "../data/mock";
-import type { Cert } from "../types";
-import { Badge, Button, Card, CardHeader, ConfirmModal, CopyButton, Drawer, EmptyState, IconBtn, KV, Modal, PageHeader, Progress, RadioCard, Select, Stat, Td, Th, TaskList, Toggle, type Tone } from "../components/ui";
+import { fmtDate } from "../data/mock";
+import { Badge, Button, Card, CardHeader, EmptyState, Field, Input, KV, Modal, PageHeader, Select, Stat, Td, Th } from "../components/ui";
 
-const certTone = (s: Cert["status"]): Tone => (s === "active" ? "ok" : s === "issuing" ? "warn" : "bad");
-const daysLeft = (c: Cert) => c.validDays - c.issuedDaysAgo;
+interface LiveCert {
+  id: string;
+  domain: string;
+  issuer: string;
+  serial: string;
+  issuedAt: string | null;
+  expiresAt: string | null;
+  status: "active" | "expired";
+}
 
 export function SSL() {
   const p = usePanel();
-  const [issue, setIssue] = useState<{ open: boolean; domainId?: string }>({ open: false });
-  const [selected, setSelected] = useState<string | null>(null);
-  const [revoke, setRevoke] = useState<Cert | null>(null);
+  const [certs, setCerts] = useState<LiveCert[]>([]);
+  const [certbotInstalled, setCertbotInstalled] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [issueOpen, setIssueOpen] = useState(false);
   const [renewing, setRenewing] = useState<string | null>(null);
-  const [audit, setAudit] = useState<{ running: boolean; result: { grade: string; score: number; parts: { label: string; score: number }[] } | null }>({ running: false, result: null });
-  const [policy, setPolicy] = useState({ minTls: "1.2", ciphers: "modern", ocsp: true, redirect: true, preload: false, tickets: true });
+
+  const loadSsl = async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await apiFetch<{ certbotInstalled: boolean; certs: LiveCert[] }>("/api/ssl");
+      setCertbotInstalled(Boolean(res.certbotInstalled));
+      setCerts(res.certs || []);
+    } catch (err: any) {
+      setError(err?.message || "Failed to read certificates");
+    } finally {
+      setLoading(false);
+    }
+  };
 
   useEffect(() => {
-    if (p.params.issue) setIssue({ open: true });
+    loadSsl();
+  }, []);
+
+  useEffect(() => {
+    if (p.params.issue) setIssueOpen(true);
   }, [p.params]);
 
-  const active = p.certs.filter((c) => c.status === "active").length;
-  const expiring = p.certs.filter((c) => c.status === "active" && daysLeft(c) <= 15).length;
-  const expired = p.certs.filter((c) => c.status === "expired").length;
-  const issuing = p.certs.filter((c) => c.status === "issuing").length;
-  const coverage = p.domains.length ? Math.round((p.domains.filter((d) => d.ssl).length / p.domains.length) * 100) : 0;
-
-  const renew = async (c: Cert) => {
-    setRenewing(c.id);
+  const renew = async (domain?: string) => {
+    setRenewing(domain || "__all__");
     try {
-      await apiFetch(`/api/ssl/${c.id}/renew`, { method: "POST" });
-      await p.refreshCerts();
-      p.toast(`Certificate renewed`, `${c.domain} validity reset to 90 days`, "ok");
-    } catch (e: any) {
-      p.toast("Renew failed", e?.message || "Certbot renewal error", "bad");
+      await apiFetch("/api/ssl/renew", {
+        method: "POST",
+        body: JSON.stringify(domain ? { domain } : {}),
+      });
+      p.toast("Certbot renew completed", domain ? `Checked/renewed ${domain}` : "Checked all certificates", "ok");
+      await loadSsl();
+    } catch (err: any) {
+      p.toast("Renew failed", err?.message || "certbot renew error", "bad");
     } finally {
       setRenewing(null);
     }
   };
-  const runAudit = () => {
-    p.toast("SSL audit not configured", "Live TLS probe backend is not configured yet", "info");
-  };
+
+  const activeCount = certs.filter((c) => c.status === "active").length;
+  const expiredCount = certs.filter((c) => c.status === "expired").length;
+  const coverage = p.domains.length ? Math.round((p.domains.filter((d) => d.ssl).length / p.domains.length) * 100) : 0;
 
   return (
     <div className="space-y-5">
       <PageHeader
         eyebrow="Security"
         title="SSL / TLS"
-        subtitle="Issue and renew Let's Encrypt ACME v2 or local OpenSSL TLS certificates and configure server-wide TLS policy."
+        subtitle="Live certificates detected under /etc/letsencrypt/live with real Certbot issuance and renewal."
         actions={
           <div className="flex items-center gap-2">
-            <Badge tone="ok" dot>ACME + OpenSSL Ready</Badge>
-            <Button icon={ShieldCheck} onClick={() => setIssue({ open: true })}>
-              Issue Certificate
+            <Button variant="outline" icon={RefreshCw} loading={loading} onClick={loadSsl}>
+              Rescan
+            </Button>
+            <Button variant="outline" icon={RotateCcw} loading={renewing === "__all__"} disabled={!certbotInstalled} onClick={() => renew()}>
+              Renew all
+            </Button>
+            <Button icon={ShieldCheck} onClick={() => setIssueOpen(true)}>
+              Issue certificate
             </Button>
           </div>
         }
       />
 
       <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-        <Stat label="Active certificates" value={active} sub={issuing ? `${issuing} being issued right now` : "installed and serving"} icon={ShieldCheck} tone="ok" className="anim-fade-up" />
-        <Stat label="Expiring ≤ 15 days" value={expiring} sub="auto-renew handles these at day 60" icon={AlertTriangle} tone={expiring ? "warn" : "ok"} className="anim-fade-up" style={{ animationDelay: "60ms" }} />
-        <Stat label="Expired" value={expired} sub={expired ? "visitors see a warning" : "nothing to fix"} icon={Lock} tone={expired ? "bad" : "ok"} className="anim-fade-up" style={{ animationDelay: "120ms" }} />
-        <Stat label="Domain coverage" value={`${coverage}%`} sub={`${p.domains.filter((d) => !d.ssl).length} domains without TLS`} icon={Globe} tone={coverage === 100 ? "ok" : "accent"} className="anim-fade-up" style={{ animationDelay: "180ms" }} />
+        <Stat label="Active certificates" value={activeCount} sub="in /etc/letsencrypt/live" icon={ShieldCheck} tone="ok" className="anim-fade-up" />
+        <Stat label="Expired" value={expiredCount} sub={expiredCount ? "renew required" : "none expired"} icon={AlertTriangle} tone={expiredCount ? "bad" : "ok"} className="anim-fade-up" style={{ animationDelay: "60ms" }} />
+        <Stat label="Domain coverage" value={`${coverage}%`} sub={`${p.domains.length} hosted domain(s)`} icon={Globe} tone="accent" className="anim-fade-up" style={{ animationDelay: "120ms" }} />
+        <Stat label="Certbot CLI" value={certbotInstalled ? "Installed" : "Not installed"} sub="Let's Encrypt ACME" icon={Lock} tone={certbotInstalled ? "ok" : "warn"} className="anim-fade-up" style={{ animationDelay: "180ms" }} />
       </div>
+
+      {error && <Card className="p-4 border border-bad/40 text-sm text-bad">{error}</Card>}
 
       <div className="grid gap-4 xl:grid-cols-3">
         <Card className="xl:col-span-2 anim-fade-up">
-          <CardHeader title="Certificates" subtitle={`${p.certs.length} managed by Horeki ACME client`} icon={FileKey} actions={<Badge tone="accent">Let's Encrypt · ACME v2</Badge>} />
+          <CardHeader title="Installed Certificates" subtitle={`${certs.length} certificate(s) read via openssl x509`} icon={FileKey} />
           <div className="overflow-x-auto">
-            <table className="w-full min-w-[760px]">
+            <table className="w-full min-w-[680px]">
               <thead>
                 <tr>
                   <Th>Domain</Th>
-                  <Th>Key</Th>
+                  <Th>Issuer</Th>
                   <Th>Expires</Th>
-                  <Th>Auto-renew</Th>
                   <Th>Status</Th>
                   <Th className="text-right">Actions</Th>
                 </tr>
               </thead>
               <tbody>
-                {p.certs.map((c) => {
-                  const left = daysLeft(c);
-                  return (
-                    <tr key={c.id} className="hover:bg-hover/60 transition cursor-pointer" onClick={() => setSelected(c.id)}>
-                      <Td>
-                        <div className="flex items-center gap-3">
-                          <span className={`grid h-9 w-9 shrink-0 place-items-center rounded-lg ${c.status === "expired" ? "bg-bad/12 text-bad" : c.status === "issuing" ? "bg-warn/12 text-warn" : "bg-ok/12 text-ok"}`}>
-                            <Lock className="h-4 w-4" />
-                          </span>
-                          <div className="min-w-0">
-                            <p className="text-sm font-medium text-fg truncate">{c.domain}</p>
-                            <p className="text-[11px] text-fg-3 truncate">{c.issuer} · {c.sans.length} SAN{c.sans.length > 1 ? "s" : ""}</p>
-                          </div>
-                        </div>
-                      </Td>
-                      <Td className="font-mono text-xs">{c.keyType}</Td>
-                      <Td>
-                        <div className="w-36">
-                          <p className="text-xs tabular text-fg">
-                            {fmtDate(Date.now() + left * 86400000)} <span className="text-fg-3">· {left}d</span>
-                          </p>
-                          <Progress value={Math.max(0, Math.min(100, (left / c.validDays) * 100))} tone={left <= 0 ? "bad" : left <= 15 ? "warn" : "ok"} size="sm" className="mt-1" />
-                        </div>
-                      </Td>
-                      <Td>
-                        <Toggle aria-label={`Auto-renew ${c.domain}`} size="sm" checked={c.autoRenew} onChange={(v) => p.updateCert(c.id, { autoRenew: v })} />
-                      </Td>
-                      <Td>
-                        <Badge tone={certTone(c.status)} dot pulse={c.status === "issuing"}>
-                          {c.status}
-                        </Badge>
-                      </Td>
-                      <Td>
-                        <div className="flex items-center justify-end gap-1" onClick={(e) => e.stopPropagation()}>
-                          <Button size="sm" variant="ghost" icon={RotateCcw} loading={renewing === c.id} disabled={c.status === "issuing"} onClick={() => renew(c)}>
-                            Renew
-                          </Button>
-                          <Button size="sm" variant="ghost" icon={ArrowUpRight} onClick={() => setSelected(c.id)}>
-                            Details
-                          </Button>
-                          <IconBtn icon={Trash2} label="Revoke" onClick={() => setRevoke(c)} />
-                        </div>
-                      </Td>
-                    </tr>
-                  );
-                })}
+                {certs.map((c) => (
+                  <tr key={c.id} className="hover:bg-hover/60 transition">
+                    <Td>
+                      <p className="text-sm font-medium text-fg">{c.domain}</p>
+                      <p className="text-[11px] font-mono text-fg-3 truncate max-w-[200px]">{c.serial}</p>
+                    </Td>
+                    <Td className="text-xs text-fg-2">{c.issuer}</Td>
+                    <Td className="text-xs tabular">{c.expiresAt ? fmtDate(c.expiresAt) : "—"}</Td>
+                    <Td><Badge tone={c.status === "active" ? "ok" : "bad"} dot>{c.status}</Badge></Td>
+                    <Td className="text-right">
+                      <Button size="sm" variant="ghost" icon={RotateCcw} loading={renewing === c.domain} disabled={!certbotInstalled} onClick={() => renew(c.domain)}>
+                        Renew
+                      </Button>
+                    </Td>
+                  </tr>
+                ))}
               </tbody>
             </table>
-            {p.certs.length === 0 && <EmptyState compact icon={ShieldCheck} title="No certificates yet" description="Issue a free certificate for any hosted domain." className="m-4" action={<Button size="sm" onClick={() => setIssue({ open: true })}>Issue certificate</Button>} />}
+            {!loading && certs.length === 0 && (
+              <EmptyState
+                compact
+                icon={ShieldCheck}
+                title="No certificates found in /etc/letsencrypt/live"
+                description={certbotInstalled ? "Issue a Let's Encrypt certificate for a domain whose DNS A record points to this server." : "Install certbot on the server to issue Let's Encrypt certificates."}
+                className="m-4"
+                action={certbotInstalled ? <Button size="sm" onClick={() => setIssueOpen(true)}>Issue certificate</Button> : undefined}
+              />
+            )}
           </div>
         </Card>
 
         <Card className="anim-fade-up" style={{ animationDelay: "80ms" }}>
-          <CardHeader title="TLS policy" subtitle="Saved via /api/ssl/policy" icon={KeyRound} actions={<Badge tone="ok">Active</Badge>} />
-          <div className="px-5 pb-5 space-y-4">
-            <div className="grid grid-cols-2 gap-3">
-              <label className="block">
-                <span className="mb-1.5 block text-xs font-medium text-fg-2">Minimum TLS</span>
-                <Select ariaLabel="Minimum TLS version" value={policy.minTls} onChange={(v) => setPolicy({ ...policy, minTls: v })} options={[{ value: "1.2", label: "TLS 1.2" }, { value: "1.3", label: "TLS 1.3 only" }]} />
-              </label>
-              <label className="block">
-                <span className="mb-1.5 block text-xs font-medium text-fg-2">Cipher suite</span>
-                <Select ariaLabel="Cipher suite profile" value={policy.ciphers} onChange={(v) => setPolicy({ ...policy, ciphers: v })} options={[{ value: "modern", label: "Modern" }, { value: "intermediate", label: "Intermediate" }, { value: "old", label: "Old clients" }]} />
-              </label>
-            </div>
-            <div className="rounded-xl border border-line bg-field divide-y divide-line">
-              <Toggle size="sm" checked={policy.ocsp} onChange={(v) => setPolicy({ ...policy, ocsp: v })} label="OCSP stapling" className="px-3" />
-              <Toggle size="sm" checked={policy.redirect} onChange={(v) => setPolicy({ ...policy, redirect: v })} label="Redirect HTTP → HTTPS" className="px-3" />
-              <Toggle size="sm" checked={policy.preload} onChange={(v) => setPolicy({ ...policy, preload: v })} label="HSTS preload list" className="px-3" />
-              <Toggle size="sm" checked={policy.tickets} onChange={(v) => setPolicy({ ...policy, tickets: v })} label="Session tickets" className="px-3" />
-            </div>
-            <Button
-              variant="outline"
-              className="w-full"
-              icon={Check}
-              onClick={async () => {
-                try {
-                  await apiFetch("/api/ssl/policy", { method: "PUT", body: JSON.stringify(policy) });
-                  p.toast("TLS policy saved", `Minimum TLS ${policy.minTls} · ${policy.ciphers}`, "ok");
-                } catch (e: any) {
-                  p.toast("Policy save failed", e?.message, "bad");
-                }
-              }}
-            >
-              Apply TLS policy
-            </Button>
-
-            <div className="border-t border-line pt-4">
-              <div className="flex items-center justify-between">
-                <p className="text-sm font-medium text-fg">SSL audit</p>
-                <Button size="sm" icon={ScanSearch} disabled onClick={runAudit}>
-                  Not Configured
-                </Button>
-              </div>
-              <p className="mt-2 text-[11px] text-fg-3">Live TLS grade & cipher audit is not configured on this node.</p>
-            </div>
+          <CardHeader title="ACME / Certbot Info" subtitle="Host status" icon={Lock} />
+          <div className="px-5 pb-5 space-y-3">
             <div className="rounded-xl border border-line bg-field px-3 py-1">
-              <KV k="ACME client" v="Not configured" />
-              <KV k="Renew hook" v="systemctl reload nginx" mono />
+              <KV k="certbot binary" v={certbotInstalled ? "available" : "not installed"} />
+              <KV k="Cert store" v="/etc/letsencrypt/live" mono />
+              <KV k="Nginx plugin" v="certbot --nginx" mono />
             </div>
+            {!certbotInstalled && (
+              <p className="text-xs text-fg-3 leading-relaxed">
+                Install with <span className="font-mono text-fg-2">apt-get install -y certbot python3-certbot-nginx</span> in Terminal to enable live issuance.
+              </p>
+            )}
           </div>
         </Card>
       </div>
 
-      <IssueModal open={issue.open} onClose={() => setIssue({ open: false })} presetDomainId={issue.domainId} onIssued={setSelected} />
-      <CertDrawer certId={selected} onClose={() => setSelected(null)} onRenew={renew} renewing={renewing} onRevoke={(c) => { setRevoke(c); setSelected(null); }} />
-      <ConfirmModal
-        open={!!revoke}
-        onConfirm={() => {
-          if (revoke) {
-            p.deleteCert(revoke.id);
-            p.addActivity(`Certificate for ${revoke.domain} revoked`, "warn");
-            p.toast(`Certificate for ${revoke.domain} revoked`, "Visitors will now see a security warning", "warn");
-          }
-          setRevoke(null);
-        }}
-        title={`Revoke certificate for ${revoke?.domain ?? ""}?`}
-        description="The private key and certificate are deleted from the server. The domain keeps serving HTTP only."
-        confirmLabel="Revoke"
-        onClose={() => setRevoke(null)}
-      />
+      <IssueSslModal open={issueOpen} certbotInstalled={certbotInstalled} onClose={() => setIssueOpen(false)} onIssued={loadSsl} />
     </div>
   );
 }
 
-/* ───────── Issue certificate ───────── */
-function IssueModal({ open, onClose, presetDomainId, onIssued }: { open: boolean; onClose: () => void; presetDomainId?: string; onIssued: (id: string) => void }) {
+function IssueSslModal({ open, certbotInstalled, onClose, onIssued }: { open: boolean; certbotInstalled: boolean; onClose: () => void; onIssued: () => void }) {
   const p = usePanel();
-  const [domainId, setDomainId] = useState("");
-  const [method, setMethod] = useState<"http" | "dns">("http");
-  const [keyType, setKeyType] = useState("ECDSA P-256");
-  const [includeWww, setIncludeWww] = useState(true);
-  const [force, setForce] = useState(true);
-  const [hsts, setHsts] = useState(false);
-  const [autoRenew, setAutoRenew] = useState(true);
-  const [phase, setPhase] = useState<"form" | "running" | "done">("form");
-  const [taskIdx, setTaskIdx] = useState(0);
-  const [token, setToken] = useState("");
-  const closeRef = useRef(onClose);
-  closeRef.current = onClose;
+  const [domain, setDomain] = useState("");
+  const [email, setEmail] = useState("");
+  const [busy, setBusy] = useState(false);
 
   useEffect(() => {
     if (open) {
-      setDomainId(presetDomainId ?? p.domains[0]?.id ?? "");
-      setToken(randomToken(32));
-      setMethod("http");
+      setDomain(p.domains[0]?.name || "");
+      setEmail("");
     }
-  }, [open, presetDomainId, p.domains]);
+  }, [open, p.domains]);
 
-  const domain = p.domains.find((d) => d.id === domainId);
-  const existing = p.certs.find((c) => c.domainId === domainId);
-  const domainName = domain?.name ?? "";
-  const sans = domainName ? (includeWww ? [domainName, `www.${domainName}`] : [domainName]) : [];
+  const submit = async () => {
+    if (!domain.trim() || busy) return;
+    setBusy(true);
+    try {
+      await apiFetch("/api/ssl/issue", {
+        method: "POST",
+        body: JSON.stringify({ domain: domain.trim(), email: email.trim() || undefined }),
+      });
+      p.toast(`SSL issued for ${domain.trim()}`, "Certbot configured HTTPS and reloaded Nginx", "ok");
+      onClose();
+      onIssued();
+    } catch (err: any) {
+      p.toast("SSL issuance failed", err?.message || "certbot error", "bad");
+    } finally {
+      setBusy(false);
+    }
+  };
 
   return (
     <Modal
       open={open}
       onClose={onClose}
-      title={existing ? `Certificate preview · ${domain?.name}` : "Issue Certificate"}
-      description="ACME / Certbot issuance is not yet wired to the backend API — saving here adds a preview entry only."
+      title="Issue Let's Encrypt certificate"
+      description="Runs certbot --nginx on the host (DNS A record must already point to this server)."
       icon={ShieldCheck}
-      size="lg"
+      size="sm"
       footer={
         <>
           <Button variant="ghost" onClick={onClose}>Cancel</Button>
-          <div className="flex-1" />
-          <Button
-            icon={ShieldCheck}
-            onClick={() => {
-              if (!domain) return;
-              const issuer = "Preview · Not Issued";
-              apiFetch<{ cert: Cert; note?: string }>("/api/ssl/issue", {
-                method: "POST",
-                body: JSON.stringify({ domainId, domain: domain.name, keyType, sans, autoRenew }),
-              }).then(async (res) => {
-                await p.refreshCerts();
-                p.toast(`TLS issued for ${domain.name}`, res.note || res.cert.issuer, "ok");
-                onIssued(res.cert.id);
-                onClose();
-              }).catch((err: any) => {
-                p.toast("Certificate issue failed", err?.message, "bad");
-              });
-            }}
-            disabled={!domain}
-          >
-            Issue Certificate
+          <Button icon={ShieldCheck} loading={busy} disabled={!domain.trim() || !certbotInstalled} onClick={submit}>
+            Issue certificate
           </Button>
         </>
       }
     >
-      <div className="grid gap-5 lg:grid-cols-[1fr_240px]">
-          <div className="space-y-4">
-            <label className="block">
-              <span className="mb-1.5 block text-xs font-medium text-fg-2">Domain</span>
-              <Select value={domainId} onChange={setDomainId} options={p.domains.map((d) => ({ value: d.id, label: `${d.name}${d.ssl ? " · already secured" : ""}` }))} />
-            </label>
-            <div>
-              <p className="mb-1.5 text-xs font-medium text-fg-2">Validation method</p>
-              <div className="grid gap-2 sm:grid-cols-2">
-                <RadioCard selected={method === "http"} onClick={() => setMethod("http")} title="HTTP-01" description="Automatic · file served over port 80" badge={<Badge tone="accent">Recommended</Badge>} icon={Globe} />
-                <RadioCard selected={method === "dns"} onClick={() => setMethod("dns")} title="DNS-01" description="Manual TXT record · wildcard support" icon={RefreshCw} />
-              </div>
-            </div>
-            {method === "dns" && (
-              <div className="rounded-xl border border-line bg-field p-3 anim-fade-in">
-                <p className="text-xs text-fg-2 mb-2">Create this TXT record in your DNS zone:</p>
-                <div className="flex items-center gap-2">
-                  <code className="flex-1 text-[11px] font-mono text-fg truncate">
-                    _acme-challenge.{domain?.name} TXT "{token}"
-                  </code>
-                  <CopyButton text={token} size="sm" label="Copy token" />
-                </div>
-              </div>
-            )}
-            <div className="grid gap-4 sm:grid-cols-2">
-              <label className="block">
-                <span className="mb-1.5 block text-xs font-medium text-fg-2">Key type</span>
-                <Select value={keyType} onChange={setKeyType} options={[{ value: "ECDSA P-256", label: "ECDSA P-256 · fast, small" }, { value: "RSA 2048", label: "RSA 2048 · widest compat" }, { value: "RSA 4096", label: "RSA 4096 · slowest" }]} />
-              </label>
-              <div className="rounded-xl border border-line bg-field divide-y divide-line self-start">
-                <Toggle size="sm" checked={includeWww} onChange={setIncludeWww} label="Include www" className="px-3" />
-                <Toggle size="sm" checked={force} onChange={setForce} label="Force HTTPS" className="px-3" />
-              </div>
-            </div>
-            <div className="rounded-xl border border-line bg-field divide-y divide-line">
-              <Toggle size="sm" checked={autoRenew} onChange={setAutoRenew} label="Auto-renew at day 60" className="px-3" />
-              <Toggle size="sm" checked={hsts} onChange={setHsts} label="Send HSTS header" className="px-3" />
-            </div>
-          </div>
-          <div className="rounded-xl border border-line bg-field p-4 h-fit">
-            <p className="text-xs font-semibold text-fg mb-2">Order summary</p>
-            <KV k="Common name" v={domain?.name ?? "—"} />
-            <KV k="SANs" v={sans.join(", ")} />
-            <KV k="Issuer" v="Let's Encrypt" />
-            <KV k="Type" v="DV · 90 days" />
-            <KV k="Key" v={keyType} />
-            <KV k="Chain" v={keyType.startsWith("ECDSA") ? "E5 → ISRG Root X1" : "R12 → ISRG Root X1"} />
-            <KV k="Status" v="Preview only" />
-          </div>
-        </div>
-    </Modal>
-  );
-}
-
-/* ───────── Certificate drawer ───────── */
-function CertDrawer({ certId, onClose, onRenew, renewing, onRevoke }: { certId: string | null; onClose: () => void; onRenew: (c: Cert) => void; renewing: string | null; onRevoke: (c: Cert) => void }) {
-  const p = usePanel();
-  const c = p.certs.find((x) => x.id === certId);
-  if (!c) return null;
-  const left = daysLeft(c);
-  const ec = c.keyType.startsWith("ECDSA");
-  const fingerprint = c.serial.split(":").map((s) => s + s).join(":").slice(0, 47) + "…";
-  const proto = (v: string) => (c.protocols.includes(v) ? <Check className="h-4 w-4 text-ok" /> : <span className="text-fg-3 text-xs">not offered</span>);
-  const gradeColor = c.grade.startsWith("A") ? "text-ok" : "text-bad";
-
-  return (
-    <Drawer
-      open={!!c}
-      onClose={onClose}
-      title={
-        <span className="flex items-center gap-3">
-          {c.domain} <Badge tone={certTone(c.status)} dot pulse={c.status === "issuing"}>{c.status}</Badge>
-        </span>
-      }
-      subtitle={`${c.issuer} · ${c.keyType}`}
-      footer={
-        <>
-          <Button variant="danger" icon={Trash2} onClick={() => onRevoke(c)}>
-            Revoke
-          </Button>
-          <Button icon={RotateCcw} loading={renewing === c.id} onClick={() => onRenew(c)}>
-            Renew now
-          </Button>
-        </>
-      }
-    >
-      <div className="space-y-6 anim-fade-in">
-        <div className="grid grid-cols-3 gap-3">
-          <div className="rounded-xl border border-line bg-field p-3">
-            <p className="text-[11px] text-fg-3">Grade</p>
-            <p className={`text-2xl font-semibold tabular ${gradeColor}`}>{c.grade}</p>
-          </div>
-          <div className="rounded-xl border border-line bg-field p-3">
-            <p className="text-[11px] text-fg-3">Days left</p>
-            <p className={`text-2xl font-semibold tabular ${left <= 0 ? "text-bad" : left <= 15 ? "text-warn" : "text-fg"}`}>{left}</p>
-          </div>
-          <div className="rounded-xl border border-line bg-field p-3">
-            <p className="text-[11px] text-fg-3">Auto-renew</p>
-            <p className="text-2xl font-semibold tabular text-fg">{c.autoRenew ? "On" : "Off"}</p>
-          </div>
-        </div>
-
-        <section>
-          <p className="text-[10px] font-semibold uppercase tracking-[0.14em] text-fg-3 mb-1">Identity</p>
-          <div className="rounded-xl border border-line bg-field px-4 py-1">
-            <KV k="Subject CN" v={c.domain} mono />
-            <KV k="Subject alt names" v={c.sans.join(", ")} />
-            <KV k="Issuer" v={c.issuer} />
-            <KV k="Serial" v={c.serial} mono />
-            <KV k="Fingerprint" v={fingerprint} mono />
-            <KV k="Key" v={c.keyType} />
-            <KV k="Signature" v={ec ? "ecdsa-with-SHA256" : "sha256WithRSAEncryption"} mono />
-            <KV k="Issued" v={fmtDate(Date.now() - c.issuedDaysAgo * 86400000)} />
-            <KV k="Expires" v={fmtDate(Date.now() + left * 86400000)} />
-          </div>
-        </section>
-
-        <section>
-          <p className="text-[10px] font-semibold uppercase tracking-[0.14em] text-fg-3 mb-1">Chain</p>
-          <ol className="rounded-xl border border-line bg-field divide-y divide-line">
-            {[{ n: `Leaf · ${c.domain}`, d: c.keyType }, { n: `Intermediate · Let's Encrypt ${ec ? "E5" : "R12"}`, d: "ECDSA / RSA intermediate" }, { n: "Root · ISRG Root X1", d: "trusted by all major browsers" }].map((l, i) => (
-              <li key={l.n} className="flex items-center gap-3 px-4 py-2.5 text-xs">
-                <span className="grid h-6 w-6 place-items-center rounded-md bg-accent/12 text-accent text-[10px] font-semibold">{i + 1}</span>
-                <span className="font-medium text-fg flex-1 truncate">{l.n}</span>
-                <span className="text-fg-3">{l.d}</span>
-              </li>
-            ))}
-          </ol>
-        </section>
-
-        <section>
-          <p className="text-[10px] font-semibold uppercase tracking-[0.14em] text-fg-3 mb-1">Protocol support</p>
-          <div className="grid grid-cols-2 gap-2">
-            {["TLS 1.0", "TLS 1.1", "TLS 1.2", "TLS 1.3"].map((v) => (
-              <div key={v} className="flex items-center justify-between rounded-xl border border-line bg-field px-3 py-2 text-xs">
-                <span className="text-fg-2 font-mono">{v}</span>
-                {proto(v)}
-              </div>
-            ))}
-          </div>
-          <div className="rounded-xl border border-line bg-field px-4 py-1 mt-2">
-            <KV k="Key exchange" v={ec ? "ECDHE · x25519" : "ECDHE · secp256r1"} />
-            <KV k="Forward secrecy" v="Yes (ephemeral keys)" />
-            <KV k="OCSP stapling" v="Yes" />
-            <KV k="HTTP/2 · HTTP/3" v="Enabled · Enabled (QUIC)" />
-          </div>
-        </section>
-
-        <section>
-          <p className="text-[10px] font-semibold uppercase tracking-[0.14em] text-fg-3 mb-2">Score breakdown</p>
-          {[{ label: "Certificate", score: 100 }, { label: "Protocol support", score: c.protocols.length === 2 ? 100 : 80 }, { label: "Key exchange", score: ec ? 90 : 90 }, { label: "Cipher strength", score: 90 }].map((pt) => (
-            <div key={pt.label} className="flex items-center gap-3 text-xs mb-2">
-              <span className="w-28 text-fg-2">{pt.label}</span>
-              <Progress value={pt.score} tone="ok" size="sm" />
-              <span className="w-8 text-right tabular text-fg">{pt.score}</span>
-            </div>
-          ))}
-        </section>
+      <div className="space-y-4">
+        {p.domains.length > 0 ? (
+          <Field label="Hosted domain">
+            <Select ariaLabel="Hosted domain" value={domain} onChange={setDomain} options={p.domains.map((d) => ({ value: d.name, label: d.name }))} />
+          </Field>
+        ) : (
+          <Field label="Domain name">
+            <Input value={domain} onChange={(e) => setDomain(e.target.value)} placeholder="example.com" />
+          </Field>
+        )}
+        <Field label="ACME Email (optional)">
+          <Input type="email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="admin@example.com" />
+        </Field>
+        {!certbotInstalled && (
+          <p className="text-xs text-warn">certbot is not installed on this host yet.</p>
+        )}
       </div>
-    </Drawer>
+    </Modal>
   );
 }

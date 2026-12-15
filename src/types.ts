@@ -12,18 +12,27 @@ export type Page =
   | "logs"
   | "terminal"
   | "cloudflare"
-  | "projects"
-  | "analytics"
-  | "security"
-  | "customize"
+  | "deploy"
   | "settings"
-  | "apps";
+  | "apps"
+  | "studio";
+
+export interface StudioConfig {
+  brandName: string;
+  brandSubtitle: string;
+  accent: string;
+  accentHover: string;
+  density: "comfortable" | "compact";
+  fontScale: number;
+  startPage: Page;
+  hiddenPages: Page[];
+}
 
 export type DomainStatus = "active" | "provisioning" | "suspended";
 
 export interface DnsRecord {
   id: string;
-  type: "A" | "AAAA" | "CNAME" | "MX" | "TXT" | "NS";
+  type: "A" | "AAAA" | "CNAME" | "MX" | "TXT";
   host: string;
   value: string;
   ttl: number;
@@ -94,7 +103,6 @@ export interface Database {
 }
 
 export type ProviderId =
-  | "nvidia"
   | "openai"
   | "anthropic"
   | "gemini"
@@ -215,14 +223,4 @@ export interface Prefs {
   billingAlerts: boolean;
   twoFactor: boolean;
   ipWhitelist: string[];
-}
-
-export interface PanelCustomization {
-  panelName: string;
-  tagline: string;
-  planName: string;
-  storageLabel: string;
-  accentColor: string;
-  logoText: string;
-  footerText: string;
 }

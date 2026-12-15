@@ -5,15 +5,6 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFileSync, execSync, spawn, spawnSync } from 'node:child_process';
 import { collectMetrics, collectProcesses, collectServices, getLogSources, readLogs } from './monitoring.js';
-import { sanitizeToken, validateToken, cfFetch } from './lib/cloudflare.js';
-import { detectDropCaches, dropPageCaches } from './lib/dropCaches.js';
-import { registerAiRoutes } from './routes/ai.js';
-import { registerDatabaseRoutes } from './routes/databases.js';
-import { registerBackupRoutes } from './routes/backups.js';
-import { registerProjectRoutes } from './routes/projects.js';
-import { registerAnalyticsRoutes } from './routes/analytics.js';
-import { registerCoreOpsRoutes } from './routes/coreOps.js';
-
 
 const PORT = Number(process.env.HOREKI_API_PORT || 8091);
 const DATA_DIR = process.env.HOREKI_DATA_DIR || '/opt/horeki/data';
@@ -67,6 +58,18 @@ function verifyPassword(password, storedHash) {
   return { ok: false, needsMigration: false };
 }
 
+const BACKUP_DIR = process.env.HOREKI_BACKUP_DIR || '/opt/horeki/backups';
+const DEFAULT_STUDIO = {
+  brandName: 'Horeki',
+  brandSubtitle: 'c-Panel',
+  accent: '#8b5cf6',
+  accentHover: '#7c4dff',
+  density: 'comfortable',
+  fontScale: 100,
+  startPage: 'overview',
+  hiddenPages: []
+};
+
 function loadState() {
   if (!fs.existsSync(STATE_FILE)) {
     const initialPassword = process.env.HOREKI_INITIAL_PASSWORD || process.env.HOREKI_ADMIN_PASSWORD || 'horeki1234';
@@ -78,31 +81,46 @@ function loadState() {
         googleClientId: ''
       },
       sessions: {},
+      tokens: [],
+      audit: [],
       domains: [],
       databases: [],
       emails: [],
       backups: [],
+      crons: [],
       ftpUsers: [],
-      cloudflare: { token: '', tunnels: [] }
+      cloudflare: { token: '', tunnels: [] },
+      studio: { ...DEFAULT_STUDIO }
     };
     fs.writeFileSync(STATE_FILE, JSON.stringify(initial, null, 2), { mode: 0o600 });
     return initial;
   }
   const parsed = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
   if (!parsed.sessions) parsed.sessions = {};
+  if (!parsed.tokens) parsed.tokens = [];
+  if (!parsed.audit) parsed.audit = [];
   if (!parsed.emails) parsed.emails = [];
   if (!parsed.domains) parsed.domains = [];
   if (!parsed.databases) parsed.databases = [];
   if (!parsed.backups) parsed.backups = [];
+  if (!parsed.crons) parsed.crons = [];
   if (!parsed.ftpUsers) parsed.ftpUsers = [];
   if (!parsed.cloudflare) parsed.cloudflare = { token: '', tunnels: [] };
-  if (!parsed.assistants) parsed.assistants = [];
-  if (!parsed.projects) parsed.projects = [];
-  if (!parsed.crons) parsed.crons = [];
-  if (!parsed.certs) parsed.certs = [];
-  if (!parsed.crashes) parsed.crashes = [];
-  if (!parsed.analyticsEvents) parsed.analyticsEvents = [];
+  if (!parsed.studio) parsed.studio = { ...DEFAULT_STUDIO };
   return parsed;
+}
+
+function recordAudit(state, actor, action, target = '', tone = 'info') {
+  if (!Array.isArray(state.audit)) state.audit = [];
+  state.audit.unshift({
+    id: crypto.randomUUID(),
+    time: new Date().toISOString(),
+    actor: String(actor || 'admin'),
+    action: String(action || ''),
+    target: String(target || ''),
+    tone
+  });
+  if (state.audit.length > 200) state.audit = state.audit.slice(0, 200);
 }
 
 function saveState(state) {
@@ -186,7 +204,7 @@ app.use((req, res, next) => {
     }
     res.setHeader('Access-Control-Allow-Origin', origin);
     res.setHeader('Vary', 'Origin');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
   }
   if (req.method === 'OPTIONS') return res.status(204).end();
@@ -269,27 +287,53 @@ function getBearerToken(req) {
   return auth.slice(7).trim();
 }
 
+function findApiTokenMatch(state, rawToken) {
+  if (!rawToken || !rawToken.startsWith('hrk_') || !Array.isArray(state.tokens)) return null;
+  const actualBuf = crypto.createHash('sha256').update(rawToken).digest();
+  for (const t of state.tokens) {
+    if (!t?.hash || !/^[a-f0-9]{64}$/i.test(t.hash)) continue;
+    const expectedBuf = Buffer.from(t.hash, 'hex');
+    if (actualBuf.length === expectedBuf.length && crypto.timingSafeEqual(actualBuf, expectedBuf)) {
+      return t;
+    }
+  }
+  return null;
+}
+
 function isAuthedToken(token) {
   if (!token) return false;
   const state = loadState();
   const pruned = pruneExpiredSessions(state);
-  const valid = Boolean(state.sessions && state.sessions[token]);
+  const validSession = Boolean(state.sessions && state.sessions[token]);
+  const validApiToken = !validSession && Boolean(findApiTokenMatch(state, token));
   if (pruned) saveState(state);
-  return valid;
+  return validSession || validApiToken;
 }
 
 function requireAuth(req, res, next) {
   const token = getBearerToken(req);
   const state = loadState();
   const pruned = pruneExpiredSessions(state);
-  if (!token || !state.sessions[token]) {
+  if (!token) {
     if (pruned) saveState(state);
     return res.status(401).json({ error: 'Unauthorized' });
   }
+  if (state.sessions[token]) {
+    if (pruned) saveState(state);
+    req.user = state.sessions[token];
+    req.authToken = token;
+    return next();
+  }
+  const apiTok = findApiTokenMatch(state, token);
+  if (apiTok) {
+    apiTok.lastUsedAt = new Date().toISOString();
+    saveState(state);
+    req.user = { username: state.admin.username, email: state.admin.email, tokenName: apiTok.name, scopes: apiTok.scopes };
+    req.authToken = token;
+    return next();
+  }
   if (pruned) saveState(state);
-  req.user = state.sessions[token];
-  req.authToken = token;
-  next();
+  return res.status(401).json({ error: 'Unauthorized' });
 }
 
 function pruneStreamTickets() {
@@ -357,6 +401,7 @@ app.post('/api/auth/login', (req, res) => {
       expiresAt: createdAt + SESSION_TTL_MS,
       ip
     };
+    recordAudit(state, state.admin.username, 'auth.login', ip, 'ok');
     saveState(state);
     return res.json({
       token,
@@ -425,6 +470,7 @@ app.post('/api/auth/change-password', requireAuth, (req, res) => {
       revokedCount++;
     }
   }
+  recordAudit(state, req.user?.username, 'auth.change_password', `revoked ${revokedCount} session(s)`, 'warn');
   saveState(state);
   res.json({ ok: true, revokedCount });
 });
@@ -486,20 +532,10 @@ app.get('/api/stats', requireAuth, async (_req, res) => {
 // --- Real Linux / LXC Monitoring (ZERO synthetic data — /proc + /sys only) ---
 app.get('/api/monitoring/metrics', requireAuth, async (req, res) => {
   try {
-    const [data, dropCaches] = await Promise.all([
-      collectMetrics(req.query.iface || undefined),
-      detectDropCaches(),
-    ]);
-    res.json({ ...data, dropCaches });
+    res.json(await collectMetrics(req.query.iface || undefined));
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
-});
-
-app.post('/api/monitoring/clear-cache', requireAuth, async (_req, res) => {
-  const result = await dropPageCaches();
-  const status = result.ok ? 200 : result.restricted ? 403 : 500;
-  return res.status(status).json(result);
 });
 
 app.get('/api/monitoring/processes', requireAuth, async (req, res) => {
@@ -1160,6 +1196,7 @@ app.post('/api/domains', requireAuth, (req, res) => {
       createdAt: new Date().toISOString()
     };
     state.domains.push(record);
+    recordAudit(state, req.user?.username, 'domain.create', cleanDomain, 'ok');
     saveState(state);
     res.json({ domain: record });
   } catch (err) {
@@ -1218,6 +1255,7 @@ app.delete('/api/domains/:id', requireAuth, (req, res) => {
     }
   }
   state.domains.splice(idx, 1);
+  recordAudit(state, req.user?.username, 'domain.delete', removed.domain, 'warn');
   saveState(state);
   res.json({ ok: true, removedVhost: true, keptDocumentRoot: true, root: removed.root });
 });
@@ -1792,124 +1830,14 @@ function resolveAllowedService(id) {
   return null;
 }
 
-const DOCKER_APPS_DIR = '/opt/horeki/docker';
-const REGISTRY_URL = process.env.HOREKI_REGISTRY_URL ||
-  'https://raw.githubusercontent.com/horakikun/C-panel/hotaro-2nd/apps-registry.json';
-const LOCAL_REGISTRY_FILE = new URL('../../apps-registry.json', import.meta.url);
-
-let cachedRegistry = null;
-let registryFetchedAt = 0;
-
-async function getActiveCatalog(forceRefresh = false) {
-  if (!forceRefresh && cachedRegistry && Date.now() - registryFetchedAt < 15 * 60 * 1000) {
-    return { list: cachedRegistry, source: 'cache' };
-  }
-  try {
-    const resp = await fetch(REGISTRY_URL, { signal: AbortSignal.timeout(5000) });
-    if (resp.ok) {
-      const remote = await resp.json();
-      if (Array.isArray(remote) && remote.length > 0) {
-        cachedRegistry = remote;
-        registryFetchedAt = Date.now();
-        return { list: remote, source: 'remote' };
-      }
-    }
-  } catch { /* fallback to local registry */ }
-
-  try {
-    if (fs.existsSync(LOCAL_REGISTRY_FILE)) {
-      const local = JSON.parse(fs.readFileSync(LOCAL_REGISTRY_FILE, 'utf8'));
-      if (Array.isArray(local) && local.length > 0) {
-        cachedRegistry = local;
-        registryFetchedAt = Date.now();
-        return { list: local, source: 'local-registry' };
-      }
-    }
-  } catch { /* fallback to builtin */ }
-
-  return { list: APP_CATALOG, source: 'builtin' };
-}
-
-function getInstalledDockerApps() {
-  const apps = [];
-  try {
-    if (fs.existsSync(DOCKER_APPS_DIR)) {
-      for (const entry of fs.readdirSync(DOCKER_APPS_DIR, { withFileTypes: true })) {
-        if (entry.isDirectory() && /^[a-z0-9][a-z0-9_.-]{0,48}$/i.test(entry.name)) {
-          const composeFile = path.join(DOCKER_APPS_DIR, entry.name, 'docker-compose.yml');
-          if (fs.existsSync(composeFile)) apps.push(entry.name);
-        }
-      }
-    }
-  } catch { /* ignore */ }
-  return apps;
-}
-
-app.get('/api/apps/store/catalog', requireAuth, async (req, res) => {
+app.get('/api/apps/store/catalog', requireAuth, (_req, res) => {
   const listeningSet = getListeningPortsSet();
-  const { list, source } = await getActiveCatalog(req.query.refresh === '1');
-  const items = list.map((item) => {
-    if (item.type === 'docker') {
-      const installed = fs.existsSync(path.join(DOCKER_APPS_DIR, item.id, 'docker-compose.yml'));
-      return { ...item, installed, version: installed ? 'docker' : '' };
-    }
+  const items = APP_CATALOG.map((item) => {
     const svc = detectService(item.id, listeningSet);
-    const binFound = item.bin ? Boolean(runExecFile('which', [item.bin])) : false;
-    const installed = Boolean((svc && (svc.version || svc.status === 'active')) || binFound);
-    return { ...item, installed, version: svc?.version || (binFound ? 'installed' : '') };
+    const installed = Boolean(svc && (svc.version || svc.status === 'active'));
+    return { ...item, installed, version: svc?.version || '' };
   });
-  res.json({ items, source });
-});
-
-app.delete('/api/apps/:id', requireAuth, async (req, res) => {
-  const id = String(req.params.id || '').trim();
-  if (!/^[a-z0-9][a-z0-9_.-]{0,48}$/i.test(id)) {
-    return res.status(400).json({ error: 'Invalid module id' });
-  }
-  try {
-    // 1. Custom GitHub App
-    const customDir = path.join(APPS_BASE_DIR, id);
-    if (fs.existsSync(customDir) && fs.statSync(customDir).isDirectory()) {
-      runExecFile('systemctl', ['stop', `${id}.service`], 10000);
-      runExecFile('systemctl', ['disable', `${id}.service`], 10000);
-      try { fs.unlinkSync(`/etc/systemd/system/${id}.service`); } catch { /* ignore */ }
-      runExecFile('systemctl', ['daemon-reload'], 8000);
-      fs.rmSync(customDir, { recursive: true, force: true });
-      return res.json({ ok: true, id, message: `Custom app ${id} deleted.` });
-    }
-
-    // 2. Docker Compose App
-    const dockerDir = path.join(DOCKER_APPS_DIR, id);
-    if (fs.existsSync(dockerDir)) {
-      runExecFile('docker', ['compose', '-f', path.join(dockerDir, 'docker-compose.yml'), 'down', '-v'], 30000);
-      fs.rmSync(dockerDir, { recursive: true, force: true });
-      return res.json({ ok: true, id, message: `Docker app ${id} removed.` });
-    }
-
-    // 3. Registry / APT / npm Module
-    const { list } = await getActiveCatalog(false);
-    const entry = list.find((x) => x.id === id);
-    if (entry?.type === 'npm') {
-      execFileSync('npm', ['uninstall', '-g', entry.pkg || id], { stdio: ['ignore', 'pipe', 'pipe'], timeout: 60000 });
-      return res.json({ ok: true, id, message: `npm package ${id} uninstalled.` });
-    }
-    const svc = resolveServiceUnit(id);
-    const unitName = svc?.service || entry?.service || '';
-    if (unitName) {
-      runExecFile('systemctl', ['stop', unitName], 10000);
-      runExecFile('systemctl', ['disable', unitName], 10000);
-    }
-    const pkgName = entry?.pkg || (id === 'php-fpm' ? `php${detectInstalledPhpVersion()}-fpm` : id);
-    execFileSync('apt-get', ['remove', '-y', pkgName], {
-      env: { ...process.env, DEBIAN_FRONTEND: 'noninteractive' },
-      stdio: ['ignore', 'pipe', 'pipe'],
-      timeout: 120000
-    });
-    runExecFile('apt-get', ['autoremove', '-y'], 60000);
-    return res.json({ ok: true, id, message: `Module ${id} uninstalled.` });
-  } catch (err) {
-    return res.status(500).json({ error: err.stderr?.toString?.().trim() || err.message || 'Uninstall failed' });
-  }
+  res.json({ items });
 });
 
 app.get('/api/apps/services', requireAuth, (_req, res) => {
@@ -1937,27 +1865,6 @@ app.get('/api/apps/services', requireAuth, (_req, res) => {
       healthy: status === 'active',
       configPath: `/etc/systemd/system/${dirName}.service`,
       appDir: path.join(APPS_BASE_DIR, dirName),
-    });
-  }
-  for (const dName of getInstalledDockerApps()) {
-    const composePath = path.join(DOCKER_APPS_DIR, dName, 'docker-compose.yml');
-    const psOut = runExecFile('docker', ['compose', '-f', composePath, 'ps', '--status', 'running', '-q'], 6000);
-    const active = Boolean(psOut);
-    results.push({
-      id: dName,
-      name: dName,
-      unit: `docker:${dName}`,
-      version: 'docker',
-      status: active ? 'active' : 'inactive',
-      enabled: 'yes',
-      pid: '-',
-      uptime: '-',
-      expectedPorts: [],
-      ports: [],
-      portOk: true,
-      healthy: active,
-      configPath: composePath,
-      appDir: path.join(DOCKER_APPS_DIR, dName),
     });
   }
   res.json({ services: results });
@@ -2076,14 +1983,11 @@ app.get('/api/apps/:id/logs', requireAuth, (req, res) => {
   }
 });
 
-// Safe package install stream (stream ticket auth, dynamic registry for APT / npm / Docker)
-app.get('/api/apps/install/stream', async (req, res) => {
+// Safe package install stream (stream ticket auth, no shell interpolation)
+app.get('/api/apps/install/stream', (req, res) => {
   if (!requireStreamAuth(req, res)) return;
   const id = String(req.query.id || '').trim();
-  const { list } = await getActiveCatalog(false);
-  const regEntry = list.find((x) => x.id === id);
-
-  const fallbackSpec = {
+  const pkgSpec = {
     nginx: { type: 'apt', pkg: 'nginx' },
     'php-fpm': { type: 'apt', pkg: `php${detectInstalledPhpVersion()}-fpm` },
     mysql: { type: 'apt', pkg: 'mysql-server' },
@@ -2095,17 +1999,6 @@ app.get('/api/apps/install/stream', async (req, res) => {
     pm2: { type: 'npm', pkg: 'pm2' },
     ollama: { type: 'unsupported', pkg: 'ollama' },
   }[id];
-
-  const pkgSpec = regEntry
-    ? {
-        type: regEntry.type || 'apt',
-        pkg: id === 'php-fpm' ? `php${detectInstalledPhpVersion()}-fpm` : (regEntry.pkg || id),
-        service: regEntry.service || '',
-        image: regEntry.image || '',
-        ports: Array.isArray(regEntry.ports) ? regEntry.ports : [],
-        command: regEntry.command || '',
-      }
-    : fallbackSpec;
 
   if (!pkgSpec) return res.status(400).json({ error: `Unknown package ${id}` });
 
@@ -2145,23 +2038,7 @@ app.get('/api/apps/install/stream', async (req, res) => {
   (async () => {
     try {
       send(`Preparing installation for ${id}`);
-      if (pkgSpec.type === 'docker') {
-        if (!runExecFile('which', ['docker'])) {
-          throw new Error('Docker is not installed. Please install "Docker Engine" from the Store first.');
-        }
-        const appDir = path.join(DOCKER_APPS_DIR, id);
-        fs.mkdirSync(appDir, { recursive: true });
-        const portsBlock = pkgSpec.ports.length
-          ? `    ports:\n${pkgSpec.ports.map((p) => `      - "${p}"`).join('\n')}\n`
-          : '';
-        const cmdBlock = pkgSpec.command ? `    command: ${pkgSpec.command}\n` : '';
-        const composeYml = `services:\n  ${id}:\n    image: ${pkgSpec.image}\n    container_name: horeki-${id}\n    restart: unless-stopped\n${portsBlock}${cmdBlock}`;
-        const composePath = path.join(appDir, 'docker-compose.yml');
-        fs.writeFileSync(composePath, composeYml, 'utf8');
-        send(`Generated ${composePath}`);
-        send(`Running: docker compose up -d (${pkgSpec.image})`);
-        await runCmd('docker', ['compose', '-f', composePath, 'up', '-d']);
-      } else if (pkgSpec.type === 'npm') {
+      if (pkgSpec.type === 'npm') {
         send(`Running: npm install -g ${pkgSpec.pkg}`);
         await runCmd('npm', ['install', '-g', pkgSpec.pkg]);
       } else {
@@ -2171,11 +2048,10 @@ app.get('/api/apps/install/stream', async (req, res) => {
         await runCmd('apt-get', ['install', '-y', pkgSpec.pkg]);
       }
       const resolved = resolveServiceUnit(id);
-      const svcName = resolved?.service || pkgSpec.service;
-      if (pkgSpec.type === 'apt' && svcName && !['nodejs', 'python', 'pm2', 'golang', 'certbot', 'rclone', 'htop'].includes(id)) {
-        send(`Enabling service ${svcName}`);
-        await runCmd('systemctl', ['enable', svcName]);
-        await runCmd('systemctl', ['restart', svcName]);
+      if (resolved?.service && id !== 'nodejs' && id !== 'python' && id !== 'pm2') {
+        send(`Enabling service ${resolved.service}`);
+        await runCmd('systemctl', ['enable', resolved.service]);
+        await runCmd('systemctl', ['restart', resolved.service]);
       }
       send('Installation complete');
       if (!closed && !res.writableEnded) {
@@ -2373,18 +2249,22 @@ app.get('/api/apps/jobs/:jobId/stream', (req, res) => {
 
 // --- Cloudflare Integration API (prevents 404 + real CF API & cloudflared check) ---
 async function cfApi(token, apiPath, options = {}) {
-  const result = await cfFetch(apiPath, {
-    token,
-    method: options.method || 'GET',
-    body: options.body,
+  const resp = await fetch(`https://api.cloudflare.com/client/v4${apiPath}`, {
+    ...options,
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+      ...(options.headers || {})
+    }
   });
-  if (!result.ok) {
-    const e = new Error(result.message);
-    e.status = result.status;
-    e.code = result.code;
+  const body = await resp.json().catch(() => ({}));
+  if (!resp.ok || body.success === false) {
+    const errMsg = body?.errors?.[0]?.message || `Cloudflare API error (${resp.status})`;
+    const e = new Error(errMsg);
+    e.status = resp.status;
     throw e;
   }
-  return result.payload || { success: true, result: result.result };
+  return body;
 }
 
 function getCloudflaredInfo() {
@@ -2446,13 +2326,9 @@ app.get('/api/cloudflare', requireAuth, async (_req, res) => {
 });
 
 app.post('/api/cloudflare/token', requireAuth, async (req, res) => {
-  const token = sanitizeToken(req.body?.apiToken ?? req.body?.token ?? '');
-  const check = validateToken(token);
-  if (!check.ok) {
-    return res.status(400).json({ ok: false, code: check.code, error: check.message, message: check.message });
-  }
-  if (token.length < 12) {
-    return res.status(400).json({ ok: false, code: 'TOKEN_TOO_SHORT', error: 'Valid Cloudflare API token required', message: 'Valid Cloudflare API token required' });
+  const token = String(req.body?.token || '').trim();
+  if (!token || token.length < 12) {
+    return res.status(400).json({ error: 'Valid Cloudflare API token required' });
   }
   try {
     await cfApi(token, '/user/tokens/verify');
@@ -2466,25 +2342,20 @@ app.post('/api/cloudflare/token', requireAuth, async (req, res) => {
       zoneCount: (zonesRes.result || []).length
     });
   } catch (err) {
-    res.status(err.status || 400).json({ ok: false, code: err.code || err.status || 400, error: err.message, message: err.message });
+    res.status(err.status || 400).json({ error: err.message });
   }
 });
 
-app.post('/api/cloudflare/verify', requireAuth, async (req, res) => {
+app.post('/api/cloudflare/verify', requireAuth, async (_req, res) => {
   const state = loadState();
-  const rawToken = req.body?.apiToken ?? req.body?.token ?? state.cloudflare?.token ?? '';
-  const token = sanitizeToken(rawToken);
-  if (!token) return res.status(400).json({ ok: false, code: 'TOKEN_MISSING', error: 'No Cloudflare token stored', message: 'No Cloudflare token stored' });
-  const check = validateToken(token);
-  if (!check.ok) {
-    return res.status(400).json({ ok: false, code: check.code, error: check.message, message: check.message });
-  }
+  const token = state.cloudflare?.token || '';
+  if (!token) return res.status(400).json({ error: 'No Cloudflare token stored' });
   try {
     await cfApi(token, '/user/tokens/verify');
     const zonesRes = await cfApi(token, '/zones?per_page=50');
     res.json({ ok: true, zones: (zonesRes.result || []).map((z) => ({ id: z.id, name: z.name, status: z.status })) });
   } catch (err) {
-    res.status(err.status || 400).json({ ok: false, code: err.code || err.status || 400, error: err.message, message: err.message });
+    res.status(err.status || 400).json({ error: err.message });
   }
 });
 
@@ -2539,33 +2410,547 @@ app.delete('/api/cloudflare/tunnels/:id', requireAuth, (req, res) => {
   res.json({ ok: true });
 });
 
+// --- Domain Suspend / Activate (Real Nginx sites-enabled symlink toggle) ---
+app.post('/api/domains/:id/toggle', requireAuth, (req, res) => {
+  const state = loadState();
+  const d = state.domains.find((x) => x.id === req.params.id);
+  if (!d) return res.status(404).json({ error: 'Domain not found' });
 
-// --- Production Modular Routes (AI, Databases, Backups, Projects/Bots, Analytics, Core Ops) ---
-registerAiRoutes(app, { requireAuth, loadState, saveState, collectMetrics });
-registerDatabaseRoutes(app, { requireAuth, loadState, saveState, DATA_DIR });
-registerBackupRoutes(app, { requireAuth, loadState, saveState, DATA_DIR });
-registerProjectRoutes(app, { requireAuth, requireStreamAuth, loadState, saveState });
-registerAnalyticsRoutes(app, { requireAuth, loadState, saveState });
-registerCoreOpsRoutes(app, { requireAuth, loadState, saveState, resolveSafePath });
+  const nextStatus = d.status === 'active' ? 'suspended' : 'active';
+  if (DOMAIN_REGEX.test(d.domain) && fs.existsSync('/etc/nginx')) {
+    const avail = `/etc/nginx/sites-available/${d.domain}.conf`;
+    const enabled = `/etc/nginx/sites-enabled/${d.domain}.conf`;
+    const hadEnabled = fs.existsSync(enabled);
+    try {
+      if (nextStatus === 'suspended') {
+        if (hadEnabled) fs.unlinkSync(enabled);
+      } else {
+        if (!fs.existsSync(avail)) return res.status(400).json({ error: `Nginx config missing: ${avail}` });
+        if (!hadEnabled) fs.symlinkSync(avail, enabled);
+      }
+      execFileSync('nginx', ['-t'], { stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8' });
+      execFileSync('systemctl', ['reload', 'nginx'], { stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8' });
+    } catch (err) {
+      try {
+        if (nextStatus === 'suspended' && hadEnabled && fs.existsSync(avail) && !fs.existsSync(enabled)) {
+          fs.symlinkSync(avail, enabled);
+        } else if (nextStatus === 'active' && !hadEnabled && fs.existsSync(enabled)) {
+          fs.unlinkSync(enabled);
+        }
+      } catch { /* ignore */ }
+      return res.status(500).json({ error: err.stderr?.toString?.() || err.message || 'Nginx toggle failed' });
+    }
+  }
+  d.status = nextStatus;
+  recordAudit(state, req.user?.username, nextStatus === 'suspended' ? 'domain.suspend' : 'domain.activate', d.domain, nextStatus === 'suspended' ? 'warn' : 'ok');
+  saveState(state);
+  res.json({ domain: d });
+});
 
-function recordBackendCrash(source, err) {
-  try {
-    const state = loadState();
-    if (!Array.isArray(state.crashes)) state.crashes = [];
-    state.crashes.unshift({
-      id: crypto.randomUUID(),
-      source,
-      message: String(err?.message || err || 'Backend exception').slice(0, 400),
-      stack: String(err?.stack || '').slice(0, 2000),
-      page: 'backend',
-      time: new Date().toISOString(),
-    });
-    state.crashes = state.crashes.slice(0, 100);
-    saveState(state);
-  } catch { /* ignore */ }
+// --- Scoped API Tokens & Audit Log ---
+app.get('/api/tokens', requireAuth, (_req, res) => {
+  const state = loadState();
+  res.json({
+    tokens: (state.tokens || []).map(({ id, name, prefix, scopes, createdAt, lastUsedAt }) => ({
+      id, name, prefix, scopes, createdAt, lastUsedAt
+    }))
+  });
+});
+
+app.post('/api/tokens', requireAuth, (req, res) => {
+  const name = String(req.body?.name || '').trim().slice(0, 60);
+  if (!name) return res.status(400).json({ error: 'Token name required' });
+  const allowedScopes = new Set(['read', 'write', 'deploy', 'admin']);
+  const scopes = Array.isArray(req.body?.scopes)
+    ? req.body.scopes.filter((s) => allowedScopes.has(s))
+    : ['read', 'write'];
+
+  const plainToken = `hrk_${crypto.randomBytes(24).toString('hex')}`;
+  const hash = crypto.createHash('sha256').update(plainToken).digest('hex');
+  const record = {
+    id: crypto.randomUUID(),
+    name,
+    prefix: `${plainToken.slice(0, 10)}…${plainToken.slice(-4)}`,
+    hash,
+    scopes: scopes.length ? scopes : ['read'],
+    createdAt: new Date().toISOString(),
+    lastUsedAt: null
+  };
+  const state = loadState();
+  state.tokens.unshift(record);
+  recordAudit(state, req.user?.username, 'token.create', name, 'info');
+  saveState(state);
+  res.status(201).json({
+    token: { id: record.id, name: record.name, prefix: record.prefix, scopes: record.scopes, createdAt: record.createdAt, lastUsedAt: null },
+    plainToken
+  });
+});
+
+app.delete('/api/tokens/:id', requireAuth, (req, res) => {
+  const state = loadState();
+  const idx = (state.tokens || []).findIndex((t) => t.id === req.params.id);
+  if (idx === -1) return res.status(404).json({ error: 'Token not found' });
+  const [removed] = state.tokens.splice(idx, 1);
+  recordAudit(state, req.user?.username, 'token.revoke', removed.name, 'warn');
+  saveState(state);
+  res.json({ ok: true });
+});
+
+app.get('/api/audit', requireAuth, (_req, res) => {
+  const state = loadState();
+  res.json({ audit: state.audit || [] });
+});
+
+// --- Customization Studio (Branding, Design Tokens, Layout & Export/Reset) ---
+const VALID_STUDIO_PAGES = new Set([
+  'overview', 'domains', 'databases', 'files', 'ai', 'email', 'ssl',
+  'backups', 'apps', 'software', 'cron', 'logs', 'terminal', 'cloudflare', 'deploy', 'settings', 'studio'
+]);
+
+app.get('/api/studio', requireAuth, (_req, res) => {
+  const state = loadState();
+  res.json({ studio: { ...DEFAULT_STUDIO, ...(state.studio || {}) } });
+});
+
+app.put('/api/studio', requireAuth, (req, res) => {
+  const body = req.body || {};
+  const state = loadState();
+  const current = { ...DEFAULT_STUDIO, ...(state.studio || {}) };
+
+  const brandName = typeof body.brandName === 'string' && body.brandName.trim()
+    ? body.brandName.trim().slice(0, 36)
+    : current.brandName;
+  const brandSubtitle = typeof body.brandSubtitle === 'string'
+    ? body.brandSubtitle.trim().slice(0, 48)
+    : current.brandSubtitle;
+  const accent = typeof body.accent === 'string' && /^#[0-9a-fA-F]{6}$/.test(body.accent.trim())
+    ? body.accent.trim()
+    : current.accent;
+  const accentHover = typeof body.accentHover === 'string' && /^#[0-9a-fA-F]{6}$/.test(body.accentHover.trim())
+    ? body.accentHover.trim()
+    : accent;
+  const density = body.density === 'compact' || body.density === 'comfortable' ? body.density : current.density;
+  const fontScale = Number.isFinite(Number(body.fontScale))
+    ? Math.max(85, Math.min(115, Math.round(Number(body.fontScale))))
+    : current.fontScale;
+  const startPage = typeof body.startPage === 'string' && VALID_STUDIO_PAGES.has(body.startPage)
+    ? body.startPage
+    : current.startPage;
+  const hiddenPages = Array.isArray(body.hiddenPages)
+    ? body.hiddenPages.filter((p) => typeof p === 'string' && VALID_STUDIO_PAGES.has(p) && p !== 'overview' && p !== 'settings' && p !== 'studio')
+    : current.hiddenPages;
+
+  state.studio = { brandName, brandSubtitle, accent, accentHover, density, fontScale, startPage, hiddenPages };
+  recordAudit(state, req.user?.username, 'studio.update', `${brandName} (${density}, ${accent})`, 'info');
+  saveState(state);
+  res.json({ studio: state.studio });
+});
+
+app.post('/api/studio/reset', requireAuth, (req, res) => {
+  const state = loadState();
+  state.studio = { ...DEFAULT_STUDIO };
+  recordAudit(state, req.user?.username, 'studio.reset', 'Restored defaults', 'info');
+  saveState(state);
+  res.json({ studio: state.studio });
+});
+
+// --- Real Databases Backend (MySQL / MariaDB / PostgreSQL CLI via execFileSync) ---
+const SYSTEM_DBS = new Set(['information_schema', 'mysql', 'performance_schema', 'sys', 'postgres', 'template0', 'template1']);
+
+function detectDbEngines() {
+  const hasMysql = Boolean(runExecFile('which', ['mysql']) || runExecFile('which', ['mariadb']));
+  const mysqlBin = runExecFile('which', ['mysql']) ? 'mysql' : (runExecFile('which', ['mariadb']) ? 'mariadb' : null);
+  const mysqlActive = runExecFile('systemctl', ['is-active', 'mysql']) === 'active' || runExecFile('systemctl', ['is-active', 'mariadb']) === 'active';
+  const hasPg = Boolean(runExecFile('which', ['psql']));
+  const pgActive = runExecFile('systemctl', ['is-active', 'postgresql']) === 'active' || Boolean(runExecFile('pgrep', ['-x', 'postgres']));
+  return {
+    mysql: { installed: hasMysql, running: mysqlActive, bin: mysqlBin },
+    postgresql: { installed: hasPg, running: pgActive, bin: hasPg ? 'psql' : null }
+  };
 }
-process.on('uncaughtException', (err) => { console.error('[Crash]', err); recordBackendCrash('backend:uncaughtException', err); });
-process.on('unhandledRejection', (err) => { console.error('[Rejection]', err); recordBackendCrash('backend:unhandledRejection', err); });
+
+app.get('/api/databases', requireAuth, (_req, res) => {
+  const engines = detectDbEngines();
+  const databases = [];
+
+  if (engines.mysql.installed && engines.mysql.running && engines.mysql.bin) {
+    try {
+      const out = execFileSync(engines.mysql.bin, [
+        '-N', '-B', '-e',
+        "SELECT s.schema_name, COALESCE(ROUND(SUM(t.data_length + t.index_length)/1048576, 2), 0), COUNT(t.table_name) FROM information_schema.schemata s LEFT JOIN information_schema.tables t ON s.schema_name = t.table_schema WHERE s.schema_name NOT IN ('information_schema','mysql','performance_schema','sys') GROUP BY s.schema_name ORDER BY s.schema_name;"
+      ], { stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', timeout: 5000 }).trim();
+      for (const line of out.split('\n')) {
+        if (!line.trim()) continue;
+        const [name, sizeMb, tablesCount] = line.split('\t');
+        databases.push({
+          id: `mysql:${name}`,
+          name,
+          engine: 'mysql',
+          kind: 'MySQL / MariaDB',
+          sizeMb: Number(sizeMb) || 0,
+          tablesCount: Number(tablesCount) || 0,
+          status: 'running'
+        });
+      }
+    } catch { /* ignore if auth socket unavailable */ }
+  }
+
+  if (engines.postgresql.installed && engines.postgresql.running) {
+    try {
+      const out = execFileSync('psql', [
+        '-U', 'postgres', '-t', '-A', '-F', '\t', '-c',
+        "SELECT datname, ROUND(pg_database_size(datname)/1048576.0, 2) FROM pg_database WHERE datistemplate = false AND datname <> 'postgres' ORDER BY datname;"
+      ], { stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', timeout: 5000 }).trim();
+      for (const line of out.split('\n')) {
+        if (!line.trim()) continue;
+        const [name, sizeMb] = line.split('\t');
+        databases.push({
+          id: `postgresql:${name}`,
+          name,
+          engine: 'postgresql',
+          kind: 'PostgreSQL',
+          sizeMb: Number(sizeMb) || 0,
+          tablesCount: null,
+          status: 'running'
+        });
+      }
+    } catch { /* ignore */ }
+  }
+
+  res.json({
+    available: databases.length > 0 || engines.mysql.running || engines.postgresql.running,
+    engines,
+    databases
+  });
+});
+
+app.post('/api/databases', requireAuth, (req, res) => {
+  const { name, engine = 'mysql', username, password } = req.body || {};
+  const cleanName = String(name || '').trim();
+  if (!/^[a-zA-Z0-9_]{1,48}$/.test(cleanName) || SYSTEM_DBS.has(cleanName.toLowerCase())) {
+    return res.status(400).json({ error: 'Valid non-system database name required (letters, digits, underscores)' });
+  }
+  const engines = detectDbEngines();
+  try {
+    if (engine === 'postgresql') {
+      if (!engines.postgresql.running) return res.status(400).json({ error: 'PostgreSQL service is not running' });
+      execFileSync('psql', ['-U', 'postgres', '-c', `CREATE DATABASE "${cleanName}";`], { stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8' });
+      if (username && password && /^[a-zA-Z0-9_]{1,32}$/.test(username) && !/['\\;\0\r\n]/.test(password)) {
+        execFileSync('psql', ['-U', 'postgres', '-c', `CREATE USER "${username}" WITH PASSWORD '${password}'; GRANT ALL PRIVILEGES ON DATABASE "${cleanName}" TO "${username}";`], { stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8' });
+      }
+    } else {
+      if (!engines.mysql.running || !engines.mysql.bin) return res.status(400).json({ error: 'MySQL/MariaDB service is not running' });
+      execFileSync(engines.mysql.bin, ['-e', `CREATE DATABASE \`${cleanName}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;`], { stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8' });
+      if (username && password && /^[a-zA-Z0-9_]{1,32}$/.test(username) && !/['\\;\0\r\n]/.test(password)) {
+        execFileSync(engines.mysql.bin, ['-e', `CREATE USER IF NOT EXISTS '${username}'@'localhost' IDENTIFIED BY '${password}'; GRANT ALL PRIVILEGES ON \`${cleanName}\`.* TO '${username}'@'localhost'; FLUSH PRIVILEGES;`], { stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8' });
+      }
+    }
+    const state = loadState();
+    recordAudit(state, req.user?.username, 'database.create', `${engine}:${cleanName}`, 'ok');
+    saveState(state);
+    res.status(201).json({ ok: true, name: cleanName, engine });
+  } catch (err) {
+    res.status(500).json({ error: err.stderr?.toString?.() || err.message });
+  }
+});
+
+app.delete('/api/databases/:name', requireAuth, (req, res) => {
+  const cleanName = String(req.params.name || '').trim();
+  const engine = String(req.query.engine || 'mysql');
+  if (!/^[a-zA-Z0-9_]{1,48}$/.test(cleanName) || SYSTEM_DBS.has(cleanName.toLowerCase())) {
+    return res.status(400).json({ error: 'Cannot drop protected or invalid database name' });
+  }
+  const engines = detectDbEngines();
+  try {
+    if (engine === 'postgresql') {
+      if (!engines.postgresql.running) return res.status(400).json({ error: 'PostgreSQL service is not running' });
+      execFileSync('psql', ['-U', 'postgres', '-c', `DROP DATABASE IF EXISTS "${cleanName}";`], { stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8' });
+    } else {
+      if (!engines.mysql.running || !engines.mysql.bin) return res.status(400).json({ error: 'MySQL/MariaDB service is not running' });
+      execFileSync(engines.mysql.bin, ['-e', `DROP DATABASE \`${cleanName}\`;`], { stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8' });
+    }
+    const state = loadState();
+    recordAudit(state, req.user?.username, 'database.drop', `${engine}:${cleanName}`, 'warn');
+    saveState(state);
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.stderr?.toString?.() || err.message });
+  }
+});
+
+app.post('/api/databases/:name/query', requireAuth, (req, res) => {
+  const cleanName = String(req.params.name || '').trim();
+  const { sql, engine = 'mysql' } = req.body || {};
+  if (!/^[a-zA-Z0-9_]{1,48}$/.test(cleanName)) return res.status(400).json({ error: 'Invalid database name' });
+  const sqlStr = String(sql || '').trim();
+  if (!sqlStr || sqlStr.length > 10000) return res.status(400).json({ error: 'SQL query required (max 10KB)' });
+  const engines = detectDbEngines();
+  const t0 = Date.now();
+  try {
+    let raw = '';
+    if (engine === 'postgresql') {
+      if (!engines.postgresql.running) return res.status(400).json({ error: 'PostgreSQL service is not running' });
+      raw = execFileSync('psql', ['-U', 'postgres', '-d', cleanName, '-A', '-F', '\t', '-c', sqlStr], { stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', timeout: 10000 });
+    } else {
+      if (!engines.mysql.running || !engines.mysql.bin) return res.status(400).json({ error: 'MySQL/MariaDB service is not running' });
+      raw = execFileSync(engines.mysql.bin, ['-B', '-D', cleanName, '-e', sqlStr], { stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', timeout: 10000 });
+    }
+    const lines = raw.trim().split('\n').filter(Boolean);
+    const cols = lines.length ? lines[0].split('\t') : [];
+    const rows = lines.slice(1, 201).map((l) => l.split('\t'));
+    res.json({ cols, rows, ms: Date.now() - t0, msg: `${rows.length} row(s) returned` });
+  } catch (err) {
+    res.status(400).json({ error: err.stderr?.toString?.() || err.message });
+  }
+});
+
+// --- Real SSL / Certbot Backend ---
+app.get('/api/ssl', requireAuth, (_req, res) => {
+  const certbotInstalled = Boolean(runExecFile('which', ['certbot']));
+  const certs = [];
+  const liveDir = '/etc/letsencrypt/live';
+  try {
+    if (fs.existsSync(liveDir)) {
+      for (const entry of fs.readdirSync(liveDir, { withFileTypes: true })) {
+        if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
+        const certPem = path.join(liveDir, entry.name, 'cert.pem');
+        if (!fs.existsSync(certPem)) continue;
+        const info = runExecFile('openssl', ['x509', '-in', certPem, '-noout', '-issuer', '-dates', '-serial']);
+        const notAfterM = info.match(/notAfter=(.+)/);
+        const notBeforeM = info.match(/notBefore=(.+)/);
+        const issuerM = info.match(/issuer=.*CN\s*=\s*([^\n,]+)/);
+        const serialM = info.match(/serial=([A-Fa-f0-9]+)/);
+        const expiresAt = notAfterM ? new Date(notAfterM[1]).toISOString() : null;
+        const issuedAt = notBeforeM ? new Date(notBeforeM[1]).toISOString() : null;
+        const expired = expiresAt ? Date.now() > new Date(expiresAt).getTime() : false;
+        certs.push({
+          id: entry.name,
+          domain: entry.name,
+          issuer: issuerM ? issuerM[1].trim() : "Let's Encrypt",
+          serial: serialM ? serialM[1] : '—',
+          issuedAt,
+          expiresAt,
+          status: expired ? 'expired' : 'active'
+        });
+      }
+    }
+  } catch { /* ignore */ }
+  res.json({ certbotInstalled, certs });
+});
+
+app.post('/api/ssl/issue', requireAuth, (req, res) => {
+  const cleanDomain = String(req.body?.domain || '').trim().toLowerCase();
+  const email = String(req.body?.email || '').trim();
+  if (!DOMAIN_REGEX.test(cleanDomain)) return res.status(400).json({ error: 'Valid domain required' });
+  if (!runExecFile('which', ['certbot'])) {
+    return res.status(400).json({ error: 'certbot is not installed on this host. Install certbot + python3-certbot-nginx first.' });
+  }
+  try {
+    const args = ['--nginx', '-d', cleanDomain, '--non-interactive', '--agree-tos'];
+    if (email && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) args.push('--email', email);
+    else args.push('--register-unsafely-without-email');
+    execFileSync('certbot', args, { stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', timeout: 60000 });
+    const state = loadState();
+    const dom = state.domains.find((d) => d.domain === cleanDomain);
+    if (dom) dom.ssl = true;
+    recordAudit(state, req.user?.username, 'ssl.issue', cleanDomain, 'ok');
+    saveState(state);
+    res.json({ ok: true, domain: cleanDomain });
+  } catch (err) {
+    res.status(500).json({ error: err.stderr?.toString?.() || err.message });
+  }
+});
+
+app.post('/api/ssl/renew', requireAuth, (req, res) => {
+  if (!runExecFile('which', ['certbot'])) {
+    return res.status(400).json({ error: 'certbot is not installed on this host' });
+  }
+  const cleanDomain = String(req.body?.domain || '').trim().toLowerCase();
+  try {
+    const args = ['renew', '--non-interactive'];
+    if (cleanDomain && DOMAIN_REGEX.test(cleanDomain)) args.push('--cert-name', cleanDomain);
+    const out = execFileSync('certbot', args, { stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', timeout: 60000 });
+    const state = loadState();
+    recordAudit(state, req.user?.username, 'ssl.renew', cleanDomain || 'all', 'ok');
+    saveState(state);
+    res.json({ ok: true, output: out });
+  } catch (err) {
+    res.status(500).json({ error: err.stderr?.toString?.() || err.message });
+  }
+});
+
+// --- Real Backups Backend (.tar.gz archives in /opt/horeki/backups) ---
+app.get('/api/backups', requireAuth, (_req, res) => {
+  const state = loadState();
+  const list = (state.backups || []).map((b) => {
+    const exists = b.filePath && fs.existsSync(b.filePath);
+    const sizeBytes = exists ? fs.statSync(b.filePath).size : (b.sizeBytes || 0);
+    return { ...b, exists, sizeBytes };
+  });
+  res.json({ backups: list, backupDir: BACKUP_DIR });
+});
+
+app.post('/api/backups', requireAuth, (req, res) => {
+  const type = ['files', 'config', 'full'].includes(req.body?.type) ? req.body.type : 'files';
+  try {
+    fs.mkdirSync(BACKUP_DIR, { recursive: true, mode: 0o700 });
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    const name = `horeki-${type}-${stamp}.tar.gz`;
+    const filePath = path.join(BACKUP_DIR, name);
+
+    const targets = [];
+    if ((type === 'files' || type === 'full') && fs.existsSync('/var/www')) targets.push('/var/www');
+    if ((type === 'config' || type === 'full') && fs.existsSync(DATA_DIR)) targets.push(DATA_DIR);
+    if ((type === 'config' || type === 'full') && fs.existsSync('/etc/nginx/sites-available')) targets.push('/etc/nginx/sites-available');
+    if (!targets.length) {
+      return res.status(400).json({ error: 'Nothing to back up yet (/var/www and /opt/horeki/data do not exist on this host)' });
+    }
+
+    execFileSync('tar', ['-czf', filePath, ...targets], { stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', timeout: 60000 });
+    const sizeBytes = fs.statSync(filePath).size;
+    const record = {
+      id: crypto.randomUUID(),
+      name,
+      type,
+      sizeBytes,
+      filePath,
+      storage: `Local (${BACKUP_DIR})`,
+      status: 'completed',
+      createdAt: new Date().toISOString()
+    };
+    const state = loadState();
+    state.backups.unshift(record);
+    recordAudit(state, req.user?.username, 'backup.create', name, 'ok');
+    saveState(state);
+    res.status(201).json({ backup: { ...record, exists: true } });
+  } catch (err) {
+    res.status(500).json({ error: err.stderr?.toString?.() || err.message });
+  }
+});
+
+app.get('/api/backups/:id/download', requireAuth, (req, res) => {
+  const state = loadState();
+  const b = (state.backups || []).find((x) => x.id === req.params.id);
+  if (!b || !b.filePath || !fs.existsSync(b.filePath)) {
+    return res.status(404).json({ error: 'Backup archive not found on disk' });
+  }
+  const real = fs.realpathSync(b.filePath);
+  const realDir = fs.realpathSync(BACKUP_DIR);
+  if (!real.startsWith(`${realDir}/`)) {
+    return res.status(403).json({ error: 'Invalid backup path' });
+  }
+  res.download(real, b.name);
+});
+
+app.delete('/api/backups/:id', requireAuth, (req, res) => {
+  const state = loadState();
+  const idx = (state.backups || []).findIndex((x) => x.id === req.params.id);
+  if (idx === -1) return res.status(404).json({ error: 'Backup not found' });
+  const [removed] = state.backups.splice(idx, 1);
+  try {
+    if (removed.filePath && fs.existsSync(removed.filePath)) fs.unlinkSync(removed.filePath);
+  } catch { /* ignore */ }
+  recordAudit(state, req.user?.username, 'backup.delete', removed.name, 'warn');
+  saveState(state);
+  res.json({ ok: true });
+});
+
+// --- Real Cron Jobs Backend (Managed Block in User Crontab + Manual Run) ---
+const CRON_BEGIN = '# BEGIN HOREKI MANAGED CRON';
+const CRON_END = '# END HOREKI MANAGED CRON';
+
+function syncCrontab(crons) {
+  if (!runExecFile('which', ['crontab'])) return false;
+  let existing = '';
+  try {
+    existing = execFileSync('crontab', ['-l'], { stdio: ['ignore', 'pipe', 'ignore'], encoding: 'utf8' });
+  } catch { existing = ''; }
+  const stripped = existing
+    .replace(new RegExp(`${CRON_BEGIN}[\\s\\S]*?${CRON_END}\\n?`, 'g'), '')
+    .trimEnd();
+  const activeLines = (crons || [])
+    .filter((c) => c.status === 'active')
+    .map((c) => `${c.expr} ${c.command}`);
+  const block = activeLines.length ? `${CRON_BEGIN}\n${activeLines.join('\n')}\n${CRON_END}\n` : '';
+  const next = (stripped ? `${stripped}\n` : '') + block;
+  const res = spawnSync('crontab', ['-'], { input: next, encoding: 'utf8' });
+  return res.status === 0;
+}
+
+app.get('/api/crons', requireAuth, (_req, res) => {
+  const state = loadState();
+  const crontabAvailable = Boolean(runExecFile('which', ['crontab']));
+  res.json({ crons: state.crons || [], crontabAvailable });
+});
+
+app.post('/api/crons', requireAuth, (req, res) => {
+  const { expr, schedule, command, notify = false } = req.body || {};
+  const cleanExpr = String(expr || '').trim();
+  const cleanCmd = String(command || '').trim();
+  if (!/^\S+(\s+\S+){4}$/.test(cleanExpr) || /[\r\n\0]/.test(cleanExpr)) {
+    return res.status(400).json({ error: 'Valid 5-field cron expression required' });
+  }
+  if (!cleanCmd || /[\r\n\0]/.test(cleanCmd)) {
+    return res.status(400).json({ error: 'Valid single-line command required' });
+  }
+  const state = loadState();
+  const record = {
+    id: crypto.randomUUID(),
+    expr: cleanExpr,
+    schedule: String(schedule || cleanExpr).trim(),
+    command: cleanCmd,
+    notify: Boolean(notify),
+    status: 'active',
+    lastRun: null,
+    lastExitCode: null,
+    lastOutput: '',
+    createdAt: new Date().toISOString()
+  };
+  state.crons.unshift(record);
+  const synced = syncCrontab(state.crons);
+  recordAudit(state, req.user?.username, 'cron.create', `${cleanExpr} ${cleanCmd.slice(0, 40)}`, 'ok');
+  saveState(state);
+  res.status(201).json({ cron: record, crontabSynced: synced });
+});
+
+app.patch('/api/crons/:id', requireAuth, (req, res) => {
+  const state = loadState();
+  const job = (state.crons || []).find((c) => c.id === req.params.id);
+  if (!job) return res.status(404).json({ error: 'Cron job not found' });
+  if (req.body?.status === 'active' || req.body?.status === 'paused') {
+    job.status = req.body.status;
+  }
+  const synced = syncCrontab(state.crons);
+  saveState(state);
+  res.json({ cron: job, crontabSynced: synced });
+});
+
+app.post('/api/crons/:id/run', requireAuth, (req, res) => {
+  const state = loadState();
+  const job = (state.crons || []).find((c) => c.id === req.params.id);
+  if (!job) return res.status(404).json({ error: 'Cron job not found' });
+
+  const out = spawnSync('/bin/sh', ['-c', job.command], { encoding: 'utf8', timeout: 15000 });
+  const exitCode = typeof out.status === 'number' ? out.status : 1;
+  const combined = `${out.stdout || ''}${out.stderr ? `\n${out.stderr}` : ''}`.trim().slice(0, 2048);
+  job.lastRun = new Date().toISOString();
+  job.lastExitCode = exitCode;
+  job.lastOutput = combined || '(no output)';
+  recordAudit(state, req.user?.username, 'cron.run', `${job.command.slice(0, 40)} (exit ${exitCode})`, exitCode === 0 ? 'ok' : 'bad');
+  saveState(state);
+  res.json({ cron: job, exitCode, output: job.lastOutput });
+});
+
+app.delete('/api/crons/:id', requireAuth, (req, res) => {
+  const state = loadState();
+  const idx = (state.crons || []).findIndex((c) => c.id === req.params.id);
+  if (idx === -1) return res.status(404).json({ error: 'Cron job not found' });
+  const [removed] = state.crons.splice(idx, 1);
+  const synced = syncCrontab(state.crons);
+  recordAudit(state, req.user?.username, 'cron.delete', removed.command.slice(0, 40), 'warn');
+  saveState(state);
+  res.json({ ok: true, crontabSynced: synced });
+});
 
 // Clean JSON error handler (prevents Express HTML error pages / stack traces on 413/400/500)
 app.use((err, _req, res, _next) => {

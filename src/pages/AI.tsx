@@ -1,7 +1,6 @@
 import { useEffect, useState } from "react";
 import { Activity, Check, Database, Eye, Globe, KeyRound, Pencil, Plug, Radar, Server, ShieldCheck, Trash2, X, Zap } from "lucide-react";
 import { usePanel } from "../store";
-import { apiFetch } from "../utils/api";
 import { PROVIDERS, relTime, uid } from "../data/mock";
 import type { Assistant, AssistantContext, ProviderId } from "../types";
 import { Badge, Button, Card, CardHeader, ConfirmModal, Field, Input, KV, Modal, PageHeader, PasswordInput, RadioCard, Select, Stepper, Toggle } from "../components/ui";
@@ -24,21 +23,8 @@ export function AIPage() {
     if (p.params.attach) setAttach({ open: true });
   }, [p.params]);
 
-  const test = async (a: Assistant) => {
-    setTesting(a.id);
-    try {
-      const res = await apiFetch<{ ok: boolean; latencyMs: number; reply: string }>("/api/ai/test", {
-        method: "POST",
-        body: JSON.stringify({ id: a.id }),
-      });
-      p.updateAssistant(a.id, { status: "connected", latency: res.latencyMs });
-      p.toast(`${a.name} connected`, `Responded in ${res.latencyMs} ms`, "ok");
-    } catch (err: any) {
-      p.updateAssistant(a.id, { status: "error" });
-      p.toast("Connection failed", err?.message || "Check API key and model", "bad");
-    } finally {
-      setTesting(null);
-    }
+  const test = (a: Assistant) => {
+    p.toast("Connectivity check not configured", `Server-side AI proxy for ${a.name} (${a.model}) is in preview mode`, "info");
   };
 
   return (
@@ -46,12 +32,12 @@ export function AIPage() {
       <PageHeader
         eyebrow="Workspace"
         title="AI Assistants"
-        subtitle="Connect NVIDIA NIM, OpenAI, Anthropic, Gemini, OpenRouter, Groq, or local Ollama via the live server-side proxy."
+        subtitle="Preview AI assistant configuration. Server-side encrypted key vault and outbound provider proxy are not yet configured."
         actions={
           <div className="flex items-center gap-2">
-            <Badge tone="ok" dot>Live Proxy Active</Badge>
+            <Badge tone="warn">Preview / Not Configured</Badge>
             <Button icon={Plug} onClick={() => setAttach({ open: true })}>
-              Attach AI
+              Attach AI (Preview)
             </Button>
           </div>
         }
@@ -106,9 +92,9 @@ export function AIPage() {
                 ))}
               </div>
               <div className="mt-4 rounded-xl border border-line bg-field px-4 py-1">
-                <KV k="Storage mode" v="Server-side vault (0600)" />
-                <KV k="Server vault" v="Active (/api/ai/*)" />
-                <KV k="Data sent" v="Direct server-to-provider" />
+                <KV k="Storage mode" v="In-browser preview state" />
+                <KV k="Server vault" v="Not configured" />
+                <KV k="Data sent" v="None — local preview only" />
               </div>
             </div>
           </div>
@@ -248,51 +234,26 @@ function AttachWizard({ open, provider: preset, edit, onClose }: { open: boolean
   const nameOk = name.trim().length >= 2;
   const mask = (k: string) => (k ? `${k.slice(0, 5)}…${k.slice(-4)}` : "not required");
 
-  const runTest = async () => {
-    if (!keyOk) { setTest("fail"); return; }
-    setTest("running");
-    try {
-      const res = await apiFetch<{ ok: boolean; latencyMs: number }>("/api/ai/test", {
-        method: "POST",
-        body: JSON.stringify({ id: edit?.id, provider, model, apiKey: apiKey.trim(), baseUrl }),
-      });
-      setLatency(res.latencyMs || 0);
-      setTest("ok");
-    } catch (err: any) {
-      setTest("fail");
-      p.toast("Provider test failed", err?.message || "Invalid key or model", "bad");
-    }
+  const runTest = () => {
+    setTest(keyOk ? "ok" : "fail");
+    setLatency(0);
   };
-  const finish = async () => {
-    try {
-      const res = await apiFetch<{ assistant: Assistant }>("/api/ai/assistants", {
-        method: "POST",
-        body: JSON.stringify({
-          id: edit?.id || uid(),
-          name: name.trim(),
-          provider,
-          model,
-          apiKey: apiKey.trim(),
-          baseUrl,
-          context: ctx,
-          status: "connected",
-          latency: latency || edit?.latency || 0,
-        }),
-      });
-      await p.refreshAssistants();
-      p.toast(edit ? `${res.assistant.name} updated` : `${res.assistant.name} attached`, `${prov.name} · ${model}`, "ok");
-      onClose();
-    } catch (err: any) {
-      p.toast("Save failed", err?.message || "Could not save assistant", "bad");
+  const finish = () => {
+    if (edit) {
+      p.updateAssistant(edit.id, { name: name.trim(), model, apiKey: mask(apiKey), baseUrl, context: ctx, status: "connected", latency: latency || edit.latency });
+      p.toast(`${name.trim()} updated`, undefined, "ok");
+    } else {
+      p.attachAssistant({ id: uid(), name: name.trim(), provider, model, apiKey: mask(apiKey), baseUrl, context: ctx, status: "connected", latency: latency || 180 });
     }
+    onClose();
   };
 
   return (
     <Modal
       open={open}
       onClose={onClose}
-      title={edit ? `Edit ${edit.name}` : "Attach an AI assistant"}
-      description={edit ? "Update preview profile and scopes." : "Keys are stored server-side and proxied securely via /api/ai/chat."}
+      title={edit ? `Edit ${edit.name}` : "Attach an AI assistant (Preview)"}
+      description={edit ? "Update preview profile and scopes." : "Local preview mode — server-side encrypted vault and live provider proxy are not configured yet."}
       icon={Plug}
       size="lg"
       footer={
@@ -396,11 +357,11 @@ function AttachWizard({ open, provider: preset, edit, onClose }: { open: boolean
             <div className="rounded-xl border border-line bg-field p-4">
               <div className="flex items-center justify-between">
                 <div>
-                  <p className="text-sm font-medium text-fg">Live connectivity test</p>
-                  <p className="text-xs text-fg-3">Sends a real test completion to {prov.name} via /api/ai/test.</p>
+                  <p className="text-sm font-medium text-fg">Preview validation</p>
+                  <p className="text-xs text-fg-3">Validates key format in UI state (outbound request to {prov.name} is not wired yet).</p>
                 </div>
                 <Button icon={Radar} loading={test === "running"} onClick={runTest} variant={test === "ok" ? "outline" : "primary"}>
-                  {test === "ok" ? "Validated" : "Test live connection"}
+                  {test === "ok" ? "Validated" : "Validate format"}
                 </Button>
               </div>
               {test === "ok" && (

@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
 import { apiFetch, copyText, errorHints, errorMessage } from "../utils/api";
-import { sanitizeToken, validateToken } from "../lib/cfToken";
 import { usePanel } from "../store";
 import { Badge, Button, Card, EmptyState, Input, Modal, SectionHeader, Table } from "../components/ui";
 
@@ -144,19 +143,13 @@ export function CloudflarePage() {
     e.preventDefault();
     setTokenError(null);
     setTokenHints([]);
-    const cleanToken = sanitizeToken(tokenInput);
-    const check = validateToken(cleanToken);
-    if (!check.ok) {
-      setTokenError(check.message || "Invalid token format — check for extra spaces or hidden characters");
-      return;
-    }
     setSubmittingToken(true);
     try {
       const res = await apiFetch<{ ok?: boolean; tokenMask?: string; zoneCount?: number; warning?: string }>(
         "/api/cloudflare/token",
         {
           method: "POST",
-          body: JSON.stringify({ token: cleanToken }),
+          body: JSON.stringify({ token: tokenInput }),
         }
       );
       setConnectOpen(false);
