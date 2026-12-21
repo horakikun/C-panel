@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Braces, Check, Database as DbIcon, Download, KeyRound, Pause, Play, Plus, Search, Server, Trash2, Users } from "lucide-react";
 import { usePanel } from "../store";
 import { apiFetch, getToken } from "../utils/api";
-import { fmtDate, fmtMB, passwordStrength, randomPassword } from "../data/mock";
+import { SPECS, fmtDate, fmtMB, passwordStrength, randomPassword } from "../data/mock";
 import type { Database, DbKind } from "../types";
 import {
   Badge, Button, Card, CodeBlock, ConfirmModal, CopyButton, Dropdown, Drawer, EmptyState, Field, IconBtn, Input, KV, Modal, PageHeader,
@@ -31,7 +31,6 @@ export function Databases() {
   const [selected, setSelected] = useState<string | null>(null);
   const [selTab, setSelTab] = useState<DbTab>("tables");
   const [del, setDel] = useState<Database | null>(null);
-  const [consolePick, setConsolePick] = useState(false);
 
   useEffect(() => {
     if (p.params.create) setCreate(true);
@@ -81,7 +80,7 @@ export function Databases() {
         <div className="flex flex-col gap-3 md:flex-row md:items-center px-4 pt-4 pb-3">
           <Input icon={Search} placeholder="Search databases…" value={q} onChange={(e) => setQ(e.target.value)} className="md:w-64" />
           <Tabs tabs={KIND_FILTERS.map((f) => ({ id: f.id, label: f.label, count: f.id === "all" ? p.dbs.length : p.dbs.filter((d) => d.kind === f.id).length }))} value={kind} onChange={setKind} className="md:ml-2" />
-          <Button variant="outline" size="sm" className="md:ml-auto" disabled={p.dbs.length === 0} onClick={() => setConsolePick(true)}>
+          <Button variant="outline" size="sm" className="md:ml-auto" disabled title="phpMyAdmin integration not configured">
             Web SQL Console
           </Button>
         </div>
@@ -178,24 +177,6 @@ export function Databases() {
           open(id, "tables");
         }}
       />
-      <Modal open={consolePick} onClose={() => setConsolePick(false)} title="Web SQL Console" description="Run live SQL against a managed database through the server engine (mysql / psql / sqlite3)." icon={Braces} size="sm">
-        <div className="space-y-2">
-          {p.dbs.length === 0 && <p className="text-xs text-fg-3 py-3">No databases yet — create one first.</p>}
-          {p.dbs.map((d) => (
-            <button
-              key={d.id}
-              onClick={() => { setConsolePick(false); open(d.id, "console"); }}
-              className="w-full flex items-center justify-between gap-3 rounded-xl border border-line bg-field px-4 py-2.5 text-left hover:border-accent/60 transition"
-            >
-              <div className="min-w-0">
-                <p className="text-sm text-fg truncate">{d.name}</p>
-                <p className="text-[11px] text-fg-3">{d.kind} · {fmtMB(d.size)}</p>
-              </div>
-              <Braces className="h-4 w-4 text-accent shrink-0" />
-            </button>
-          ))}
-        </div>
-      </Modal>
       <DbDrawer dbId={selected} tab={selTab} onTab={setSelTab} onClose={() => setSelected(null)} />
       <ConfirmModal
         open={!!del}
@@ -210,7 +191,7 @@ export function Databases() {
           setDel(null);
         }}
         title={`Drop ${del?.name ?? "database"}?`}
-        description="Removes this database from panel and server state (tracked metadata and local artifacts)."
+        description="Removes this draft database entry from panel UI state (server database daemons are not modified)."
         confirmLabel="Remove draft"
       />
     </div>
@@ -686,7 +667,7 @@ function DbDrawer({ dbId, tab, onTab, onClose }: { dbId: string | null; tab: DbT
       {tab === "connect" && (
         <div className="space-y-4 anim-fade-in">
           <div className="rounded-xl border border-line bg-field px-4 py-1">
-            <KV k="Host" v={serverHost} mono />
+            <KV k="Host" v={SPECS.ipv4} mono />
             <KV k="Port" v={k.port} mono />
             <KV k="Database" v={db.name} mono />
             <KV k="User" v={u} mono />

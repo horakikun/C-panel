@@ -183,8 +183,6 @@ export interface EmailAccount {
   used: number;
   forwarders: string[];
   status: "active" | "suspended";
-  provisioned?: boolean;
-  provisionedAt?: string;
 }
 
 export interface CronJob {
@@ -196,8 +194,6 @@ export interface CronJob {
   nextRun: string;
   status: "active" | "paused";
   notify: boolean;
-  lastExitCode?: number | null;
-  lastRunOk?: boolean;
 }
 
 export interface Backup {
@@ -287,4 +283,30 @@ export interface PanelCustomization {
   colorBlindMode?: "none" | "deuteranopia" | "protanopia" | "tritanopia";
   rtl?: boolean;
   customCss?: string;
+}
+
+export interface SubUserQuotas {
+  cpuPct: number;
+  ramMB: number;
+  diskMB: number;
+  maxSites: number;
+  maxDbs: number;
+}
+
+export interface SubUserAccount {
+  id: string;
+  username: string;
+  displayName: string;
+  email: string;
+  status: "active" | "suspended";
+  workspaceDir: string;
+  scopedDomains: string[];
+  scopedDatabases: string[];
+  allowedModules: Page[];
+  terminalPolicy: "disabled" | "jailed";
+  quotas: SubUserQuotas;
+  panelTitle?: string;
+  accentColor?: string;
+  linuxProvisioned?: boolean;
+  createdAt: string;
 }

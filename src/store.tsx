@@ -41,7 +41,7 @@ export type NewDb = Pick<Database, "name" | "kind" | "charset" | "users" | "host
 
 export interface PanelValue {
   loggedIn: boolean;
-  login: (username: string, password: string, remember: boolean, totp?: string) => Promise<void>;
+  login: (username: string, password: string, remember: boolean) => Promise<void>;
   logout: () => void;
   user: User;
   setUser: (u: User) => void;
@@ -243,10 +243,10 @@ export function PanelProvider({ children }: { children: ReactNode }) {
 
   /* real backend auth */
   const login = useCallback(
-    async (username: string, password: string, remember: boolean, totp?: string) => {
+    async (username: string, password: string, remember: boolean) => {
       const data = await apiFetch<{ token: string; user: { username: string; email: string } }>("/api/auth/login", {
         method: "POST",
-        body: JSON.stringify({ username, password, ...(totp ? { totp } : {}) }),
+        body: JSON.stringify({ username, password }),
       });
       setToken(data.token);
       setUser({ ...M.user, username: data.user.username, email: data.user.email, plan: "Self-Hosted Node" });

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import {
-  Accessibility, Check, Code2, Download, Eye, History, Layout, Link2, Palette, Plus,
+  Accessibility, Check, Code2, Download, Eye, History, Layout, Link2, Palette, Plus, Shield, Users,
   RotateCcw, Save, Send, Sliders, Sparkles, Trash2, Type, Upload, Webhook,
 } from "lucide-react";
 import { usePanel } from "../store";
@@ -13,11 +13,11 @@ import {
   exportThemeCss,
   wcagContrastRatio,
 } from "../lib/themeEngine";
-import type { CustomMenuLink, Page, PanelCustomization, ThemeSnapshot, WebhookChannel } from "../types";
+import type { CustomMenuLink, Page, PanelCustomization, SubUserAccount, ThemeSnapshot, WebhookChannel } from "../types";
 import { Badge, Button, Card, CardHeader, Field, IconBtn, Input, PageHeader, Select, Toggle } from "../components/ui";
 import { cn } from "../utils/cn";
 
-type StudioTab = "skins" | "typography" | "layout" | "branding" | "modules" | "a11y" | "css";
+type StudioTab = "skins" | "typography" | "layout" | "branding" | "modules" | "subusers" | "a11y" | "css";
 
 const TOGGLEABLE_MODULES: { id: Page; label: string; group: string }[] = [
   { id: "domains", label: "Websites & Domains", group: "Workspace" },
@@ -56,6 +56,23 @@ export function CustomizePage() {
   const [whUrl, setWhUrl] = useState("");
   const [testingWh, setTestingWh] = useState<string | null>(null);
 
+  // Safe Sub-Users (v4.2)
+  const [subUsers, setSubUsers] = useState<SubUserAccount[]>([]);
+  const [suUsername, setSuUsername] = useState("");
+  const [suDisplay, setSuDisplay] = useState("");
+  const [suEmail, setSuEmail] = useState("");
+  const [suPassword, setSuPassword] = useState("");
+  const [suDomains, setSuDomains] = useState("");
+  const [suCpu, setSuCpu] = useState("25");
+  const [suRam, setSuRam] = useState("512");
+  const [suDisk, setSuDisk] = useState("5120");
+  const [suMaxSites, setSuMaxSites] = useState("3");
+  const [suMaxDbs, setSuMaxDbs] = useState("3");
+  const [suTerminal, setSuTerminal] = useState<"disabled" | "jailed">("disabled");
+  const [suModules, setSuModules] = useState<Page[]>(["overview", "domains", "databases", "files", "ssl", "backups"]);
+  const [creatingSu, setCreatingSu] = useState(false);
+  const [provisioningId, setProvisioningId] = useState<string | null>(null);
+
   const importRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -65,6 +82,9 @@ export function CustomizePage() {
   useEffect(() => {
     apiFetch<{ snapshots: ThemeSnapshot[] }>("/api/customization/snapshots")
       .then((r) => setSnapshots(r.snapshots || []))
+      .catch(() => {});
+    apiFetch<{ subUsers: SubUserAccount[] }>("/api/subusers")
+      .then((r) => setSubUsers(r.subUsers || []))
       .catch(() => {});
   }, []);
 
@@ -159,6 +179,59 @@ export function CustomizePage() {
     }
   };
 
+  const createSubUser = async () => {
+    setCreatingSu(true);
+    try {
+      const res = await apiFetch<{ subUser: SubUserAccount }>("/api/subusers", {
+        method: "POST",
+        body: JSON.stringify({
+          username: suUsername,
+          displayName: suDisplay || suUsername,
+          email: suEmail,
+          password: suPassword,
+          scopedDomains: suDomains.split(",").map((s) => s.trim()).filter(Boolean),
+          allowedModules: suModules,
+          terminalPolicy: suTerminal,
+          quotas: {
+            cpuPct: Number(suCpu) || 25,
+            ramMB: Number(suRam) || 512,
+            diskMB: Number(suDisk) || 5120,
+            maxSites: Number(suMaxSites) || 3,
+            maxDbs: Number(suMaxDbs) || 3,
+          },
+        }),
+      });
+      setSubUsers((prev) => [res.subUser, ...prev]);
+      setSuUsername(""); setSuDisplay(""); setSuEmail(""); setSuPassword(""); setSuDomains("");
+      p.toast("Sub-user created", `${res.subUser.username} scoped to ${res.subUser.workspaceDir}`, "ok");
+    } catch (err: unknown) {
+      p.toast("Creation failed", err instanceof Error ? err.message : "Error", "bad");
+    } finally {
+      setCreatingSu(false);
+    }
+  };
+
+  const provisionSubUser = async (id: string) => {
+    setProvisioningId(id);
+    try {
+      const res = await apiFetch<{ linuxUser: string; subUser: SubUserAccount }>(`/api/subusers/${id}/provision`, { method: "POST" });
+      setSubUsers((prev) => prev.map((u) => (u.id === id ? res.subUser : u)));
+      p.toast("Linux sandbox provisioned", `Non-root user ${res.linuxUser} created`, "ok");
+    } catch (err: unknown) {
+      p.toast("Provisioning failed", err instanceof Error ? err.message : "Error", "bad");
+    } finally {
+      setProvisioningId(null);
+    }
+  };
+
+  const deleteSubUser = async (id: string) => {
+    try {
+      await apiFetch(`/api/subusers/${id}`, { method: "DELETE" });
+      setSubUsers((prev) => prev.filter((u) => u.id !== id));
+      p.toast("Sub-user removed", "Account deleted from panel state", "info");
+    } catch { /* ignore */ }
+  };
+
   const contrastBg = form.bgOverride || (p.theme === "dark" ? "#0a0d14" : "#edeff6");
   const accentRatio = wcagContrastRatio(form.accentColor, contrastBg);
   const accentGrade = accentRatio >= 7 ? "AAA" : accentRatio >= 4.5 ? "AA" : accentRatio >= 3 ? "AA Large" : "Low";
@@ -169,6 +242,7 @@ export function CustomizePage() {
     { id: "layout", label: "Layout & Nav", icon: Layout },
     { id: "branding", label: "White-Label", icon: Sparkles },
     { id: "modules", label: "Modules & Webhooks", icon: Sliders },
+    { id: "subusers", label: "Sub-Users & Quotas", icon: Users },
     { id: "a11y", label: "Accessibility & i18n", icon: Accessibility },
     { id: "css", label: "CSS & Export", icon: Code2 },
   ];
@@ -632,6 +706,122 @@ export function CustomizePage() {
                 </div>
               ))}
               {(form.webhooks || []).length === 0 && <p className="text-xs text-fg-3 py-4 text-center">No webhook channels configured yet.</p>}
+            </div>
+          </Card>
+        </div>
+      )}
+
+      {/* ─── TAB 5.5: SAFE SUB-USERS & QUOTAS (v4.2) ─── */}
+      {tab === "subusers" && (
+        <div className="grid gap-4 xl:grid-cols-3 anim-fade-in">
+          <Card className="xl:col-span-2 p-5 space-y-4">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <h2 className="text-base font-semibold text-fg flex items-center gap-2">
+                  <Shield className="h-4 w-4 text-ok" /> Create Scoped Sub-User (Tenant)
+                </h2>
+                <p className="text-xs text-fg-3 mt-0.5">
+                  Isolate clients on one server with custom quotas, scoped domains, private workspace directories, and zero root access.
+                </p>
+              </div>
+              <Badge tone="ok">Non-Root Safe</Badge>
+            </div>
+
+            <div className="grid gap-3 sm:grid-cols-2">
+              <Field label="Username (lowercase)">
+                <Input value={suUsername} onChange={(e) => setSuUsername(e.target.value)} placeholder="client_alpha" className="font-mono text-xs" />
+              </Field>
+              <Field label="Display Name / Brand">
+                <Input value={suDisplay} onChange={(e) => setSuDisplay(e.target.value)} placeholder="Alpha Studio" />
+              </Field>
+              <Field label="Email">
+                <Input value={suEmail} onChange={(e) => setSuEmail(e.target.value)} placeholder="client@domain.com" />
+              </Field>
+              <Field label="Password (min 6 chars)">
+                <Input type="password" value={suPassword} onChange={(e) => setSuPassword(e.target.value)} placeholder="••••••••" />
+              </Field>
+            </div>
+
+            <Field label="Scoped Domains (comma separated)" hint="Sub-user can only manage these websites inside /var/www/tenants/<username>.">
+              <Input value={suDomains} onChange={(e) => setSuDomains(e.target.value)} placeholder="site1.com, app.site1.com" className="font-mono text-xs" />
+            </Field>
+
+            <div className="grid gap-3 grid-cols-2 sm:grid-cols-5">
+              <Field label="CPU %"><Input value={suCpu} onChange={(e) => setSuCpu(e.target.value)} className="font-mono text-xs" /></Field>
+              <Field label="RAM (MB)"><Input value={suRam} onChange={(e) => setSuRam(e.target.value)} className="font-mono text-xs" /></Field>
+              <Field label="Disk (MB)"><Input value={suDisk} onChange={(e) => setSuDisk(e.target.value)} className="font-mono text-xs" /></Field>
+              <Field label="Max Sites"><Input value={suMaxSites} onChange={(e) => setSuMaxSites(e.target.value)} className="font-mono text-xs" /></Field>
+              <Field label="Max DBs"><Input value={suMaxDbs} onChange={(e) => setSuMaxDbs(e.target.value)} className="font-mono text-xs" /></Field>
+            </div>
+
+            <Field label="Terminal Security Policy">
+              <Select
+                value={suTerminal}
+                onChange={(v) => setSuTerminal(v as "disabled" | "jailed")}
+                options={[
+                  { value: "disabled", label: "Disabled (Safest — /usr/sbin/nologin, zero shell access)" },
+                  { value: "jailed", label: "Jailed Workspace (/bin/rbash — non-root, sudo blocked)" },
+                ]}
+              />
+            </Field>
+
+            <div>
+              <p className="text-xs font-medium text-fg mb-2">Allowed Panel Modules</p>
+              <div className="flex flex-wrap gap-1.5">
+                {(["overview", "domains", "databases", "files", "ssl", "backups", "projects", "analytics", "email", "cron"] as Page[]).map((mod) => {
+                  const on = suModules.includes(mod);
+                  return (
+                    <button
+                      key={mod}
+                      type="button"
+                      onClick={() => setSuModules(on ? suModules.filter((m) => m !== mod) : [...suModules, mod])}
+                      className={cn(
+                        "px-2.5 py-1 rounded-lg text-xs font-mono border transition",
+                        on ? "border-accent bg-accent/15 text-fg" : "border-line bg-field text-fg-3 hover:text-fg"
+                      )}
+                    >
+                      {mod}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <Button size="sm" icon={Plus} loading={creatingSu} disabled={!suUsername.trim() || suPassword.length < 6} onClick={() => void createSubUser()}>
+              Create Scoped Sub-User
+            </Button>
+          </Card>
+
+          <Card className="p-5 space-y-3">
+            <div className="flex items-center justify-between">
+              <h2 className="text-base font-semibold text-fg">Active Tenants</h2>
+              <Badge tone="neutral">{subUsers.length}</Badge>
+            </div>
+            <div className="space-y-2.5 max-h-[520px] overflow-y-auto">
+              {subUsers.map((u) => (
+                <div key={u.id} className="rounded-xl border border-line bg-field p-3 space-y-2 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="font-semibold text-fg truncate">{u.displayName} <span className="font-mono text-fg-3">@{u.username}</span></p>
+                      <p className="font-mono text-[10px] text-fg-3 truncate">{u.workspaceDir}</p>
+                    </div>
+                    <Badge tone={u.linuxProvisioned ? "ok" : "warn"}>{u.linuxProvisioned ? "OS Isolated" : "Panel Only"}</Badge>
+                  </div>
+                  <div className="flex flex-wrap gap-1 text-[10px] font-mono text-fg-2">
+                    <span className="px-1.5 py-0.5 rounded bg-hover">CPU {u.quotas.cpuPct}%</span>
+                    <span className="px-1.5 py-0.5 rounded bg-hover">RAM {u.quotas.ramMB}MB</span>
+                    <span className="px-1.5 py-0.5 rounded bg-hover">Disk {u.quotas.diskMB}MB</span>
+                    <span className="px-1.5 py-0.5 rounded bg-hover">Shell: {u.terminalPolicy}</span>
+                  </div>
+                  <div className="flex items-center justify-between pt-1">
+                    <Button size="sm" variant="outline" loading={provisioningId === u.id} onClick={() => void provisionSubUser(u.id)}>
+                      {u.linuxProvisioned ? "Re-Sync Sandbox" : "Provision Linux Sandbox"}
+                    </Button>
+                    <IconBtn icon={Trash2} label="Delete sub-user" className="h-7 w-7 hover:text-bad" onClick={() => void deleteSubUser(u.id)} />
+                  </div>
+                </div>
+              ))}
+              {subUsers.length === 0 && <p className="text-xs text-fg-3 py-8 text-center">No scoped sub-users created yet.</p>}
             </div>
           </Card>
         </div>

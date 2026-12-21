@@ -205,8 +205,6 @@ export function registerCoreOpsRoutes(app, { requireAuth, loadState, saveState, 
     if (!job) return res.status(404).json({ error: 'Cron job not found' });
     const r = spawnSync('/bin/bash', ['-lc', job.command], { encoding: 'utf8', timeout: 30000 });
     job.lastRun = new Date().toISOString();
-    job.lastExitCode = r.status;
-    job.lastRunOk = r.status === 0;
     saveState(state);
     res.json({
       ok: r.status === 0,
@@ -603,4 +601,152 @@ export function registerCoreOpsRoutes(app, { requireAuth, loadState, saveState, 
     saveState(state);
     res.json({ ok: true });
   });
+
+  // ── 9. Safe Sub-Users & Scoped Tenants (v4.2) ──
+  function hashSubPassword(password) {
+    const salt = crypto.randomBytes(16).toString('hex');
+    const derived = crypto.scryptSync(String(password), salt, 64).toString('hex');
+    return `scrypt:${salt}:${derived}`;
+  }
+
+  function sanitizeSubUserOut(u) {
+    const { passwordHash, ...safe } = u;
+    return safe;
+  }
+
+  app.get('/api/subusers', requireAuth, (req, res) => {
+    if (req.user?.role === 'subuser') return res.status(403).json({ error: 'Admin access required' });
+    const state = loadState();
+    const list = Array.isArray(state.subUsers) ? state.subUsers.map(sanitizeSubUserOut) : [];
+    res.json({ subUsers: list });
+  });
+
+  app.post('/api/subusers', requireAuth, (req, res) => {
+    if (req.user?.role === 'subuser') return res.status(403).json({ error: 'Admin access required' });
+    const b = req.body || {};
+    const username = String(b.username || '').trim().toLowerCase().replace(/[^a-z0-9_-]/g, '').slice(0, 24);
+    const password = String(b.password || '').trim();
+    if (!username || username.length < 3 || ['root', 'admin', 'horeki', 'www-data'].includes(username)) {
+      return res.status(400).json({ error: 'Valid username required (3-24 lowercase letters/numbers, non-reserved)' });
+    }
+    if (password.length < 6) {
+      return res.status(400).json({ error: 'Password must be at least 6 characters' });
+    }
+    const state = loadState();
+    if (!Array.isArray(state.subUsers)) state.subUsers = [];
+    if (state.subUsers.some((u) => u.username === username)) {
+      return res.status(409).json({ error: 'Sub-user with this username already exists' });
+    }
+
+    const q = b.quotas || {};
+    const subUser = {
+      id: crypto.randomUUID(),
+      username,
+      displayName: String(b.displayName || username).trim().slice(0, 40),
+      email: String(b.email || `${username}@tenant.local`).trim().slice(0, 80),
+      passwordHash: hashSubPassword(password),
+      status: b.status === 'suspended' ? 'suspended' : 'active',
+      workspaceDir: `/var/www/tenants/${username}`,
+      scopedDomains: Array.isArray(b.scopedDomains) ? b.scopedDomains.map((d) => String(d).trim()).filter(Boolean).slice(0, 30) : [],
+      scopedDatabases: Array.isArray(b.scopedDatabases) ? b.scopedDatabases.map((d) => String(d).trim()).filter(Boolean).slice(0, 30) : [],
+      allowedModules: Array.isArray(b.allowedModules) && b.allowedModules.length
+        ? b.allowedModules.map(String).filter((m) => !['security', 'customize', 'settings'].includes(m))
+        : ['overview', 'domains', 'databases', 'files', 'ssl', 'backups'],
+      terminalPolicy: b.terminalPolicy === 'jailed' ? 'jailed' : 'disabled',
+      quotas: {
+        cpuPct: Math.max(5, Math.min(100, Number(q.cpuPct) || 25)),
+        ramMB: Math.max(128, Math.min(65536, Number(q.ramMB) || 512)),
+        diskMB: Math.max(256, Math.min(1048576, Number(q.diskMB) || 5120)),
+        maxSites: Math.max(1, Math.min(100, Number(q.maxSites) || 3)),
+        maxDbs: Math.max(0, Math.min(100, Number(q.maxDbs) || 3)),
+      },
+      panelTitle: String(b.panelTitle || `${username} Cloud`).trim().slice(0, 40),
+      accentColor: /^#[0-9a-fA-F]{6}$/.test(String(b.accentColor || '')) ? b.accentColor : '#8b5cf6',
+      linuxProvisioned: false,
+      createdAt: new Date().toISOString(),
+    };
+
+    state.subUsers.unshift(subUser);
+    saveState(state);
+    res.status(201).json({ ok: true, subUser: sanitizeSubUserOut(subUser) });
+  });
+
+  app.put('/api/subusers/:id', requireAuth, (req, res) => {
+    if (req.user?.role === 'subuser') return res.status(403).json({ error: 'Admin access required' });
+    const state = loadState();
+    const list = Array.isArray(state.subUsers) ? state.subUsers : [];
+    const idx = list.findIndex((u) => u.id === req.params.id);
+    if (idx === -1) return res.status(404).json({ error: 'Sub-user not found' });
+
+    const cur = list[idx];
+    const b = req.body || {};
+    const q = b.quotas || cur.quotas || {};
+    const updated = {
+      ...cur,
+      displayName: b.displayName !== undefined ? String(b.displayName).trim().slice(0, 40) : cur.displayName,
+      email: b.email !== undefined ? String(b.email).trim().slice(0, 80) : cur.email,
+      status: b.status === 'suspended' ? 'suspended' : b.status === 'active' ? 'active' : cur.status,
+      scopedDomains: Array.isArray(b.scopedDomains) ? b.scopedDomains.map((d) => String(d).trim()).filter(Boolean).slice(0, 30) : cur.scopedDomains,
+      scopedDatabases: Array.isArray(b.scopedDatabases) ? b.scopedDatabases.map((d) => String(d).trim()).filter(Boolean).slice(0, 30) : cur.scopedDatabases,
+      allowedModules: Array.isArray(b.allowedModules)
+        ? b.allowedModules.map(String).filter((m) => !['security', 'customize', 'settings'].includes(m))
+        : cur.allowedModules,
+      terminalPolicy: b.terminalPolicy === 'jailed' ? 'jailed' : b.terminalPolicy === 'disabled' ? 'disabled' : cur.terminalPolicy,
+      quotas: {
+        cpuPct: Math.max(5, Math.min(100, Number(q.cpuPct) || 25)),
+        ramMB: Math.max(128, Math.min(65536, Number(q.ramMB) || 512)),
+        diskMB: Math.max(256, Math.min(1048576, Number(q.diskMB) || 5120)),
+        maxSites: Math.max(1, Math.min(100, Number(q.maxSites) || 3)),
+        maxDbs: Math.max(0, Math.min(100, Number(q.maxDbs) || 3)),
+      },
+      panelTitle: b.panelTitle !== undefined ? String(b.panelTitle).trim().slice(0, 40) : cur.panelTitle,
+      accentColor: /^#[0-9a-fA-F]{6}$/.test(String(b.accentColor || '')) ? b.accentColor : cur.accentColor,
+    };
+    if (b.password && String(b.password).trim().length >= 6) {
+      updated.passwordHash = hashSubPassword(String(b.password).trim());
+    }
+    list[idx] = updated;
+    state.subUsers = list;
+    saveState(state);
+    res.json({ ok: true, subUser: sanitizeSubUserOut(updated) });
+  });
+
+  app.delete('/api/subusers/:id', requireAuth, (req, res) => {
+    if (req.user?.role === 'subuser') return res.status(403).json({ error: 'Admin access required' });
+    const state = loadState();
+    state.subUsers = (state.subUsers || []).filter((u) => u.id !== req.params.id);
+    saveState(state);
+    res.json({ ok: true });
+  });
+
+  app.post('/api/subusers/:id/provision', requireAuth, (req, res) => {
+    if (req.user?.role === 'subuser') return res.status(403).json({ error: 'Admin access required' });
+    const state = loadState();
+    const list = Array.isArray(state.subUsers) ? state.subUsers : [];
+    const idx = list.findIndex((u) => u.id === req.params.id);
+    if (idx === -1) return res.status(404).json({ error: 'Sub-user not found' });
+
+    const u = list[idx];
+    const linuxUser = `hk_${u.username}`;
+    const shell = u.terminalPolicy === 'jailed' ? '/bin/rbash' : '/usr/sbin/nologin';
+    try {
+      fs.mkdirSync(u.workspaceDir, { recursive: true, mode: 0o750 });
+      const check = spawnSync('id', ['-u', linuxUser], { encoding: 'utf8' });
+      if (check.status !== 0) {
+        spawnSync('useradd', ['-m', '-d', u.workspaceDir, '-s', shell, linuxUser], { timeout: 8000 });
+      } else {
+        spawnSync('usermod', ['-s', shell, linuxUser], { timeout: 8000 });
+      }
+      spawnSync('chown', ['-R', `${linuxUser}:${linuxUser}`, u.workspaceDir], { timeout: 8000 });
+      spawnSync('chmod', ['750', u.workspaceDir], { timeout: 5000 });
+      u.linuxProvisioned = true;
+      list[idx] = u;
+      state.subUsers = list;
+      saveState(state);
+      res.json({ ok: true, linuxUser, workspaceDir: u.workspaceDir, shell, subUser: sanitizeSubUserOut(u) });
+    } catch (err) {
+      res.status(500).json({ error: err.message || 'OS sandbox provisioning failed' });
+    }
+  });
+
 }

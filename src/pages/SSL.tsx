@@ -15,24 +15,12 @@ export function SSL() {
   const [selected, setSelected] = useState<string | null>(null);
   const [revoke, setRevoke] = useState<Cert | null>(null);
   const [renewing, setRenewing] = useState<string | null>(null);
-  const [audit, setAudit] = useState<{ running: boolean; host: string | null; result: { grade: string; score: number; protocol: string | null; cipher: string | null; daysLeft: number | null; authorized: boolean; latencyMs: number; parts: { label: string; score: number }[] } | null }>({ running: false, host: null, result: null });
-  const [acme, setAcme] = useState<{ client: string; certbot: boolean; openssl: boolean; renewHook: string } | null>(null);
-  const [auditDomain, setAuditDomain] = useState("");
+  const [audit, setAudit] = useState<{ running: boolean; result: { grade: string; score: number; parts: { label: string; score: number }[] } | null }>({ running: false, result: null });
   const [policy, setPolicy] = useState({ minTls: "1.2", ciphers: "modern", ocsp: true, redirect: true, preload: false, tickets: true });
 
   useEffect(() => {
     if (p.params.issue) setIssue({ open: true });
   }, [p.params]);
-
-  useEffect(() => {
-    apiFetch<{ client: string; certbot: boolean; openssl: boolean; renewHook: string }>("/api/ssl/acme")
-      .then(setAcme)
-      .catch(() => setAcme(null));
-  }, []);
-
-  useEffect(() => {
-    if (!auditDomain && p.domains.length) setAuditDomain(p.domains[0].name);
-  }, [p.domains, auditDomain]);
 
   const active = p.certs.filter((c) => c.status === "active").length;
   const expiring = p.certs.filter((c) => c.status === "active" && daysLeft(c) <= 15).length;
@@ -52,34 +40,8 @@ export function SSL() {
       setRenewing(null);
     }
   };
-  const runAudit = async () => {
-    const host = auditDomain || p.domains[0]?.name || p.certs[0]?.domain;
-    if (!host) {
-      p.toast("No domain to audit", "Add a domain or issue a certificate first", "warn");
-      return;
-    }
-    setAudit({ running: true, host, result: null });
-    try {
-      const r = await apiFetch<any>(`/api/ssl/audit?domain=${encodeURIComponent(host)}`);
-      setAudit({
-        running: false,
-        host,
-        result: {
-          grade: r.grade,
-          score: r.score,
-          protocol: r.protocol,
-          cipher: r.cipher,
-          daysLeft: r.daysLeft,
-          authorized: r.authorized,
-          latencyMs: r.latencyMs,
-          parts: r.parts || [],
-        },
-      });
-      p.toast(`TLS audit complete · grade ${r.grade}`, `${host} · ${r.protocol} · ${r.cipher || "unknown cipher"}`, r.score >= 75 ? "ok" : "warn");
-    } catch (e: any) {
-      setAudit({ running: false, host, result: null });
-      p.toast("TLS audit failed", e?.message || "Probe error", "bad");
-    }
+  const runAudit = () => {
+    p.toast("SSL audit not configured", "Live TLS probe backend is not configured yet", "info");
   };
 
   return (
@@ -209,44 +171,16 @@ export function SSL() {
             </Button>
 
             <div className="border-t border-line pt-4">
-              <div className="flex items-center justify-between gap-2">
-                <p className="text-sm font-medium text-fg">Live SSL audit</p>
-                <Button size="sm" icon={ScanSearch} loading={audit.running} onClick={runAudit}>
-                  {audit.running ? "Probing…" : "Run audit"}
+              <div className="flex items-center justify-between">
+                <p className="text-sm font-medium text-fg">SSL audit</p>
+                <Button size="sm" icon={ScanSearch} disabled onClick={runAudit}>
+                  Not Configured
                 </Button>
               </div>
-              <p className="mt-2 text-[11px] text-fg-3">Real TLS handshake against the host — protocol, cipher, chain trust and expiry.</p>
-              <Select
-                ariaLabel="Domain to audit"
-                className="mt-2"
-                h="sm"
-                value={auditDomain}
-                onChange={setAuditDomain}
-                options={(p.domains.length ? p.domains.map((d) => d.name) : p.certs.map((c) => c.domain)).map((d) => ({ value: d, label: d }))}
-              />
-              {audit.result && (
-                <div className="mt-3 rounded-xl border border-line bg-field px-3 py-2 space-y-2">
-                  <div className="flex items-center justify-between">
-                    <span className={`text-lg font-semibold ${audit.result.score >= 75 ? "text-ok" : audit.result.score >= 45 ? "text-warn" : "text-bad"}`}>{audit.result.grade}</span>
-                    <span className="text-[11px] text-fg-3 tabular">{audit.result.score}/100 · {audit.result.latencyMs} ms</span>
-                  </div>
-                  <KV k="Protocol" v={audit.result.protocol || "—"} mono />
-                  <KV k="Cipher" v={audit.result.cipher || "—"} mono />
-                  <KV k="Chain" v={audit.result.authorized ? "Trusted" : "Untrusted / self-signed"} />
-                  <KV k="Expiry" v={audit.result.daysLeft !== null ? `${audit.result.daysLeft} day(s)` : "—"} />
-                  {audit.result.parts.map((pt) => (
-                    <div key={pt.label} className="flex items-center justify-between gap-2 text-[11px]">
-                      <span className="text-fg-2 truncate">{pt.label}</span>
-                      <Progress value={(pt.score / 20) * 100} size="sm" tone={pt.score >= 18 ? "ok" : pt.score >= 12 ? "warn" : "bad"} className="w-16" />
-                    </div>
-                  ))}
-                </div>
-              )}
+              <p className="mt-2 text-[11px] text-fg-3">Live TLS grade & cipher audit is not configured on this node.</p>
             </div>
             <div className="rounded-xl border border-line bg-field px-3 py-1">
-              <KV k="ACME client" v={acme ? acme.client : "Detecting…"} />
-              <KV k="Certbot" v={acme ? (acme.certbot ? "installed" : "not installed") : "—"} />
-              <KV k="OpenSSL fallback" v={acme ? (acme.openssl ? "available" : "missing") : "—"} />
+              <KV k="ACME client" v="Not configured" />
               <KV k="Renew hook" v="systemctl reload nginx" mono />
             </div>
           </div>
@@ -386,7 +320,7 @@ function IssueModal({ open, onClose, presetDomainId, onIssued }: { open: boolean
             <KV k="Type" v="DV · 90 days" />
             <KV k="Key" v={keyType} />
             <KV k="Chain" v={keyType.startsWith("ECDSA") ? "E5 → ISRG Root X1" : "R12 → ISRG Root X1"} />
-            <KV k="Status" v="Ready to issue" />
+            <KV k="Status" v="Preview only" />
           </div>
         </div>
     </Modal>

@@ -132,10 +132,10 @@ export function Domains() {
                         trigger={<IconBtn icon={RefreshCw} label="More" className="rotate-90" />}
                         items={[
                           { label: "File manager", icon: FolderOpen, onClick: () => p.navigate("files", { path: d.root }) },
-                          { label: "Create backup now", icon: FileText, onClick: async () => { try { const r = await apiFetch<{ backup: { name: string } }>("/api/backups", { method: "POST", body: JSON.stringify({ type: "files", storage: "Local NVMe" }) }); await p.refreshBackups(); p.addActivity(`Backup ${r.backup?.name || "files"} created for ${d.name}`, "ok"); p.toast("Backup created", `${r.backup?.name || "snapshot"}.tar.gz written to the local backup directory`, "ok"); } catch (err: any) { p.toast("Backup failed", err?.message || "tar error", "bad"); } } },
+                          { label: "Create backup draft", icon: FileText, onClick: () => { p.addBackup({ name: `files-${d.name}-${new Date().toISOString().slice(0, 10)}`, type: "files", size: 0, storage: "Preview (Not Configured)" }); p.toast("Backup draft added", "Automated backup runner is not configured yet", "info"); } },
                           d.status === "suspended"
-                            ? { label: "Mark active", icon: Power, onClick: () => { apiFetch(`/api/domains/${d.id}`, { method: "PATCH", body: JSON.stringify({ status: "active" }) }).then(() => { p.updateDomain(d.id, { status: "active" }); p.addActivity(`${d.name} marked active`, "info"); p.toast(`${d.name} active`, "Status synced to server state", "ok"); }).catch((err: any) => p.toast("Update failed", err?.message, "bad")); } }
-                            : { label: "Mark suspended", icon: Power, onClick: () => { apiFetch(`/api/domains/${d.id}`, { method: "PATCH", body: JSON.stringify({ status: "suspended" }) }).then(() => { p.updateDomain(d.id, { status: "suspended" }); p.addActivity(`${d.name} suspended`, "warn"); p.toast(`${d.name} suspended`, "Status synced to server state", "warn"); }).catch((err: any) => p.toast("Update failed", err?.message, "bad")); } },
+                            ? { label: "Mark active (UI)", icon: Power, onClick: () => { p.updateDomain(d.id, { status: "active" }); p.addActivity(`${d.name} marked active in UI`, "info"); p.toast(`${d.name} marked active`, "UI preview state updated (Nginx config unchanged)", "info"); } }
+                            : { label: "Mark suspended (UI)", icon: Power, onClick: () => { p.updateDomain(d.id, { status: "suspended" }); p.addActivity(`${d.name} marked suspended in UI`, "warn"); p.toast(`${d.name} marked suspended`, "UI preview state only (Nginx vhost unchanged)", "warn"); } },
                           { label: "Delete domain", icon: Trash2, danger: true, onClick: () => setConfirmDel(d) },
                         ]}
                       />
@@ -386,26 +386,8 @@ function DomainDrawer({ domainId, onClose }: { domainId: string | null; onClose:
   const cert = p.certs.find((c) => c.domainId === d.id);
   const daysLeft = cert ? cert.validDays - cert.issuedDaysAgo : 0;
 
-  const issueOrRenew = async () => {
-    setBusy(true);
-    try {
-      const r = await apiFetch<{ cert: any; methodUsed: string; note?: string }>("/api/ssl/issue", {
-        method: "POST",
-        body: JSON.stringify({ domain: d.name, domainId: d.id, keyType: "ECDSA P-256", sans: [d.name], autoRenew: true }),
-      });
-      await p.refreshCerts();
-      p.updateDomain(d.id, { ssl: true });
-      p.addActivity(`Certificate for ${d.name} issued (${r.methodUsed})`, "ok");
-      p.toast(
-        `Certificate issued for ${d.name}`,
-        r.methodUsed === "certbot" ? "Let's Encrypt ACME v2 · auto-renew enabled" : r.note || "Local OpenSSL certificate generated",
-        "ok"
-      );
-    } catch (e: any) {
-      p.toast("Issuance failed", e?.message || "ACME error", "bad");
-    } finally {
-      setBusy(false);
-    }
+  const issueOrRenew = () => {
+    p.toast("ACME / Certbot not wired", `Automated SSL issuance for ${d.name} is not configured in /api/domains yet`, "info");
   };
 
   const updateDns = (dns: DnsRecord[]) => { p.updateDomain(d.id, { dns }); apiFetch(`/api/domains/${d.id}`, { method: "PATCH", body: JSON.stringify({ dns }) }).catch(() => {}); };

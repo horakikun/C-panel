@@ -3,7 +3,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn, execFileSync } from 'node:child_process';
 
-const PROJECTS_ROOT = process.env.HOREKI_PROJECTS_DIR || '/opt/horeki/projects';
+const PROJECTS_ROOT = '/opt/horeki/projects';
 const runningProcs = new Map(); // id -> { child, pid, startedAt, logs: string[], listeners: Set<res>, restarting: boolean }
 
 function safeSlug(name) {
@@ -51,11 +51,7 @@ function appendLog(rec, line) {
 }
 
 export function registerProjectRoutes(app, { requireAuth, requireStreamAuth, loadState, saveState }) {
-  try {
-    fs.mkdirSync(PROJECTS_ROOT, { recursive: true });
-  } catch {
-    /* non-root / restricted environment — project routes will report the missing directory */
-  }
+  fs.mkdirSync(PROJECTS_ROOT, { recursive: true });
 
   function getRuntimeRecord(id) {
     if (!runningProcs.has(id)) {

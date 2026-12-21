@@ -13,7 +13,6 @@ import { registerBackupRoutes } from './routes/backups.js';
 import { registerProjectRoutes } from './routes/projects.js';
 import { registerAnalyticsRoutes } from './routes/analytics.js';
 import { registerCoreOpsRoutes } from './routes/coreOps.js';
-import { registerAccountRoutes, ipAllowed, checkLoginSecondFactor, resolveApiToken } from './routes/account.js';
 
 
 const PORT = Number(process.env.HOREKI_API_PORT || 8091);
@@ -23,8 +22,8 @@ const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 const STREAM_TICKET_TTL_MS = 60 * 1000;
 const LOGIN_WINDOW_MS = 15 * 60 * 1000;
 const LOGIN_MAX_FAILS = 10;
-const APPROVED_FILE_ROOTS = ['/var/www', process.env.HOREKI_APPS_DIR || '/opt/horeki/apps'];
-const APPS_BASE_DIR = process.env.HOREKI_APPS_DIR || '/opt/horeki/apps';
+const APPROVED_FILE_ROOTS = ['/var/www', '/opt/horeki/apps'];
+const APPS_BASE_DIR = '/opt/horeki/apps';
 
 if (!fs.existsSync(DATA_DIR)) {
   fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
@@ -283,30 +282,14 @@ function requireAuth(req, res, next) {
   const token = getBearerToken(req);
   const state = loadState();
   const pruned = pruneExpiredSessions(state);
-
-  if (!ipAllowed(state, getClientIp(req))) {
+  if (!token || !state.sessions[token]) {
     if (pruned) saveState(state);
-    return res.status(403).json({ error: 'Client IP is not on the allow-list' });
+    return res.status(401).json({ error: 'Unauthorized' });
   }
-
-  if (token && state.sessions[token]) {
-    req.user = state.sessions[token];
-    req.authToken = token;
-    if (pruned) saveState(state);
-    return next();
-  }
-
-  // Long-lived API tokens (hki_…) are valid Bearer credentials too.
-  const apiTokenUser = resolveApiToken(state, token);
-  if (apiTokenUser) {
-    req.user = apiTokenUser;
-    req.authToken = null;
-    saveState(state); // persists lastUsed
-    return next();
-  }
-
   if (pruned) saveState(state);
-  return res.status(401).json({ error: 'Unauthorized' });
+  req.user = state.sessions[token];
+  req.authToken = token;
+  next();
 }
 
 function pruneStreamTickets() {
@@ -353,22 +336,14 @@ app.post('/api/auth/login', (req, res) => {
     return res.status(429).json({ error: 'Too many failed login attempts. Try again in 15 minutes.' });
   }
 
-  const { username, password, totp } = req.body || {};
+  const { username, password } = req.body || {};
   const state = loadState();
   pruneExpiredSessions(state);
-
-  if (!ipAllowed(state, ip)) {
-    return res.status(403).json({ error: 'This IP address is not on the login allow-list' });
-  }
 
   const userMatch = username === state.admin.username || username === state.admin.email;
   const pwCheck = verifyPassword(password, state.admin.passwordHash);
 
   if (userMatch && pwCheck.ok) {
-    const secondFactor = checkLoginSecondFactor(state, totp);
-    if (!secondFactor.ok) {
-      return res.status(401).json({ error: secondFactor.error, needsTotp: secondFactor.needsTotp || false });
-    }
     loginFailures.delete(ip);
     if (pwCheck.needsMigration) {
       state.admin.passwordHash = hashPasswordScrypt(String(password));
@@ -2572,7 +2547,6 @@ registerBackupRoutes(app, { requireAuth, loadState, saveState, DATA_DIR });
 registerProjectRoutes(app, { requireAuth, requireStreamAuth, loadState, saveState });
 registerAnalyticsRoutes(app, { requireAuth, loadState, saveState });
 registerCoreOpsRoutes(app, { requireAuth, loadState, saveState, resolveSafePath });
-registerAccountRoutes(app, { requireAuth, loadState, saveState, getClientIp });
 
 function recordBackendCrash(source, err) {
   try {

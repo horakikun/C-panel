@@ -2,8 +2,7 @@ import { useEffect, useState, type FormEvent } from "react";
 import { ArrowRight, AtSign, Check, Cpu, Fingerprint, Globe, HardDrive, Lock, MemoryStick, Moon, Network, Server, ShieldCheck, Sparkles, Sun, Zap } from "lucide-react";
 import { usePanel } from "../store";
 import { Badge, Button, Checkbox, Field, IconBtn, Input, Logo, Modal, PasswordInput } from "../components/ui";
-
-type PanelInfo = { hostname: string; os: string; arch: string; cpu: string; cores: number; ramGb: number; node: string; panel: string; twoFactor: boolean };
+import { Sparkline } from "../components/charts";
 
 const SPECS_LIST = [
   { icon: Cpu, label: "Engine", value: "Live Linux /proc & Nginx API" },
@@ -24,8 +23,6 @@ export function Login() {
   const [done, setDone] = useState(false);
   const [resetOpen, setResetOpen] = useState(false);
   const [apiOnline, setApiOnline] = useState(false);
-  const [totp, setTotp] = useState("");
-  const [panelInfo, setPanelInfo] = useState<PanelInfo | null>(null);
 
   useEffect(() => {
     fetch("/api/health")
@@ -34,12 +31,6 @@ export function Login() {
         if (d?.ok) setApiOnline(true);
       })
       .catch(() => setApiOnline(false));
-    fetch("/api/panel/info")
-      .then((r) => r.json())
-      .then((d) => {
-        if (d?.ok) setPanelInfo(d as PanelInfo);
-      })
-      .catch(() => {});
   }, []);
 
   const submit = async (e: FormEvent) => {
@@ -52,7 +43,7 @@ export function Login() {
 
     setLoading(true);
     try {
-      await p.login(username.trim(), password, remember, totp.trim() || undefined);
+      await p.login(username.trim(), password, remember);
       setDone(true);
     } catch (err: any) {
       setErrors({ auth: err?.message || "Invalid username or password" });
@@ -117,15 +108,16 @@ export function Login() {
             </div>
             <div className="mt-3 grid grid-cols-3 gap-4">
               {[
-                { label: "Host", v: panelInfo?.hostname || (apiOnline ? "connected" : "offline") },
-                { label: "System", v: panelInfo ? `${panelInfo.os.split(" ")[0]} · ${panelInfo.arch}` : "—" },
-                { label: "Resources", v: panelInfo ? `${panelInfo.cores} vCPU · ${panelInfo.ramGb} GB` : "—" },
+                { label: "Daemon", v: apiOnline ? "Online" : "Offline", data: [20, 22, 21, 23, 22, 24], color: "var(--accent)" },
+                { label: "Nginx", v: "Active", data: [40, 41, 40, 42, 41, 41], color: "var(--info)" },
+                { label: "Telemetry", v: "2s poll", data: [30, 35, 32, 38, 34, 36], color: "var(--ok)" },
               ].map((s) => (
                 <div key={s.label} className="min-w-0">
-                  <div className="flex items-baseline justify-between gap-2">
+                  <div className="flex items-baseline justify-between">
                     <span className="text-[11px] text-fg-3">{s.label}</span>
-                    <span className="text-sm font-semibold tabular text-fg truncate">{s.v}</span>
+                    <span className="text-sm font-semibold tabular text-fg">{s.v}</span>
                   </div>
+                  <Sparkline data={s.data} color={s.color} height={34} className="mt-1" />
                 </div>
               ))}
             </div>
@@ -166,11 +158,6 @@ export function Login() {
               >
                 <PasswordInput value={password} onChange={setPassword} placeholder="••••••••••" autoComplete="current-password" />
               </Field>
-              {panelInfo?.twoFactor && (
-                <Field label="Two-factor code" hint="Open your authenticator app for the 6-digit code.">
-                  <Input icon={Fingerprint} placeholder="123456" inputMode="numeric" maxLength={6} value={totp} onChange={(e) => setTotp(e.target.value.replace(/\D/g, ""))} autoComplete="one-time-code" />
-                </Field>
-              )}
               <div className="flex items-center justify-between pt-1">
                 <Checkbox checked={remember} onChange={setRemember} label="Keep me signed in" />
                 <span className="text-[11px] text-fg-3 inline-flex items-center gap-1">
@@ -208,7 +195,7 @@ export function Login() {
               <Server className="h-3 w-3" /> Horeki c-Panel
             </span>
             <span className="inline-flex items-center gap-1.5">
-              <Zap className="h-3 w-3" /> {panelInfo ? `Node ${panelInfo.node}` : "Node.js"} · Nginx
+              <Zap className="h-3 w-3" /> Node.js 22 · Nginx
             </span>
           </div>
         </section>

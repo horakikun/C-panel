@@ -202,21 +202,21 @@ export function buildReply(
 
   if (has("backup", "restore", "snapshot")) {
     return {
-      text: "Backup orchestration is live: **Backups** creates real compressed `.tar.gz` snapshots on disk (full / database / files), with download, one-click restore and a daily / weekly / monthly retention scheduler.",
+      text: "Backup orchestration is currently in **Preview / Not Configured** mode. Use the **Terminal** or server CLI for manual `tar` / `mysqldump` snapshots.",
       actions: act("Open Backups", () => p.navigate("backups")),
     };
   }
 
   if (has("mail", "email", "smtp", "imap")) {
     return {
-      text: "You have **" + p.emails.length + " mailbox record(s)** in `/api/mail`. Each mailbox can be provisioned onto the host (Dovecot Maildir + passwd-file, Postfix virtual aliases) from the Email Accounts screen.",
+      text: "You have **" + p.emails.length + " mailbox record(s)** saved via `/api/mail`. Note that Postfix/Dovecot mail daemon provisioning is currently **Not Configured**.",
       actions: act("Open Email Accounts", () => p.navigate("email")),
     };
   }
 
   if (has("cron", "schedule", "every", "timer")) {
     return {
-      text: "Cron jobs are managed live: entries are synced to `/etc/cron.d/horeki-jobs`, can be paused, executed manually with captured output, and removed from the **Cron Jobs** screen.",
+      text: "Cron job management is currently in **Preview / Not Configured** mode. Inspect or edit host crontabs directly in **Terminal**.",
       actions: act("Open Cron Jobs", () => p.navigate("cron")),
     };
   }
@@ -235,7 +235,7 @@ export function buildReply(
         "",
         "- Password hashing: salted `scrypt` with 24h session TTL and login rate limiting.",
         "- Change password & revoke active sessions in **Settings → Security**.",
-        "- TOTP two-factor authentication and an IP allow-list are enforced server-side — configure both in **Settings → Security**.",
+        "- 2FA and IP allow-list are marked **Coming Soon** (not yet enforced server-side).",
       ].join("\n"),
       actions: act("Open security settings", () => p.navigate("settings")),
     };
@@ -243,7 +243,7 @@ export function buildReply(
 
   if (/^(hi|hello|hey|salam|hola|assalam|aoa)\b/.test(s) || has("who are you", "what can you do", "help me", "capabilities")) {
     return {
-      text: "I'm **" + a.name + "** (" + providerOf(a.provider).name + " `" + a.model + "` · proxied via `/api/ai/chat`). I can summarize live panel state (" + describeAccess(cx) + ") and jump to tools.",
+      text: "I'm **" + a.name + "** (Local Preview Mode · " + providerOf(a.provider).name + " `" + a.model + "`). Outbound AI API proxying is not yet configured; I can still summarize live panel state (" + describeAccess(cx) + ") and jump to tools.",
       actions: [...act("Review SSL state", () => p.navigate("ssl")), ...act("Check performance", () => p.navigate("logs"))],
     };
   }

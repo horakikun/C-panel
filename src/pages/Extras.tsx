@@ -7,7 +7,7 @@ import { usePanel } from "../store";
 import { apiFetch, getToken } from "../utils/api";
 import { fmtMB, minutesAgo, randomPassword, relTime } from "../data/mock";
 import type { Backup, CronJob, EmailAccount } from "../types";
-import { Badge, Button, Card, CardHeader, ConfirmModal, CopyButton, Field, IconBtn, Input, KV, Modal, PageHeader, PasswordInput, Progress, RadioCard, Select, Stat, Td, Th, Toggle, StrengthMeter } from "../components/ui";
+import { Badge, Button, Card, CardHeader, ConfirmModal, Field, IconBtn, Input, KV, Modal, PageHeader, PasswordInput, Progress, RadioCard, Select, Stat, Td, Th, Toggle, StrengthMeter } from "../components/ui";
 
 /* ════════════════════════ Email ════════════════════════ */
 export function EmailPage() {
@@ -18,18 +18,8 @@ export function EmailPage() {
   const [pw, setPw] = useState("");
   const [quota, setQuota] = useState("2048");
   const [del, setDel] = useState<EmailAccount | null>(null);
-  const [prov, setProv] = useState<EmailAccount | null>(null);
-  const [provPw, setProvPw] = useState("");
-  const [provBusy, setProvBusy] = useState(false);
-  const [mta, setMta] = useState<{ postfix: string; dovecot: string; webmail: string; queue: number | null; provisioner: string; vmailReady: boolean } | null>(null);
   useEffect(() => setDomain(p.domains[0]?.name ?? "horeki.local"), [p.domains]);
-  useEffect(() => {
-    apiFetch<{ postfix: string; dovecot: string; webmail: string; queue: number | null; provisioner: string; vmailReady: boolean }>("/api/mail/status")
-      .then(setMta)
-      .catch(() => setMta(null));
-  }, [p.emails]);
   const used = p.emails.reduce((a, e) => a + e.used, 0);
-  const mtaLive = mta?.postfix === "running" || mta?.dovecot === "running";
 
   return (
     <div className="space-y-5">
@@ -50,7 +40,7 @@ export function EmailPage() {
         <Stat label="Mailboxes" value={p.emails.length} sub={`${p.emails.filter((e) => e.status === "suspended").length} suspended`} icon={Mail} tone="accent" className="anim-fade-up" />
         <Stat label="Storage tracked" value={fmtMB(used)} sub="across saved records" icon={HardDrive} tone="info" className="anim-fade-up" style={{ animationDelay: "60ms" }} />
         <Stat label="Forwarders" value={p.emails.reduce((a, e) => a + e.forwarders.length, 0)} sub="configured records" icon={RotateCcw} tone="ok" className="anim-fade-up" style={{ animationDelay: "120ms" }} />
-        <Stat label="Mail Queue" value={mta?.queue ?? "—"} sub={mta?.postfix === "running" ? "Postfix live queue" : mta ? `Postfix ${mta.postfix}` : "Postfix status unavailable"} icon={Upload} tone={mta?.queue ? "warn" : "neutral"} className="anim-fade-up" style={{ animationDelay: "180ms" }} />
+        <Stat label="Mail Queue" value="—" sub="Postfix not configured" icon={Upload} tone="neutral" className="anim-fade-up" style={{ animationDelay: "180ms" }} />
       </div>
       <div className="grid gap-4 xl:grid-cols-3">
         <Card className="xl:col-span-2 anim-fade-up">
@@ -73,9 +63,6 @@ export function EmailPage() {
                     <Td><Badge tone={e.status === "active" ? "ok" : "neutral"} dot={e.status === "active"}>{e.status}</Badge></Td>
                     <Td>
                       <div className="flex items-center justify-end gap-1">
-                        <Button size="sm" variant="ghost" icon={Server} onClick={() => { setProv(e); setProvPw(""); }} title="Provision on host">
-                          {e.provisioned ? "Re-provision" : "Provision"}
-                        </Button>
                         <Button size="sm" variant="ghost" icon={Power} onClick={() => { const next = e.status === "active" ? "suspended" : "active"; apiFetch(`/api/mail/${e.id}`, { method: "PATCH", body: JSON.stringify({ status: next }) }).then(() => { p.updateEmail(e.id, { status: next }); p.toast(`${e.address} ${next}`, "Saved to server state", "ok"); }).catch((err: any) => p.toast("Update failed", err.message, "bad")); }}>{e.status === "active" ? "Suspend" : "Activate"}</Button>
                         <IconBtn icon={Trash2} label="Delete" onClick={() => setDel(e)} />
                       </div>
@@ -92,17 +79,15 @@ export function EmailPage() {
           </div>
         </Card>
         <Card className="anim-fade-up" style={{ animationDelay: "80ms" }}>
-          <CardHeader title="Mail server" subtitle="Provisioning status" icon={Server} actions={<Badge tone={mtaLive ? "ok" : "warn"} dot={mtaLive}>{mtaLive ? "Live" : mta ? "Degraded" : "Checking…"}</Badge>} />
+          <CardHeader title="Mail server" subtitle="Provisioning status" icon={Server} actions={<Badge tone="warn">Not Configured</Badge>} />
           <div className="px-5 pb-5 space-y-3">
             <p className="text-xs text-fg-3 leading-relaxed">
-              Mailboxes are stored via <span className="font-mono text-fg-2">/api/mail</span> and provisioned onto the host through <span className="font-mono text-fg-2">/api/mail/provision/:id</span> (Dovecot passwd-file + Maildir, Postfix virtual aliases when those daemons are installed).
+              Mailbox entries created here are stored in Horeki state via <span className="font-mono text-fg-2">/api/mail</span>. Automated Postfix, Dovecot, Roundcube, and DKIM/SPF provisioning is not yet configured.
             </p>
             <div className="rounded-xl border border-line bg-field px-4 py-1">
               <KV k="Host" v={p.liveStats?.hostname || "—"} mono />
-              <KV k="SMTP (Postfix)" v={mta?.postfix ?? "checking…"} />
-              <KV k="IMAP (Dovecot)" v={mta?.dovecot ?? "checking…"} />
-              <KV k="Webmail" v={mta?.webmail ?? "checking…"} />
-              <KV k="Provisioner" v={mta?.provisioner ?? "—"} />
+              <KV k="SMTP / IMAP" v="Not configured" />
+              <KV k="Webmail" v="Not configured" />
             </div>
           </div>
         </Card>
@@ -111,8 +96,8 @@ export function EmailPage() {
       <Modal
         open={create}
         onClose={() => setCreate(false)}
-        title="Create mailbox"
-        description="Creates the mailbox record and provisions it on the host (Dovecot Maildir + passwd-file when available)."
+        title="Create mailbox record"
+        description="Saves a mailbox entry in /api/mail (MTA provisioning not configured)."
         icon={Mail}
         size="sm"
         footer={
@@ -145,52 +130,6 @@ export function EmailPage() {
             <StrengthMeter value={Math.min(4, pw.length >= 8 ? 1 : 0) + (pw.length >= 14 ? 1 : 0) + (/[A-Z]/.test(pw) && /[a-z]/.test(pw) ? 1 : 0) + (/[^A-Za-z0-9]/.test(pw) || /\d/.test(pw) ? 1 : 0)} />
           </Field>
           <Field label="Quota"><Select ariaLabel="Mailbox quota" value={quota} onChange={setQuota} options={[["512", "512 MB"], ["1024", "1 GB"], ["2048", "2 GB"], ["5120", "5 GB"], ["0", "Unlimited"]].map(([v, l]) => ({ value: v, label: l }))} /></Field>
-        </div>
-      </Modal>
-      <Modal
-        open={!!prov}
-        onClose={() => setProv(null)}
-        title={`Provision ${prov?.address ?? "mailbox"}`}
-        description="Writes the Maildir, Dovecot passwd-file entry and Postfix alias map on this host."
-        icon={Server}
-        size="sm"
-        footer={
-          <>
-            <Button variant="ghost" onClick={() => setProv(null)}>Cancel</Button>
-            <Button icon={Check} loading={provBusy} onClick={async () => {
-              if (!prov) return;
-              setProvBusy(true);
-              try {
-                const r = await apiFetch<{ passwordSet: boolean; provisioner: string; notes: string[] }>(`/api/mail/provision/${prov.id}`, {
-                  method: "POST",
-                  body: JSON.stringify(provPw ? { password: provPw } : {}),
-                });
-                p.updateEmail(prov.id, { provisioned: true, provisionedAt: new Date().toISOString() });
-                p.toast(
-                  "Mailbox provisioned",
-                  [`${r.provisioner} mode${r.passwordSet ? " · password set" : ""}`, ...(r.notes || []).slice(0, 2)].join(" · "),
-                  "ok"
-                );
-                setProv(null);
-                setProvPw("");
-              } catch (err: any) {
-                p.toast("Provisioning failed", err?.message || "See server logs", "bad");
-              } finally {
-                setProvBusy(false);
-              }
-            }}>Provision mailbox</Button>
-          </>
-        }
-      >
-        <div className="space-y-4">
-          <Field label="Password" hint="Set via doveadm SHA512-CRYPT when Dovecot is installed; leave empty to only create the Maildir.">
-            <PasswordInput value={provPw} onChange={setProvPw} autoComplete="new-password" placeholder="optional" />
-          </Field>
-          <div className="rounded-xl border border-line bg-field px-4 py-1">
-            <KV k="Address" v={prov?.address ?? "—"} mono />
-            <KV k="Maildir" v={`/var/vmail/${prov?.domain ?? ""}/${prov ? prov.address.split("@")[0] : ""}`} mono />
-            <KV k="Provisioner" v={mta?.provisioner ?? "—"} />
-          </div>
         </div>
       </Modal>
       <ConfirmModal open={!!del} onClose={() => setDel(null)} onConfirm={() => { if (del) { p.deleteEmail(del.id); p.toast(`${del.address} deleted`, undefined, "info"); } setDel(null); }} title={`Delete ${del?.address ?? "mailbox"}?`} description="Removes this mailbox record from the panel." />
@@ -411,7 +350,7 @@ export function CronPage() {
         subtitle="Schedule and execute real server cron jobs synced to /etc/cron.d/horeki-jobs."
         actions={
           <div className="flex items-center gap-2">
-            <Badge tone="ok" dot>Live · /etc/cron.d/horeki-jobs</Badge>
+            <Badge tone="warn">Preview / Not Configured</Badge>
             <Button icon={Plus} onClick={() => setCreate(true)}>Add cron job</Button>
           </div>
         }
@@ -419,7 +358,7 @@ export function CronPage() {
       <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
         <Stat label="Scheduled Jobs" value={p.crons.length} sub={`${p.crons.filter((c) => c.status === "active").length} active in UI`} icon={Clock} tone="accent" className="anim-fade-up" />
         <Stat label="Host Crontab" value="Synced" sub="/etc/cron.d/horeki-jobs" icon={Activity} tone="neutral" className="anim-fade-up" style={{ animationDelay: "60ms" }} />
-        <Stat label="Failed" value={p.crons.filter((c) => typeof c.lastExitCode === "number" && c.lastExitCode !== 0).length} sub="from tracked manual runs" icon={AlertTriangle} tone="neutral" className="anim-fade-up" style={{ animationDelay: "120ms" }} />
+        <Stat label="Failed" value="—" sub="No telemetry yet" icon={AlertTriangle} tone="neutral" className="anim-fade-up" style={{ animationDelay: "120ms" }} />
         <Stat label="Scheduler" value="Active" sub="Real bash execution" icon={RotateCcw} tone="warn" className="anim-fade-up" style={{ animationDelay: "180ms" }} />
       </div>
       <Card className="anim-fade-up">
@@ -680,116 +619,6 @@ export function SettingsPage() {
   const [pwBusy, setPwBusy] = useState(false);
   const [sessions, setSessions] = useState<SessionInfo[]>([]);
   const [revokingBusy, setRevokingBusy] = useState(false);
-  const [tfa, setTfa] = useState<{ enabled: boolean; pending: boolean } | null>(null);
-  const [tfaOpen, setTfaOpen] = useState(false);
-  const [tfaSecret, setTfaSecret] = useState<string | null>(null);
-  const [tfaCode, setTfaCode] = useState("");
-  const [tfaBusy, setTfaBusy] = useState(false);
-  const [allow, setAllow] = useState<{ enabled: boolean; entries: string[] } | null>(null);
-  const [newIp, setNewIp] = useState("");
-  const [allowBusy, setAllowBusy] = useState(false);
-  const [tokens, setTokens] = useState<{ id: string; name: string; prefix: string; createdAt: string; lastUsed: string | null; expiresAt: string | null }[]>([]);
-  const [tokenName, setTokenName] = useState("");
-  const [tokenOpen, setTokenOpen] = useState(false);
-  const [newToken, setNewToken] = useState<string | null>(null);
-  const [tokenBusy, setTokenBusy] = useState(false);
-
-  const loadSecurity = async () => {
-    try {
-      const [f, a, t] = await Promise.all([
-        apiFetch<{ enabled: boolean; pending: boolean }>("/api/security/2fa"),
-        apiFetch<{ enabled: boolean; entries: string[] }>("/api/security/ip-allowlist"),
-        apiFetch<{ tokens: { id: string; name: string; prefix: string; createdAt: string; lastUsed: string | null; expiresAt: string | null }[] }>("/api/security/tokens"),
-      ]);
-      setTfa(f);
-      setAllow({ enabled: a.enabled, entries: a.entries || [] });
-      setTokens(t.tokens || []);
-    } catch {
-      /* ignore */
-    }
-  };
-
-  const startTfaSetup = async () => {
-    setTfaBusy(true);
-    try {
-      const r = await apiFetch<{ secret: string }>("/api/security/2fa/setup", { method: "POST", body: JSON.stringify({}) });
-      setTfaSecret(r.secret);
-      setTfaCode("");
-      setTfaOpen(true);
-    } catch (e: any) {
-      p.toast("2FA setup failed", e?.message, "bad");
-    } finally {
-      setTfaBusy(false);
-    }
-  };
-
-  const enableTfa = async () => {
-    setTfaBusy(true);
-    try {
-      await apiFetch("/api/security/2fa/enable", { method: "POST", body: JSON.stringify({ code: tfaCode }) });
-      setTfa({ enabled: true, pending: false });
-      setTfaOpen(false);
-      setTfaCode("");
-      p.toast("Two-factor authentication enabled", "TOTP code will be required at the next sign-in", "ok");
-    } catch (e: any) {
-      p.toast("Could not enable 2FA", e?.message, "bad");
-    } finally {
-      setTfaBusy(false);
-    }
-  };
-
-  const disableTfa = async () => {
-    setTfaBusy(true);
-    try {
-      await apiFetch("/api/security/2fa/disable", { method: "POST", body: JSON.stringify({ code: tfaCode }) });
-      setTfa({ enabled: false, pending: false });
-      setTfaOpen(false);
-      setTfaCode("");
-      p.toast("Two-factor authentication disabled", undefined, "warn");
-    } catch (e: any) {
-      p.toast("Could not disable 2FA", e?.message, "bad");
-    } finally {
-      setTfaBusy(false);
-    }
-  };
-
-  const saveAllow = async (patch: { enabled: boolean; entries: string[] }) => {
-    setAllowBusy(true);
-    try {
-      const r = await apiFetch<{ enabled: boolean; entries: string[] }>("/api/security/ip-allowlist", { method: "PUT", body: JSON.stringify(patch) });
-      setAllow({ enabled: r.enabled, entries: r.entries || [] });
-      p.toast("IP allow-list saved", `${(r.entries || []).length} entr${(r.entries || []).length === 1 ? "y" : "ies"} · ${r.enabled ? "enforced on login & API" : "not enforced"}`, "ok");
-    } catch (e: any) {
-      p.toast("Save failed", e?.message, "bad");
-    } finally {
-      setAllowBusy(false);
-    }
-  };
-
-  const createToken = async () => {
-    if (!tokenName.trim()) return;
-    setTokenBusy(true);
-    try {
-      const r = await apiFetch<{ token: string }>("/api/security/tokens", { method: "POST", body: JSON.stringify({ name: tokenName.trim(), ttlDays: 90 }) });
-      setNewToken(r.token);
-      setTokenName("");
-      await loadSecurity();
-    } catch (e: any) {
-      p.toast("Token creation failed", e?.message, "bad");
-    } finally {
-      setTokenBusy(false);
-    }
-  };
-
-  const revokeToken = async (id: string) => {
-    try {
-      await apiFetch(`/api/security/tokens/${id}`, { method: "DELETE" });
-      setTokens((l) => l.filter((t) => t.id !== id));
-      p.toast("API token revoked", undefined, "info");
-    } catch (e: any) {
-      p.toast("Revoke failed", e?.message, "bad");
-    }
-  };
 
   const loadSessions = async () => {
     try {
@@ -801,10 +630,7 @@ export function SettingsPage() {
   };
 
   useEffect(() => {
-    if (tab === "security" || tab === "api") {
-      loadSessions();
-      loadSecurity();
-    }
+    if (tab === "security") loadSessions();
   }, [tab]);
 
   const pwOk = pw.next.length >= 8 && pw.next === pw.again && pw.cur.length > 0;
@@ -904,63 +730,22 @@ export function SettingsPage() {
                   <div>
                     <div className="flex items-center gap-2">
                       <p className="text-sm text-fg">Two-factor authentication</p>
-                      <Badge tone={tfa?.enabled ? "ok" : "neutral"} dot={tfa?.enabled}>{tfa ? (tfa.enabled ? "Enabled" : "Disabled") : "…"}</Badge>
+                      <Badge tone="neutral">Coming Soon</Badge>
                     </div>
-                    <p className="text-xs text-fg-3 mt-0.5">Time-based OTP (RFC 6238) verified server-side at every sign-in.</p>
+                    <p className="text-xs text-fg-3 mt-0.5">Server-side TOTP verification is not yet implemented.</p>
                   </div>
-                  {tfa?.enabled ? (
-                    <Button size="sm" variant="outline" loading={tfaBusy} onClick={() => { setTfaSecret(null); setTfaCode(""); setTfaOpen(true); }}>
-                      Disable
-                    </Button>
-                  ) : (
-                    <Button size="sm" variant="outline" loading={tfaBusy} onClick={startTfaSetup}>
-                      Set up 2FA
-                    </Button>
-                  )}
+                  <Toggle checked={false} disabled onChange={() => {}} />
                 </div>
 
-                <div className="px-4 py-3 flex items-start justify-between gap-4">
-                  <div className="flex-1">
+                <div className="px-4 py-3 flex items-center justify-between gap-4">
+                  <div>
                     <div className="flex items-center gap-2">
                       <p className="text-sm text-fg">IP allow-list</p>
-                      <Badge tone={allow?.enabled && allow.entries.length ? "ok" : "neutral"}>{allow?.enabled && allow.entries.length ? "Enforced" : "Off"}</Badge>
+                      <Badge tone="neutral">Coming Soon</Badge>
                     </div>
-                    <p className="text-xs text-fg-3 mt-0.5">When enabled with at least one entry, login and API requests are only accepted from these IPs / CIDR ranges.</p>
-                    <div className="mt-2 flex flex-wrap items-center gap-2">
-                      {(allow?.entries || []).map((ip) => (
-                        <span key={ip} className="inline-flex items-center gap-1 rounded-lg border border-line bg-field px-2 py-1 text-[11px] font-mono text-fg-2">
-                          {ip}
-                          <button
-                            type="button"
-                            className="text-fg-3 hover:text-bad"
-                            onClick={() => allow && saveAllow({ enabled: allow.enabled, entries: allow.entries.filter((x) => x !== ip) })}
-                          >
-                            ×
-                          </button>
-                        </span>
-                      ))}
-                      <div className="flex items-center gap-1.5">
-                        <Input value={newIp} onChange={(e) => setNewIp(e.target.value)} placeholder="203.0.113.7 or 10.0.0.0/24" className="h-8 w-52 text-xs" />
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          disabled={!newIp.trim() || allowBusy}
-                          onClick={() => {
-                            const v = newIp.trim();
-                            if (!v || !allow) return;
-                            if (allow.entries.includes(v)) return;
-                            saveAllow({ enabled: allow.enabled || allow.entries.length === 0, entries: [...allow.entries, v] });
-                            setNewIp("");
-                          }}
-                        >
-                          Add
-                        </Button>
-                      </div>
-                    </div>
+                    <p className="text-xs text-fg-3 mt-0.5">Server-side login IP filtering is not yet enforced.</p>
                   </div>
-                  <Button size="sm" variant="outline" loading={allowBusy} disabled={!allow} onClick={() => allow && saveAllow({ enabled: !allow.enabled, entries: allow.entries })}>
-                    {allow?.enabled ? "Disable" : "Enable"}
-                  </Button>
+                  <Button size="sm" variant="outline" disabled>Configure</Button>
                 </div>
 
                 <div className="px-4 py-3 flex items-center justify-between gap-4">
@@ -1021,87 +806,17 @@ export function SettingsPage() {
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2">
                   <h2 className="text-base font-semibold text-fg">API tokens</h2>
-                  <Badge tone="ok" dot>Live</Badge>
+                  <Badge tone="neutral">Coming Soon</Badge>
                 </div>
-                <Button size="sm" icon={Plus} onClick={() => { setNewToken(null); setTokenOpen(true); }}>Generate token</Button>
+                <Button size="sm" icon={Plus} disabled>Generate token</Button>
               </div>
               <p className="text-xs text-fg-3">
-                Long-lived Bearer tokens (<span className="font-mono text-fg-2">hki_…</span>) are stored server-side as SHA-256 hashes and work on every authenticated <span className="font-mono text-fg-2">/api/*</span> route.
+                Scoped long-lived API keys are not yet implemented server-side. Use session tokens from <span className="font-mono text-fg-2">POST /api/auth/login</span> for CLI automation.
               </p>
-              <div className="rounded-xl border border-line bg-field divide-y divide-line">
-                {tokens.length === 0 && <p className="px-4 py-4 text-xs text-fg-3">No API tokens yet.</p>}
-                {tokens.map((t) => (
-                  <div key={t.id} className="px-4 py-3 flex items-center justify-between gap-3">
-                    <div className="min-w-0">
-                      <p className="text-sm text-fg truncate">{t.name}</p>
-                      <p className="text-[11px] text-fg-3 font-mono truncate">
-                        {t.prefix}… · created {relTime(t.createdAt)}{t.lastUsed ? ` · last used ${relTime(t.lastUsed)}` : " · never used"}{t.expiresAt ? ` · expires ${relTime(t.expiresAt)}` : ""}
-                      </p>
-                    </div>
-                    <Button size="sm" variant="ghost" icon={Trash2} onClick={() => revokeToken(t.id)}>Revoke</Button>
-                  </div>
-                ))}
-              </div>
             </div>
           )}
         </Card>
       </div>
-
-      <Modal
-        open={tfaOpen}
-        onClose={() => setTfaOpen(false)}
-        title={tfaSecret ? "Set up two-factor authentication" : "Disable two-factor authentication"}
-        description={tfaSecret ? "Scan the secret with your authenticator app, then confirm with a live code." : "Enter a current TOTP code to confirm disabling 2FA."}
-        icon={Smartphone}
-        size="sm"
-        footer={
-          <>
-            <Button variant="ghost" onClick={() => setTfaOpen(false)}>Cancel</Button>
-            <Button icon={Check} loading={tfaBusy} disabled={tfaCode.trim().length !== 6} onClick={tfaSecret ? enableTfa : disableTfa}>
-              {tfaSecret ? "Enable 2FA" : "Disable 2FA"}
-            </Button>
-          </>
-        }
-      >
-        <div className="space-y-4">
-          {tfaSecret && (
-            <div className="rounded-xl border border-line bg-field px-4 py-3">
-              <KV k="Algorithm" v="TOTP · SHA1 · 6 digits · 30 s" />
-              <KV k="Secret" v={tfaSecret} mono />
-              <p className="text-[11px] text-fg-3 mt-2">Can't scan? Add the secret manually in Google Authenticator, Aegis or 1Password.</p>
-            </div>
-          )}
-          <Field label="6-digit code" error={tfaCode.trim().length && tfaCode.trim().length !== 6 ? "Enter all 6 digits" : undefined}>
-            <Input value={tfaCode} onChange={(e) => setTfaCode(e.target.value.replace(/\D/g, "").slice(0, 6))} placeholder="123456" inputMode="numeric" autoComplete="one-time-code" className="font-mono tracking-[0.4em]" />
-          </Field>
-        </div>
-      </Modal>
-
-      <Modal
-        open={tokenOpen}
-        onClose={() => setTokenOpen(false)}
-        title={newToken ? "Copy your API token" : "Generate API token"}
-        description={newToken ? "This token is shown only once — store it somewhere safe." : "The token will have full API access for 90 days."}
-        icon={KeyRound}
-        size="sm"
-        footer={<Button onClick={() => { setTokenOpen(false); setNewToken(null); }}>{newToken ? "Done" : "Close"}</Button>}
-      >
-        {newToken ? (
-          <div className="space-y-3">
-            <code className="block rounded-xl border border-line bg-[#0b0f17] px-3 py-2.5 text-[12px] font-mono text-[#d7deeb] break-all">{newToken}</code>
-            <CopyButton text={newToken} />
-          </div>
-        ) : (
-          <Field label="Token name">
-            <Input value={tokenName} onChange={(e) => setTokenName(e.target.value)} placeholder="ci-deploy, monitoring, …" autoFocus />
-          </Field>
-        )}
-        {!newToken && (
-          <Button className="mt-4 w-full" icon={Check} loading={tokenBusy} disabled={!tokenName.trim()} onClick={createToken}>
-            Generate token
-          </Button>
-        )}
-      </Modal>
     </div>
   );
 }

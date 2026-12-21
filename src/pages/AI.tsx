@@ -179,9 +179,9 @@ export function AIPage() {
               <CardHeader title="Configuration model" subtitle="Current status of assistant integration" icon={ShieldCheck} />
               <div className="px-5 pb-5 grid gap-3 sm:grid-cols-3">
                 {[
-                  { i: Server, t: "Server-side vault", d: "Assistant profiles and provider keys are stored in server state via /api/ai/assistants and always returned masked — the full key never reaches the browser again." },
-                  { i: Eye, t: "Context scopes", d: "Choose which panel sections (metrics, domains, databases, actions) an assistant may inspect in its system context." },
-                  { i: Activity, t: "Proxied requests", d: "Chat completions run through /api/ai/chat on the server, which injects live telemetry context before calling your configured provider." },
+                  { i: Server, t: "Local preview only", d: "Assistant profiles currently live in browser memory. Server-side key encryption and proxy are not configured yet." },
+                  { i: Eye, t: "Context scopes", d: "Configure which panel sections an assistant can inspect once the server-side proxy is enabled." },
+                  { i: Activity, t: "No telemetry sent", d: "Prompts stay inside the browser session until an outbound provider integration is configured." },
                 ].map((x) => (
                   <div key={x.t} className="rounded-xl border border-line bg-field p-3">
                     <x.i className="h-4 w-4 text-accent" />
@@ -365,7 +365,7 @@ function AttachWizard({ open, provider: preset, edit, onClose }: { open: boolean
               </Field>
             </div>
             {prov.needsKey ? (
-              <Field label="API key" hint="Stored server-side with the assistant profile (file mode 0600) and masked on read — only a short suffix is ever displayed." error={apiKey && !keyOk ? "Key looks too short" : undefined}>
+              <Field label="API key" hint="Preview only — server-side encrypted storage is not yet configured. Only masked suffix is kept in UI state." error={apiKey && !keyOk ? "Key looks too short" : undefined}>
                 <PasswordInput value={apiKey} onChange={setApiKey} placeholder={prov.keyPlaceholder} autoComplete="off" />
               </Field>
             ) : (

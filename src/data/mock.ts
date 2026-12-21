@@ -1,6 +1,18 @@
-import type { DnsRecord, Provider, User } from "../types";
+import type {
+  Activity,
+  Backup,
+  Cert,
+  CronJob,
+  Database,
+  DnsRecord,
+  Domain,
+  EmailAccount,
+  Notification,
+  Provider,
+  User,
+} from "../types";
 
-/* ───────────────────── helpers ───────────────────── */
+/* ───────────── helpers ───────────── */
 export const uid = () => Math.random().toString(36).slice(2, 10);
 export const nowIso = () => new Date().toISOString();
 export const daysAgo = (n: number) => new Date(Date.now() - n * 86400000).toISOString();
@@ -56,27 +68,162 @@ export function passwordStrength(pw: string) {
   return Math.min(4, s);
 }
 
-/* ───────────────────── account defaults ───────────────────── */
+/* ───────────── server ───────────── */
+export const SPECS = {
+  hostname: "horeki-01",
+  location: "Mumbai · IN-West-2",
+  virtualization: "KVM",
+  os: "Ubuntu 24.04.1 LTS",
+  kernel: "6.8.0-45-generic",
+  cpu: "AMD EPYC 7B13 · 3.5 GHz",
+  cores: 8,
+  threads: 16,
+  ram: 32,
+  ramType: "DDR4 ECC",
+  swap: 4,
+  disk: 1000,
+  diskModel: "2 × 1 TB NVMe · RAID 1",
+  uplink: "10 Gbps",
+  ipv4: "45.13.209.18",
+  ipv6: "2a0e:b107:1c0::18",
+  nameservers: "ns1 / ns2.horeki.host",
+  uptimeDays: 42,
+  panel: "v3.2.0",
+  web: "Nginx 1.26.2",
+  php: "PHP-FPM 8.3.14",
+  db: "MySQL 8.0.39",
+  cache: "Redis 7.4.1",
+  node: "Node 20.18 LTS",
+  docker: "Docker 27.1.1",
+  firewall: "ufw + Fail2ban",
+  backup: "Daily · S3 off-site",
+};
+
 export const user: User = {
   username: "admin",
   name: "Administrator",
   role: "System Administrator",
-  plan: "Self-Hosted Node",
-  email: "admin@localhost",
+  plan: "Pro Cloud",
+  email: "admin@horeki.host",
 };
 
-/* Starter DNS template shown when adding a domain.
-   A records are filled with the live server IP by the store; edit at your registrar. */
-export function defaultDns(domain: string, ip = "127.0.0.1"): DnsRecord[] {
+export function defaultDns(domain: string): DnsRecord[] {
   return [
-    { id: uid(), type: "A", host: "@", value: ip, ttl: 3600 },
-    { id: uid(), type: "A", host: "www", value: ip, ttl: 3600 },
+    { id: uid(), type: "A", host: "@", value: SPECS.ipv4, ttl: 3600 },
+    { id: uid(), type: "A", host: "www", value: SPECS.ipv4, ttl: 3600 },
+    { id: uid(), type: "AAAA", host: "@", value: SPECS.ipv6, ttl: 3600 },
     { id: uid(), type: "MX", host: "@", value: `mail.${domain}`, ttl: 3600, priority: 0 },
-    { id: uid(), type: "TXT", host: "@", value: "v=spf1 mx a ~all", ttl: 3600 },
+    { id: uid(), type: "TXT", host: "@", value: "v=spf1 include:_spf.horeki.host ~all", ttl: 3600 },
   ];
 }
 
-/* ───────────────────── AI providers ───────────────────── */
+/* ───────────── domains & certs ───────────── */
+export const initialDomains = (): Domain[] => [
+  { id: "d1", name: "noorbazaar.com", root: "/home/admin/domains/noorbazaar.com/public_html", php: "8.2", server: "Nginx", app: "WordPress 6.7 · WooCommerce", status: "active", ssl: true, forceHttps: true, hsts: true, disk: 1240, bandwidth: 86.2, createdAt: daysAgo(150), backup: true, dns: defaultDns("noorbazaar.com") },
+  { id: "d2", name: "api.noorbazaar.com", root: "/home/admin/domains/api.noorbazaar.com/app", php: "None", server: "Nginx", app: "Node.js 20 · PM2 · :3000", status: "active", ssl: true, forceHttps: true, hsts: false, disk: 96, bandwidth: 41.7, createdAt: daysAgo(120), backup: true, dns: defaultDns("api.noorbazaar.com") },
+  { id: "d3", name: "horeki.dev", root: "/home/admin/domains/horeki.dev/public_html", php: "8.3", server: "Nginx", app: "Static site · Astro", status: "active", ssl: true, forceHttps: true, hsts: true, disk: 184, bandwidth: 12.4, createdAt: daysAgo(210), backup: true, dns: defaultDns("horeki.dev") },
+  { id: "d4", name: "umrani.pk", root: "/home/admin/domains/umrani.pk/public_html", php: "8.1", server: "Apache", app: "WordPress 6.7", status: "active", ssl: true, forceHttps: true, hsts: false, disk: 640, bandwidth: 23.9, createdAt: daysAgo(400), backup: true, dns: defaultDns("umrani.pk") },
+  { id: "d5", name: "staging.noorbazaar.com", root: "/home/admin/domains/staging.noorbazaar.com/public_html", php: "8.3", server: "Nginx", app: "Laravel 11", status: "suspended", ssl: false, forceHttps: false, hsts: false, disk: 310, bandwidth: 1.2, createdAt: daysAgo(30), backup: false, dns: defaultDns("staging.noorbazaar.com") },
+  { id: "d6", name: "old.umrani.pk", root: "/home/admin/domains/old.umrani.pk/public_html", php: "7.4", server: "Apache", app: "Legacy PHP 7.4", status: "active", ssl: true, forceHttps: false, hsts: false, disk: 58, bandwidth: 0.3, createdAt: daysAgo(900), backup: false, dns: defaultDns("old.umrani.pk") },
+];
+
+export const initialCerts = (): Cert[] => [
+  { id: "c1", domainId: "d1", domain: "noorbazaar.com", issuer: "Let's Encrypt R12", keyType: "ECDSA P-256", issuedDaysAgo: 20, validDays: 90, autoRenew: true, status: "active", serial: "04:a7:f1:9c:22:0e:b3:8d", sans: ["noorbazaar.com", "www.noorbazaar.com"], protocols: ["TLS 1.2", "TLS 1.3"], grade: "A+" },
+  { id: "c2", domainId: "d2", domain: "api.noorbazaar.com", issuer: "Let's Encrypt E5", keyType: "ECDSA P-256", issuedDaysAgo: 44, validDays: 90, autoRenew: true, status: "active", serial: "08:1d:44:aa:02:cf:77:b1", sans: ["api.noorbazaar.com"], protocols: ["TLS 1.2", "TLS 1.3"], grade: "A+" },
+  { id: "c3", domainId: "d3", domain: "horeki.dev", issuer: "Let's Encrypt R12", keyType: "RSA 2048", issuedDaysAgo: 71, validDays: 90, autoRenew: true, status: "active", serial: "0b:9e:3a:11:8f:05:d2:64", sans: ["horeki.dev", "www.horeki.dev"], protocols: ["TLS 1.2", "TLS 1.3"], grade: "A" },
+  { id: "c4", domainId: "d4", domain: "umrani.pk", issuer: "Let's Encrypt R12", keyType: "ECDSA P-256", issuedDaysAgo: 81, validDays: 90, autoRenew: true, status: "active", serial: "0f:c2:78:19:bd:40:e6:aa", sans: ["umrani.pk", "www.umrani.pk"], protocols: ["TLS 1.2", "TLS 1.3"], grade: "A" },
+  { id: "c5", domainId: "d6", domain: "old.umrani.pk", issuer: "Let's Encrypt R3", keyType: "RSA 2048", issuedDaysAgo: 92, validDays: 90, autoRenew: false, status: "expired", serial: "01:2b:5c:de:f0:91:3a:77", sans: ["old.umrani.pk"], protocols: ["TLS 1.2"], grade: "F" },
+];
+
+/* ───────────── databases ───────────── */
+export const initialDbs = (): Database[] => [
+  {
+    id: "db1", name: "horeki_wp", kind: "MySQL 8.0", size: 1126, charset: "utf8mb4_unicode_ci", status: "running", hosts: ["localhost"], createdAt: daysAgo(150),
+    users: [{ name: "horeki_wp", privileges: ["ALL PRIVILEGES"] }],
+    tables: [
+      { name: "wp_posts", rows: 2340, size: 184, collation: "utf8mb4_unicode_ci" },
+      { name: "wp_postmeta", rows: 18400, size: 420, collation: "utf8mb4_unicode_ci" },
+      { name: "wp_options", rows: 612, size: 24, collation: "utf8mb4_unicode_ci" },
+      { name: "wp_users", rows: 48, size: 1, collation: "utf8mb4_unicode_ci" },
+      { name: "wp_wc_orders", rows: 1320, size: 86, collation: "utf8mb4_unicode_ci" },
+      { name: "wp_transients", rows: 88, size: 7, collation: "utf8mb4_unicode_ci" },
+    ],
+  },
+  {
+    id: "db2", name: "noorbazaar_api", kind: "PostgreSQL 16", size: 224, charset: "UTF8", status: "running", hosts: ["localhost", "127.0.0.1", "%"], createdAt: daysAgo(120),
+    users: [{ name: "api_user", privileges: ["SELECT", "INSERT", "UPDATE", "DELETE"] }],
+    tables: [
+      { name: "products", rows: 842, size: 38, collation: "en_US.UTF-8" },
+      { name: "orders", rows: 5120, size: 96, collation: "en_US.UTF-8" },
+      { name: "customers", rows: 1890, size: 42, collation: "en_US.UTF-8" },
+      { name: "sessions", rows: 310, size: 9, collation: "en_US.UTF-8" },
+      { name: "schema_migrations", rows: 58, size: 1, collation: "en_US.UTF-8" },
+    ],
+  },
+  {
+    id: "db3", name: "umrani_blog", kind: "MariaDB 10.11", size: 312, charset: "utf8mb4_general_ci", status: "running", hosts: ["localhost"], createdAt: daysAgo(400),
+    users: [{ name: "umrani_user", privileges: ["SELECT", "INSERT", "UPDATE", "DELETE", "CREATE", "ALTER", "INDEX", "DROP"] }],
+    tables: [
+      { name: "wp_posts", rows: 310, size: 42, collation: "utf8mb4_general_ci" },
+      { name: "wp_postmeta", rows: 2200, size: 120, collation: "utf8mb4_general_ci" },
+      { name: "wp_comments", rows: 1840, size: 38, collation: "utf8mb4_general_ci" },
+      { name: "wp_options", rows: 290, size: 12, collation: "utf8mb4_general_ci" },
+    ],
+  },
+  {
+    id: "db4", name: "horeki_analytics", kind: "MySQL 8.0", size: 2480, charset: "utf8mb4_unicode_ci", status: "stopped", hosts: ["localhost"], createdAt: daysAgo(60),
+    users: [{ name: "analytics_ro", privileges: ["SELECT"] }],
+    tables: [
+      { name: "events_daily", rows: 184000, size: 1240, collation: "utf8mb4_unicode_ci" },
+      { name: "pageviews", rows: 92000, size: 680, collation: "utf8mb4_unicode_ci" },
+      { name: "visitors", rows: 31000, size: 560, collation: "utf8mb4_unicode_ci" },
+    ],
+  },
+];
+
+/* ───────────── mail / cron / backups ───────────── */
+export const initialEmails = (): EmailAccount[] => [
+  { id: "e1", address: "hello@noorbazaar.com", domain: "noorbazaar.com", quota: 2048, used: 412, forwarders: ["admin@horeki.host"], status: "active" },
+  { id: "e2", address: "support@noorbazaar.com", domain: "noorbazaar.com", quota: 4096, used: 1830, forwarders: [], status: "active" },
+  { id: "e3", address: "admin@horeki.host", domain: "horeki.host", quota: 0, used: 236, forwarders: [], status: "active" },
+  { id: "e4", address: "noreply@umrani.pk", domain: "umrani.pk", quota: 1024, used: 18, forwarders: [], status: "suspended" },
+];
+
+export const initialCrons = (): CronJob[] => [
+  { id: "j1", expr: "*/5 * * * *", schedule: "Every 5 minutes", command: "/usr/bin/php /home/admin/domains/staging.noorbazaar.com/artisan schedule:run", lastRun: minutesAgo(3), nextRun: minutesAgo(-2), status: "active", notify: false },
+  { id: "j2", expr: "0 3 * * *", schedule: "Daily at 03:00", command: "/usr/local/bin/horeki backup --all --push s3://horeki-backups", lastRun: hoursAgo(9), nextRun: daysAhead(1), status: "active", notify: true },
+  { id: "j3", expr: "*/15 * * * *", schedule: "Every 15 minutes", command: "certbot renew --quiet --deploy-hook \"systemctl reload nginx\"", lastRun: minutesAgo(11), nextRun: minutesAgo(-4), status: "active", notify: false },
+  { id: "j4", expr: "0 0 * * 0", schedule: "Weekly (Sunday 00:00)", command: "mysqlcheck -u root --optimize --all-databases", lastRun: daysAgo(3), nextRun: daysAhead(4), status: "active", notify: true },
+  { id: "j5", expr: "30 2 1 * *", schedule: "1st of month 02:30", command: "/home/admin/scripts/cleanup-logs.sh", lastRun: daysAgo(31), nextRun: daysAhead(30), status: "paused", notify: false },
+];
+
+export const initialBackups = (): Backup[] => [
+  { id: "b1", name: "full-2026-03-01-0300", type: "full", size: 4300, createdAt: hoursAgo(9), status: "completed", storage: "S3 · ap-south-1" },
+  { id: "b2", name: "db-horeki_wp-2026-03-01", type: "database", size: 1126, createdAt: hoursAgo(9), status: "completed", storage: "S3 · ap-south-1" },
+  { id: "b3", name: "files-noorbazaar.com-2026-02-28", type: "files", size: 1240, createdAt: daysAgo(1), status: "completed", storage: "Local NVMe" },
+  { id: "b4", name: "full-2026-02-28-0300", type: "full", size: 4180, createdAt: daysAgo(2), status: "completed", storage: "S3 · ap-south-1" },
+  { id: "b5", name: "db-noorbazaar_api-2026-02-26", type: "database", size: 224, createdAt: daysAgo(4), status: "failed", storage: "S3 · ap-south-1" },
+];
+
+export const initialActivity = (): Activity[] => [
+  { id: uid(), time: minutesAgo(4), text: "SSL certificate for api.noorbazaar.com renewed automatically", tone: "ok" },
+  { id: uid(), time: minutesAgo(38), text: "Backup full-2026-03-01-0300 completed (4.2 GB → S3)", tone: "info" },
+  { id: uid(), time: hoursAgo(2), text: "Certificate for umrani.pk expires in 9 days", tone: "warn" },
+  { id: uid(), time: hoursAgo(5), text: "Failed login attempt for user 'root' from 185.220.101.4", tone: "bad" },
+  { id: uid(), time: hoursAgo(9), text: "staging.noorbazaar.com suspended by admin", tone: "warn" },
+  { id: uid(), time: hoursAgo(20), text: "Database horeki_analytics stopped by admin", tone: "info" },
+  { id: uid(), time: daysAgo(1), text: "PHP 8.3.14 installed and set as default", tone: "ok" },
+  { id: uid(), time: daysAgo(2), text: "New mailbox support@noorbazaar.com created", tone: "ok" },
+];
+
+export const initialNotifications = (): Notification[] => [
+  { id: "n1", title: "Certificate expiring soon", desc: "umrani.pk · 9 days left · auto-renew is on", time: hoursAgo(2), tone: "warn", read: false },
+  { id: "n2", title: "Certificate expired", desc: "old.umrani.pk · visitors see a security warning", time: hoursAgo(6), tone: "bad", read: false },
+  { id: "n3", title: "Backup completed", desc: "full-2026-03-01-0300 · 4.2 GB pushed to S3", time: hoursAgo(9), tone: "ok", read: true },
+  { id: "n4", title: "Blocked 42 login attempts", desc: "Fail2ban banned 185.220.101.4 for 24h", time: hoursAgo(5), tone: "info", read: true },
+];
+
+/* ───────────── AI providers ───────────── */
 export const PROVIDERS: Provider[] = [
   { id: "nvidia", name: "NVIDIA NIM", short: "NV", models: ["qwen/qwen2.5-coder-32b-instruct", "meta/llama-3.3-70b-instruct", "deepseek-ai/deepseek-r1"], baseUrl: "https://integrate.api.nvidia.com/v1", keyPlaceholder: "nvapi-…", needsKey: true, color: "#76b900", blurb: "Fast NVIDIA NIM hosted open-weight coding & reasoning models." },
   { id: "openai", name: "OpenAI", short: "OA", models: ["gpt-4o", "gpt-4o-mini", "gpt-4.1", "o3-mini"], baseUrl: "https://api.openai.com/v1", keyPlaceholder: "sk-proj-…", needsKey: true, color: "#10a37f", blurb: "GPT-4o, o-series and embeddings." },
@@ -88,7 +235,35 @@ export const PROVIDERS: Provider[] = [
   { id: "custom", name: "Custom endpoint", short: "CU", models: ["custom-model"], baseUrl: "https://your-endpoint/v1", keyPlaceholder: "optional", needsKey: false, color: "#8b5cf6", blurb: "Any OpenAI-compatible API (vLLM, LM Studio, Azure…)." },
 ];
 
-/* Server specs, domains, certs, databases, mailboxes, crons, backups and
-   notifications are NOT mocked here — every screen reads live data from the
-   horeki-api backend (/api/domains, /api/ssl, /api/databases, /api/mail,
-   /api/crons, /api/backups, /api/stats, /api/monitoring/*). */
+/* ───────────── software ───────────── */
+export const SERVICES = [
+  { name: "Nginx", role: "Web server", version: "1.26.2", port: "80 / 443", status: "running" },
+  { name: "PHP-FPM 8.3", role: "PHP runtime", version: "8.3.14", port: "9000", status: "running" },
+  { name: "MySQL", role: "Database", version: "8.0.39", port: "3306", status: "running" },
+  { name: "PostgreSQL", role: "Database", version: "16.4", port: "5432", status: "running" },
+  { name: "Redis", role: "Cache / sessions", version: "7.4.1", port: "6379", status: "running" },
+  { name: "Docker", role: "Containers", version: "27.1.1", port: "—", status: "running" },
+  { name: "Postfix", role: "Mail · SMTP", version: "3.8.6", port: "25 / 587", status: "running" },
+  { name: "Dovecot", role: "Mail · IMAP", version: "2.3.21", port: "993", status: "running" },
+  { name: "Fail2ban", role: "Intrusion prevention", version: "1.1.0", port: "—", status: "running" },
+  { name: "Node.js", role: "Runtime", version: "20.18.0", port: "—", status: "running" },
+  { name: "Supervisor", role: "Process manager", version: "4.2.5", port: "—", status: "stopped" },
+  { name: "Memcached", role: "Object cache", version: "—", port: "11211", status: "stopped" },
+];
+
+export const PHP_VERSIONS = [
+  { version: "8.3", default: true, sites: 3, eol: "Dec 2027", modules: ["opcache", "imagick", "redis", "intl", "mbstring", "curl", "gd", "zip", "bcmath", "soap", "xml", "mysqlnd", "apcu"] },
+  { version: "8.2", default: false, sites: 1, eol: "Dec 2026", modules: ["opcache", "imagick", "redis", "intl", "mbstring", "curl", "gd", "zip", "mysqlnd"] },
+  { version: "8.1", default: false, sites: 1, eol: "Dec 2025", modules: ["opcache", "intl", "mbstring", "curl", "gd", "zip", "mysqlnd"] },
+  { version: "7.4", default: false, sites: 1, eol: "EOL · Nov 2022", modules: ["opcache", "mbstring", "curl", "gd", "mysqlnd"] },
+];
+
+export const INSTALLABLE = [
+  { name: "Memcached", desc: "Object caching daemon", version: "1.6.38" },
+  { name: "Elasticsearch", desc: "Search & analytics engine", version: "8.15" },
+  { name: "MongoDB", desc: "Document database", version: "8.0" },
+  { name: "Python 3.13", desc: "Alternative runtime", version: "3.13.0" },
+];
+
+/* Logs & Monitoring telemetry is NOT generated here — it is read live from horeki-api
+   (/api/monitoring/* → /proc + /sys). See src/pages/Monitoring.tsx. */

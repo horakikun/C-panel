@@ -1,168 +1,122 @@
-# Horeki c-Panel v4.1 — Open-Source Self-Hosted Linux Control Panel
+<div align="center">
 
-**Horeki c-Panel** is a modern, lightweight, production-ready Linux web hosting control panel built with **React 19, TypeScript, Tailwind CSS v4**, and a zero-bloat **Node.js / Express** system agent (`horeki-api`). It gives you full root control over websites, Nginx virtual hosts, SSL/TLS certificates, databases, Telegram bots & custom apps, real-time `/proc` telemetry, Cloudflare & Google Analytics style monitoring, backups, firewall rules, and Bring-Your-Own-AI assistants.
+# Horeki c-Panel v4.2
 
+### The Lightweight, Open-Source Linux Control Panel Built for Speed, Isolation & Total Control
 
----
+[![Version](https://img.shields.io/badge/version-v4.2-8b5cf6?style=for-the-badge)](https://github.com/horakikun/C-panel)
+[![License](https://img.shields.io/badge/license-MIT-10b981?style=for-the-badge)](LICENSE)
+[![Stack](https://img.shields.io/badge/stack-React%20%7C%20TypeScript%20%7C%20Node.js-38bdf8?style=for-the-badge)](#architecture)
+[![Ubuntu](https://img.shields.io/badge/OS-Ubuntu%20%2F%20Debian%20%2F%20LXC-f97316?style=for-the-badge)](#quick-deploy-one-line-install)
 
-## What's New in v4.1 — Ultimate Customization Engine
+**Stop paying monthly per-account taxes or burning gigabytes of RAM just to manage your own servers.**  
+Horeki c-Panel gives developers, homelab builders, and hosting agencies a modern, glass-crafted control plane with **scoped multi-tenant sub-users**, **deep ROM-level theme customization**, **live server telemetry**, and **zero vendor lock-in**.
 
-- **Theme Engine & Skins Marketplace:** 8 one-click visual skins (Horeki Violet, OLED True Black, Midnight Cyber, Terminal Matrix, Aurora Ocean, Sunset Neon, Paper Minimal, Pastel Glass) + full semantic color pickers, auto-shade generator, and live **WCAG AA/AAA contrast checker**.
-- **Typography, Shape & Surface Controls:** Dynamic Google Fonts loader, global font scale, border-radius slider (`0px–24px`), card surface styles (`glass`, `solid`, `bordered`, `flat`), background patterns (`grid`, `dots`, `mesh`, `none`), film grain opacity, and animation speed controls.
-- **Layout & Navigation Builder:** Left/Right sidebar toggle, resizable sidebar width (`220px–320px`), sticky/compact header modes, header quick-action toggles, content density & max-width presets, and custom external sidebar links.
-- **Agency White-Label Branding:** Custom logo URL, live favicon override, brand name, tagline, plan/storage labels, and optional branded footer bar.
-- **Module Toggle & Alert Webhooks:** Show/hide individual panel modules cleanly and configure Discord, Slack, Telegram, or Custom HTTP webhooks with a live **Test Delivery** endpoint (`/api/customization/test-webhook`).
-- **Accessibility & i18n:** High-contrast mode, color-blind vision filters (Deuteranopia, Protanopia, Tritanopia), and full RTL (`dir="rtl"`) layout support.
-- **Live Custom CSS & Theme Versioning:** Real-time `<style>` injection escape hatch, server-side named Theme Snapshots (`/api/customization/snapshots`), and `.json` / `.css` theme export & import.
+[Quick Deploy](#-quick-deploy-one-line-install) • [Why Horeki](#-why-developers--agencies-switch-to-horeki) • [Key Features](#-core-capabilities) • [Comparison](#-horeki-vs-legacy-panels) • [Architecture](#-architecture)
 
----
-
-## Key Features
-
-### Core Hosting & Server Management
-- **Websites & Domains:** Automated Nginx virtual host provisioning, PHP-FPM / reverse-proxy support, DNS zone editor (`A, AAAA, CNAME, MX, TXT, NS`), Force HTTPS, and HSTS controls.
-- **File Manager & SFTP:** Full directory browser confined safely to `/var/www` and `/opt/horeki/apps`, syntax-friendly code editor, upload/download, `chmod` permissions editor, `.tar.gz` / `.zip` compress & extract, and SFTP-only Linux user provisioning.
-- **Database Management:** Provision and manage **MySQL 8.0, MariaDB 10.11, PostgreSQL 16**, and local **SQLite** databases, manage users/privileges, run live queries in the built-in Web SQL Console, and import/export `.sql` dumps.
-- **SSL / TLS Manager:** Issue and renew Let's Encrypt ACME v2 certificates (with automatic local OpenSSL certificate fallback for private/testing IPs) and configure TLS policies.
-- **Email & Cron Jobs:** Manage domain email accounts, quotas, forwarders, and real server cron jobs synced directly to `/etc/cron.d/horeki-jobs` with one-click manual execution.
-- **Backups & Restore:** Generate real compressed `.tar.gz` full, database, or file snapshots, download archives directly, restore in one click, and schedule automated daily/weekly/monthly retention policies.
-
-### Advanced Modules
-- **Apps & Telegram Bot Hosting Manager:** Dedicated process supervisor under `/opt/horeki/projects` for **Node.js apps, Python apps, AI services, and Telegram Bots**. Includes an encrypted `.env` editor (`0600`), live SSE console log streaming (`stdout`/`stderr`), per-process RAM/PID tracking, auto-restart on crash, and GitHub webhook auto-redeploy URLs.
-- **Traffic, Edge & Security Analytics (GA + Cloudflare Style):** Real-time active visitors, page views, unique visitors, bounce rate, top pages, referrers, device/browser breakdown, bandwidth usage, cached vs. uncached ratio, HTTP `2xx/3xx/4xx/5xx` breakdown, firewall threat events, **Under Attack Mode** (strict Nginx rate-limiting), and **Purge Cache**.
-- **Security Center & Crash Diagnostics:** IP Blocker (UFW integration), Firewall Port Manager, OpenSSH `authorized_keys` manager, and automatic frontend/backend crash report logging.
-- **Bring-Your-Own-AI Assistants:** Live server-side LLM proxy supporting **NVIDIA NIM (`nvapi-...`), OpenAI, Anthropic, Google Gemini, OpenRouter, Groq, Ollama**, and custom OpenAI-compatible endpoints with live server telemetry context injection.
-- **Panel Customization:** White-label your panel name, tagline, plan label, storage badge, footer, and accent color live.
-- **Real Web Terminal & `/proc` Telemetry:** Persistent multi-tab PTY bash terminal over SSE and zero-fake-data Linux CPU, RAM, Disk I/O, Network, Process, and Nginx log monitoring.
+</div>
 
 ---
 
-## Requirements
+## Why Developers & Agencies Switch to Horeki
 
-- **OS:** Ubuntu 22.04 LTS / 24.04 LTS or Debian 12 (root or `sudo` privileges)
-- **Runtime:** Node.js `>= 20.19` or `22.x LTS`
-- **Web Server:** Nginx (installed automatically by `deploy/install.sh`)
-- **Optional:** Python 3 (for PTY terminal & Python bots), Certbot (Let's Encrypt), MySQL / MariaDB / PostgreSQL / SQLite3, UFW, Docker Engine
+Most server control panels force an unfair trade-off: either you pay recurring license fees for bloated legacy software, or you run heavy multi-container stacks that eat half your RAM before a single website even loads.
+
+**Horeki c-Panel was engineered from first principles to remove that friction:**
+
+* **Zero Bloat, Maximum Density:** Runs on a lean Node.js + Vite/React footprint so your CPU and RAM stay dedicated to your clients' websites, databases, and apps—not the control panel itself.
+* **Safe Multi-Tenant Sub-Users (v4.2):** Host multiple clients on a single server without spinning up separate heavy VMs for every account. Assign scoped domains, custom CPU/RAM/Disk quotas, per-module access toggles, and non-root OS sandboxes (`/usr/sbin/nologin` or jailed `/bin/rbash`).
+* **True White-Label & ROM-Level Skinning (v4.1):** Make the panel unmistakably yours. Switch between 8 built-in skins (including OLED True Black, Midnight Cyber, and Terminal Matrix), inject live CSS, override logos/favicons, and save server-side theme snapshots.
+* **Built for Real Linux Operations:** Manage Nginx vhosts, Let's Encrypt SSL, MariaDB/PostgreSQL, Cron jobs, UFW firewall rules, Cloudflare Tunnels, real-time logs, and web terminal sessions from one unified interface.
+* **100% Open Source & Self-Hosted:** No telemetry, no hidden paywalls, no forced cloud accounts. Your server, your data, your rules.
 
 ---
 
-## Quick Start (Ubuntu One-Command Install)
+## Horeki vs. Legacy Panels
 
+| Capability | **Horeki c-Panel v4.2** | aaPanel | cPanel / Plesk |
+|---|:---:|:---:|:---:|
+| **Pricing** | **100% Free & Open Source** | Freemium (Paid Plugins) | Expensive Monthly / Per-Account |
+| **Memory Footprint** | **Ultra-Light (Node + Nginx)** | Medium–Heavy | Heavy |
+| **White-Label & Skin Engine** | **Built-in 8-Tab Studio + Live CSS** | Limited | Paid Add-on / Rigid |
+| **Scoped Non-Root Sub-Users** | **Built-in Quotas + OS Sandbox** | Paid / Limited | Built-in (High License Cost) |
+| **Cloudflare Tunnel Native** | **First-Class Integration** | Manual | Manual |
+| **Modern UI/UX** | **React 19 + TypeScript + Glass UI** | Legacy Admin UI | Dated UI |
+| **AI Operations Assistant** | **Built-in BYOK AI Drawer** | None | None |
+
+---
+
+## Core Capabilities
+
+### 1. Safe Sub-Users & Resource Quotas *(New in v4.2)*
+* **Private-Feeling Client Environments:** Each sub-user gets a dedicated workspace (`/var/www/tenants/<username>`), scoped domain list, and custom accent/title.
+* **Granular Feature Control:** Enable or disable individual modules (`domains`, `databases`, `files`, `ssl`, `backups`, `cron`, etc.) per client.
+* **Hard Security Boundaries:** Terminal access is **disabled by default** (`/usr/sbin/nologin`) with an optional **Jailed Non-Root Workspace** (`/bin/rbash`). Admin routes (`/api/security`, `/api/subusers`, `/api/customization`) are strictly blocked with `403 Forbidden`.
+* **One-Click OS Sandbox Provisioning:** Automatically creates the non-root Linux user (`hk_<username>`) and locks directory permissions (`chmod 750`).
+
+### 2. Ultimate Customization Studio *(v4.1)*
+* **8 Pre-Built Skins:** Horeki Violet, OLED True Black, Midnight Cyber, Terminal Matrix, Aurora Ocean, Sunset Neon, Paper Minimal, and Pastel Glass.
+* **Typography & Surface Controls:** Dynamic Google Fonts loader, global font scale, border-radius slider (`0px–24px`), card styles (`glass`, `solid`, `bordered`, `flat`), background patterns, and film-grain opacity.
+* **Layout & Navigation Builder:** Left/Right sidebar toggle, resizable sidebar width, content density presets, sticky/compact topbar, and custom external sidebar links.
+* **Agency Branding & Webhooks:** Custom logo/favicon URLs, branded footer, Discord/Slack/Telegram alert webhooks with live delivery testing, WCAG AA/AAA contrast checker, RTL support, and `.json`/`.css` theme export & snapshots.
+
+### 3. Full-Stack Server Management
+* **Websites, Domains & SSL:** Automated Nginx virtual hosts, reverse proxies, and Let's Encrypt SSL/TLS management.
+* **Databases & Backups:** Create, inspect, and back up databases with scheduled retention.
+* **Apps, Bots & File Manager:** Deploy Node.js/Astro/Python apps and Telegram bots, edit files directly in the browser, and monitor live CPU/RAM/Disk/Network telemetry.
+* **Security & Diagnostics:** UFW firewall management, IP blocking, SSH key manager, and automatic frontend/backend crash diagnostics.
+
+---
+
+## Quick Deploy (One-Line Install)
+
+Works on **Ubuntu 22.04 / 24.04**, **Debian 12**, bare-metal servers, VPS, and **LXC containers**.
+
+### Standard Install (`main` branch)
 ```bash
-git clone https://github.com/horakikun/C-panel.git
+curl -fsSL https://raw.githubusercontent.com/horakikun/C-panel/main/deploy/install.sh   | sudo REPO_URL=https://github.com/horakikun/C-panel.git BRANCH=main bash
+```
+
+### Install with Custom Domain + Free HTTPS
+*(Point your domain's `A` record to your server IP first)*
+```bash
+curl -fsSL https://raw.githubusercontent.com/horakikun/C-panel/main/deploy/install.sh   | sudo REPO_URL=https://github.com/horakikun/C-panel.git BRANCH=main DOMAIN=panel.yourdomain.com bash
+```
+
+### Docker Compose (Fast Evaluation)
+```bash
+git clone -b main https://github.com/horakikun/C-panel.git
 cd C-panel
-sudo bash deploy/install.sh
-```
-
-To enable HTTPS automatically with Let's Encrypt on a custom domain (ensure your DNS `A` record points to your server's static IPv4 first):
-
-```bash
-sudo bash deploy/install.sh --domain panel.yourdomain.com
-```
-
-The installer builds the frontend, installs `src/server` dependencies, configures Nginx + `horeki-api.service` on `127.0.0.1:8091`, and prints your initial `admin` credentials.
-
----
-
-## Local Development Setup
-
-### 1. Start the Backend Agent (`horeki-api`)
-```bash
-cd src/server
-npm install
-HOREKI_DATA_DIR=./data HOREKI_API_PORT=8091 node index.js
-```
-
-### 2. Start the Frontend (Vite)
-```bash
-npm install
-npm run dev
-```
-
-### 3. Production Build
-```bash
-npm run build
-```
-
----
-
-## Docker Deployment
-
-```bash
 docker compose up -d --build
 ```
 
-The panel will be served on port `8080` by default (override with `HOREKI_PORT=9090 docker compose up -d`).
-
----
-
-## Environment Variables
-
-| Variable | Default | Description |
-|---|---|---|
-| `HOREKI_API_PORT` | `8091` | Local port for the `horeki-api` backend daemon |
-| `HOREKI_DATA_DIR` | `/opt/horeki/data` | Persistent directory for state, SQLite DBs, backups, and SSL |
-| `HOREKI_INITIAL_PASSWORD` | `horeki1234` | Initial admin password generated on first boot |
-| `HOREKI_ALLOWED_ORIGIN` | *(same-origin)* | Optional comma-separated CORS allowlist |
-| `HOREKI_REGISTRY_URL` | GitHub raw JSON | Custom App Store catalog URL |
-
----
-
-## CLI Utilities
-
-Reset the admin password safely without touching domains, databases, or backups:
+### Updating an Existing Installation
 ```bash
-node /opt/horeki/app/src/server/index.js --reset-password 'YourNewStrongPassword'
-sudo systemctl restart horeki-api
+sudo horeki update
 ```
 
 ---
 
-## Architecture Overview
+## Architecture
 
 ```text
-├── src/
-│   ├── App.tsx                 # Routing + Global ErrorBoundary & Crash Reporter
-│   ├── store.tsx               # Panel state + Live /api/* hydration
-│   ├── pages/
-│   │   ├── Shell.tsx           # Sidebar, Topbar, ⌘K Command Palette
-│   │   ├── Overview.tsx        # Real-time KPI & host telemetry
-│   │   ├── Domains.tsx         # Nginx vHosts & DNS manager
-│   │   ├── Projects.tsx        # App & Telegram Bot supervisor + .env + Webhooks
-│   │   ├── Analytics.tsx       # Google Analytics + Cloudflare style edge engine
-│   │   ├── Databases.tsx       # MySQL / MariaDB / PostgreSQL / SQLite + SQL Console
-│   │   ├── Files.tsx           # File Manager, Code Editor, chmod, Zip/Extract, SFTP
-│   │   ├── AI.tsx              # BYO-AI Providers (NVIDIA NIM, OpenAI, Gemini, Ollama)
-│   │   ├── SSL.tsx             # Let's Encrypt ACME + OpenSSL TLS manager
-│   │   ├── Security.tsx        # IP Blocker, UFW Firewall, SSH Keys, Crash Reports
-│   │   ├── Customize.tsx       # White-label panel branding & theme customization
-│   │   ├── Monitoring.tsx      # Task-Manager /proc telemetry & live log viewer
-│   │   ├── Terminal.tsx        # Multi-tab persistent PTY Web Terminal
-│   │   └── Extras.tsx          # Email, Software & PHP, Cron Jobs, Backups, Settings
-│   └── server/
-│       ├── index.js            # Core Express API, Auth, PTY, Files, Nginx, Apps
-│       └── routes/
-│           ├── ai.js           # Server-side LLM proxy (NVIDIA, OpenAI, Anthropic, Gemini)
-│           ├── databases.js    # Real SQL engine CRUD, query runner, import/export
-│           ├── backups.js      # Real .tar.gz snapshots, download, restore, scheduler
-│           ├── projects.js     # Process supervisor for Bots/Apps + SSE logs + Webhooks
-│           ├── analytics.js    # Nginx log & beacon analytics + Under Attack Mode
-│           └── coreOps.js      # SSL, Crons, chmod/zip, Security, Customization, Crashes
-└── deploy/
-    └── install.sh              # One-shot Ubuntu/Debian production installer
+Browser (React 19 + TypeScript + Tailwind + Theme Engine)
+        │
+        ▼
+Nginx Reverse Proxy / Cloudflare Tunnel
+        │
+        ├── Static Frontend (/opt/horeki/app/dist)
+        └── Horeki API Engine (Node.js / Express on :8091)
+                ├── Auth & Scoped Tenant RBAC Guard
+                ├── System Telemetry & Log Streamer
+                ├── Nginx / SSL / Database / Backup Ops
+                └── Non-Root Linux Sub-User Sandbox (/var/www/tenants/*)
 ```
 
 ---
 
-## Security Notes
+## Contributing & Support
 
-- Admin passwords are hashed with salted `scrypt` (`crypto.scryptSync` + timing-safe verification).
-- Login endpoints enforce IP-based rate limiting and 24-hour expiring session tokens.
-- File Manager operations enforce strict canonical path + symlink boundary checks.
-- Project `.env` files and `state.json` are written with `0600` permissions.
+Found a bug or want to request a module? Open an [Issue](https://github.com/horakikun/C-panel/issues) or submit a Pull Request on the `main` branch.
 
----
-
-## License
-
-MIT License — free for personal and commercial self-hosted deployments.
+If Horeki c-Panel saved you time, RAM, or monthly licensing costs, **give this repository a Star** so more self-hosters and developers can discover it.
