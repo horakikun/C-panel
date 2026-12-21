@@ -27,6 +27,7 @@ export const PAGE_META: Record<Page, { label: string; icon: IconType; hint: stri
   terminal: { label: "Terminal", icon: Terminal, hint: "web terminal bash ssh console tabs command" },
   cloudflare: { label: "Cloudflare", icon: Cloud, hint: "cloudflare dns cdn proxy tunnels" },
   apps: { label: "App & Module Store", icon: Package, hint: "apps modules runtimes databases devops ai install from github" },
+  docker: { label: "Docker", icon: Boxes, hint: "docker containers images pull start stop restart logs" },
   customize: { label: "Customization", icon: Palette, hint: "branding theme accent color plan label panel name" },
   settings: { label: "Settings", icon: Settings, hint: "profile security password theme preferences" },
 };
@@ -133,7 +134,14 @@ function SidebarContent({ collapsed }: { collapsed: boolean }) {
       <nav className="flex-1 overflow-y-auto px-2 py-3 space-y-4">
         {NAV.map((sec) => {
           const disabledSet = new Set(p.customization.disabledModules || []);
-          const visibleItems = sec.items.filter((id) => !disabledSet.has(id) || id === "overview" || id === "customize" || id === "settings");
+          const isSub = p.user.role === "subuser";
+          const subAllowed = isSub && Array.isArray(p.user.allowedModules) ? new Set(p.user.allowedModules) : null;
+          const visibleItems = sec.items.filter((id) => {
+            if (subAllowed) {
+              return id === "overview" || subAllowed.has(id);
+            }
+            return !disabledSet.has(id) || id === "overview" || id === "customize" || id === "settings";
+          });
           if (visibleItems.length === 0) return null;
           return (
           <div key={sec.section}>
@@ -207,11 +215,13 @@ function SidebarContent({ collapsed }: { collapsed: boolean }) {
       {!collapsed && (
         <button
           type="button"
-          onClick={() => p.navigate("customize")}
+          onClick={() => { if (p.user.role !== "subuser") p.navigate("customize"); }}
           className="mx-3 mb-2 rounded-xl border border-line bg-field p-3 text-left hover:border-line-2 transition"
         >
           <div className="flex items-center justify-between text-xs">
-            <span className="font-medium text-fg truncate">{p.customization.planName}</span>
+            <span className="font-medium text-fg truncate">
+              {p.user.role === "subuser" ? "Tenant Quota" : p.customization.planName}
+            </span>
             <span className="text-fg-3 shrink-0 ml-2">{p.customization.storageLabel}</span>
           </div>
           <Progress value={diskPct} tone={diskPct > 85 ? "warn" : "accent"} size="sm" className="mt-2" />
@@ -237,8 +247,12 @@ function SidebarContent({ collapsed }: { collapsed: boolean }) {
             </button>
           }
           items={[
-            { label: "Profile & security", icon: UserIcon, onClick: () => p.navigate("settings") },
-            { label: "Customize panel", icon: Palette, onClick: () => p.navigate("customize") },
+            ...(p.user.role !== "subuser"
+              ? [
+                  { label: "Profile & security", icon: UserIcon, onClick: () => p.navigate("settings") },
+                  { label: "Customize panel", icon: Palette, onClick: () => p.navigate("customize") },
+                ]
+              : []),
             { label: p.theme === "dark" ? "Light mode" : "Dark mode", icon: p.theme === "dark" ? Sun : Moon, onClick: () => p.setTheme(p.theme === "dark" ? "light" : "dark") },
             { label: "Sign out", icon: LogOut, danger: true, onClick: p.logout },
           ]}
@@ -277,7 +291,7 @@ function Topbar() {
             <IconBtn icon={Search} label="Search" className="md:hidden" onClick={openPalette} />
           </>
         )}
-        {c.showHeaderAi !== false && (
+        {c.showHeaderAi !== false && (p.user.role !== "subuser" || p.user.allowedModules?.includes("ai")) && (
           <Button
             variant="subtle"
             size="sm"
@@ -290,7 +304,7 @@ function Topbar() {
         )}
         <IconBtn icon={p.theme === "dark" ? Sun : Moon} label="Toggle theme" onClick={() => p.setTheme(p.theme === "dark" ? "light" : "dark")} />
         <Notifications />
-        {c.showHeaderAddDomain !== false && (
+        {c.showHeaderAddDomain !== false && (p.user.role !== "subuser" || p.user.allowedModules?.includes("domains")) && (
           <Button size="sm" icon={Plus} onClick={() => p.navigate("domains", { create: true })} className="hidden sm:inline-flex">
             Add domain
           </Button>
@@ -394,7 +408,11 @@ export function CommandPalette() {
   }, [open]);
 
   const items = useMemo<CmdItem[]>(() => {
-    const list: CmdItem[] = (Object.keys(PAGE_META) as Page[]).map((id) => ({
+    const isSub = p.user.role === "subuser";
+    const subAllowed = isSub && Array.isArray(p.user.allowedModules) ? new Set(p.user.allowedModules) : null;
+    const canSee = (id: Page) => !subAllowed || id === "overview" || subAllowed.has(id);
+
+    const list: CmdItem[] = (Object.keys(PAGE_META) as Page[]).filter(canSee).map((id) => ({
       id: `page-${id}`,
       group: "Pages",
       label: PAGE_META[id].label,
@@ -402,15 +420,18 @@ export function CommandPalette() {
       icon: PAGE_META[id].icon,
       run: () => p.navigate(id),
     }));
-    list.push(
-      { id: "add-domain", group: "Actions", label: "Add a new domain", hint: "create website", icon: Plus, run: () => p.navigate("domains", { create: true }) },
-      { id: "add-bot", group: "Actions", label: "Deploy App or Telegram Bot", hint: "node python bot webhook", icon: Bot, run: () => p.navigate("projects") },
-      { id: "issue-ssl", group: "Actions", label: "Issue SSL certificate", hint: "letsencrypt https", icon: ShieldCheck, run: () => p.navigate("ssl", { issue: true }) },
-      { id: "create-db", group: "Actions", label: "Create database", hint: "mysql postgres sqlite", icon: Database, run: () => p.navigate("databases", { create: true }) },
-      { id: "attach-ai", group: "Actions", label: "Attach an AI assistant", hint: "nvidia openai anthropic api key", icon: Sparkles, run: () => p.navigate("ai", { attach: true }) },
-      { id: "chat", group: "Actions", label: "Open AI chat", hint: "ask copilot", icon: Command, run: () => (p.assistants.length ? p.setAiOpen(true) : p.navigate("ai", { attach: true })) },
-      { id: "backup", group: "Actions", label: "Create a backup", hint: "snapshot tar", icon: Archive, run: () => p.navigate("backups", { create: true }) }
-    );
+    const actions: { mod: Page; item: CmdItem }[] = [
+      { mod: "domains", item: { id: "add-domain", group: "Actions", label: "Add a new domain", hint: "create website", icon: Plus, run: () => p.navigate("domains", { create: true }) } },
+      { mod: "projects", item: { id: "add-bot", group: "Actions", label: "Deploy App or Telegram Bot", hint: "node python bot webhook", icon: Bot, run: () => p.navigate("projects") } },
+      { mod: "ssl", item: { id: "issue-ssl", group: "Actions", label: "Issue SSL certificate", hint: "letsencrypt https", icon: ShieldCheck, run: () => p.navigate("ssl", { issue: true }) } },
+      { mod: "databases", item: { id: "create-db", group: "Actions", label: "Create database", hint: "mysql postgres sqlite", icon: Database, run: () => p.navigate("databases", { create: true }) } },
+      { mod: "ai", item: { id: "attach-ai", group: "Actions", label: "Attach an AI assistant", hint: "nvidia openai anthropic api key", icon: Sparkles, run: () => p.navigate("ai", { attach: true }) } },
+      { mod: "ai", item: { id: "chat", group: "Actions", label: "Open AI chat", hint: "ask copilot", icon: Command, run: () => (p.assistants.length ? p.setAiOpen(true) : p.navigate("ai", { attach: true })) } },
+      { mod: "backups", item: { id: "backup", group: "Actions", label: "Create a backup", hint: "snapshot tar", icon: Archive, run: () => p.navigate("backups", { create: true }) } },
+    ];
+    for (const a of actions) {
+      if (canSee(a.mod)) list.push(a.item);
+    }
     p.domains.forEach((d) => list.push({ id: `dom-${d.id}`, group: "Domains", label: d.name, hint: `${d.app} · ${d.status}`, icon: Globe, run: () => p.navigate("domains", { open: d.id }) }));
     p.dbs.forEach((d) => list.push({ id: `db-${d.id}`, group: "Databases", label: d.name, hint: d.kind, icon: Database, run: () => p.navigate("databases", { open: d.id }) }));
     return list;

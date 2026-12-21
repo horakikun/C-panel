@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
-import { Boxes, Download, Play, RefreshCw, RotateCw, Square, Trash2 } from "lucide-react";
+import { AlertTriangle, Boxes, Download, FileText, Play, Plus, RefreshCw, RotateCw, Square, Terminal, Trash2 } from "lucide-react";
 import { usePanel } from "../store";
 import { apiFetch } from "../utils/api";
-import { Badge, Button, Card, CardHeader, Empty, Input, PageHeader } from "../components/ui";
+import { Badge, Button, Card, CardHeader, EmptyState, Field, Input, Modal, PageHeader, Select } from "../components/ui";
 
 interface DockerContainer {
   ID: string;
@@ -24,24 +24,43 @@ export function DockerPage() {
   const p = usePanel();
   const [loading, setLoading] = useState(true);
   const [installed, setInstalled] = useState(false);
+  const [daemonRunning, setDaemonRunning] = useState(false);
+  const [daemonError, setDaemonError] = useState("");
   const [version, setVersion] = useState("");
+  const [composeVersion, setComposeVersion] = useState("");
   const [containers, setContainers] = useState<DockerContainer[]>([]);
   const [images, setImages] = useState<DockerImage[]>([]);
   const [pullName, setPullName] = useState("");
   const [pulling, setPulling] = useState(false);
+  const [startingDaemon, setStartingDaemon] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
+
+  const [runOpen, setRunOpen] = useState(false);
+  const [runImage, setRunImage] = useState("nginx:alpine");
+  const [runName, setRunName] = useState("");
+  const [runPorts, setRunPorts] = useState("");
+  const [runRestart, setRunRestart] = useState("unless-stopped");
+  const [runningNew, setRunningNew] = useState(false);
+
+  const [logsModal, setLogsModal] = useState<{ name: string; logs: string } | null>(null);
 
   const load = async () => {
     setLoading(true);
     try {
       const res = await apiFetch<{
         installed: boolean;
+        daemonRunning?: boolean;
+        daemonError?: string;
         version: string;
+        composeVersion?: string;
         containers: DockerContainer[];
         images: DockerImage[];
       }>("/api/docker/overview");
       setInstalled(Boolean(res.installed));
+      setDaemonRunning(res.daemonRunning !== false);
+      setDaemonError(res.daemonError || "");
       setVersion(res.version || "");
+      setComposeVersion(res.composeVersion || "");
       setContainers(res.containers || []);
       setImages(res.images || []);
     } catch (err: unknown) {
@@ -53,16 +72,42 @@ export function DockerPage() {
 
   useEffect(() => {
     void load();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  const startDaemon = async () => {
+    setStartingDaemon(true);
+    try {
+      await apiFetch("/api/docker/daemon/start", { method: "POST" });
+      p.toast("Docker Engine started", "systemd docker.service is active", "ok");
+      await load();
+    } catch (err: unknown) {
+      p.toast("Start failed", err instanceof Error ? err.message : "Could not start Docker", "bad");
+    } finally {
+      setStartingDaemon(false);
+    }
+  };
 
   const act = async (id: string, action: "start" | "stop" | "restart" | "rm") => {
     setBusyId(id);
     try {
-      await apiFetch(`/api/docker/containers/${id}/${action}`, { method: "POST" });
+      await apiFetch(`/api/docker/containers/${encodeURIComponent(id)}/${action}`, { method: "POST" });
       p.toast("Docker updated", `Container ${action} completed`, "ok");
       await load();
     } catch (err: unknown) {
       p.toast("Action failed", err instanceof Error ? err.message : "Docker error", "bad");
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const viewLogs = async (c: DockerContainer) => {
+    setBusyId(c.ID);
+    try {
+      const res = await apiFetch<{ logs: string }>(`/api/docker/containers/${encodeURIComponent(c.ID)}/logs?lines=200`);
+      setLogsModal({ name: c.Names || c.ID, logs: res.logs || "(no container logs yet)" });
+    } catch (err: unknown) {
+      p.toast("Logs error", err instanceof Error ? err.message : "Could not read logs", "bad");
     } finally {
       setBusyId(null);
     }
@@ -86,29 +131,100 @@ export function DockerPage() {
     }
   };
 
+  const removeImage = async (img: DockerImage) => {
+    setBusyId(img.ID);
+    try {
+      await apiFetch(`/api/docker/images/${encodeURIComponent(img.ID)}`, { method: "DELETE" });
+      p.toast("Image removed", `${img.Repository}:${img.Tag}`, "info");
+      await load();
+    } catch (err: unknown) {
+      p.toast("Remove failed", err instanceof Error ? err.message : "Image is in use or could not be removed", "bad");
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const runContainer = async () => {
+    if (!runImage.trim()) return;
+    setRunningNew(true);
+    try {
+      await apiFetch("/api/docker/run", {
+        method: "POST",
+        body: JSON.stringify({
+          image: runImage.trim(),
+          name: runName.trim() || undefined,
+          ports: runPorts.trim() || undefined,
+          restartPolicy: runRestart,
+        }),
+      });
+      p.toast("Container started", runName.trim() || runImage.trim(), "ok");
+      setRunOpen(false);
+      setRunName("");
+      setRunPorts("");
+      await load();
+    } catch (err: unknown) {
+      p.toast("Run failed", err instanceof Error ? err.message : "Docker run error", "bad");
+    } finally {
+      setRunningNew(false);
+    }
+  };
+
   return (
     <div className="space-y-5">
       <PageHeader
         eyebrow="Server"
         title="Docker Containers & Images"
-        subtitle={installed ? version : "Run isolated apps, databases, and microservices in lightweight containers."}
+        subtitle={installed ? `${version}${composeVersion ? ` · ${composeVersion}` : ""}` : "Run isolated apps, databases, and microservices in lightweight containers."}
         actions={
-          <Button variant="outline" size="sm" icon={RefreshCw} loading={loading} onClick={() => void load()}>
-            Refresh
-          </Button>
+          <div className="flex items-center gap-2">
+            {installed && (
+              <Badge tone={daemonRunning ? "ok" : "bad"} dot>
+                {daemonRunning ? "Daemon Running" : "Daemon Stopped"}
+              </Badge>
+            )}
+            <Button variant="outline" size="sm" icon={RefreshCw} loading={loading} onClick={() => void load()}>
+              Refresh
+            </Button>
+            {installed && daemonRunning && (
+              <Button size="sm" icon={Plus} onClick={() => setRunOpen(true)}>
+                Run Container
+              </Button>
+            )}
+          </div>
         }
       />
 
       {!loading && !installed ? (
         <Card className="p-6">
-          <Empty
+          <EmptyState
             icon={Boxes}
-            title="Docker Engine not detected"
-            description="Install Docker on this Linux node (`curl -fsSL https://get.docker.com | sh`) and click Refresh to manage containers and images here."
+            title="Docker Engine not installed"
+            description="Install Docker Engine from App & Module Store or via Terminal (`apt-get install -y docker.io docker-compose-v2`) and click Refresh."
+            action={
+              <div className="flex gap-2">
+                <Button size="sm" onClick={() => p.navigate("apps")}>Open App Store</Button>
+                <Button size="sm" variant="outline" icon={Terminal} onClick={() => p.navigate("terminal")}>Open Terminal</Button>
+              </div>
+            }
           />
         </Card>
       ) : (
         <>
+          {installed && !daemonRunning && (
+            <Card className="p-4 border border-warn/40 bg-warn/10 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-start gap-2.5 text-xs">
+                <AlertTriangle className="h-4 w-4 text-warn shrink-0 mt-0.5" />
+                <div>
+                  <p className="font-semibold text-fg">Docker daemon is not responding</p>
+                  <p className="text-fg-3 mt-0.5 font-mono">{daemonError || "Cannot connect to /var/run/docker.sock"}</p>
+                </div>
+              </div>
+              <Button size="sm" icon={Play} loading={startingDaemon} onClick={() => void startDaemon()}>
+                Start Docker Service
+              </Button>
+            </Card>
+          )}
+
           <Card className="p-5 space-y-4">
             <CardHeader title={`Containers (${containers.length})`} icon={Boxes} />
             {containers.length === 0 ? (
@@ -125,13 +241,13 @@ export function DockerPage() {
                       <div className="min-w-0">
                         <div className="flex items-center gap-2">
                           <span className="font-semibold text-fg">{c.Names}</span>
-                          <Badge tone={running ? "ok" : "neutral"}>{c.State || "stopped"}</Badge>
+                          <Badge tone={running ? "ok" : "neutral"} dot={running}>{c.State || "stopped"}</Badge>
                         </div>
                         <p className="font-mono text-[11px] text-fg-3 mt-0.5 truncate">
                           {c.Image} • {c.Status} {c.Ports ? `• ${c.Ports}` : ""}
                         </p>
                       </div>
-                      <div className="flex items-center gap-1.5">
+                      <div className="flex items-center gap-1.5 flex-wrap">
                         {!running ? (
                           <Button size="sm" variant="outline" icon={Play} loading={busyId === c.ID} onClick={() => void act(c.ID, "start")}>
                             Start
@@ -143,6 +259,9 @@ export function DockerPage() {
                         )}
                         <Button size="sm" variant="outline" icon={RotateCw} loading={busyId === c.ID} onClick={() => void act(c.ID, "restart")}>
                           Restart
+                        </Button>
+                        <Button size="sm" variant="outline" icon={FileText} loading={busyId === c.ID} onClick={() => void viewLogs(c)}>
+                          Logs
                         </Button>
                         <Button size="sm" variant="outline" icon={Trash2} loading={busyId === c.ID} onClick={() => void act(c.ID, "rm")}>
                           Remove
@@ -164,23 +283,81 @@ export function DockerPage() {
                 placeholder="nginx:alpine, redis:7, postgres:16..."
                 className="font-mono text-xs"
               />
-              <Button size="sm" icon={Download} loading={pulling} disabled={!pullName.trim()} onClick={() => void pullImage()}>
+              <Button size="sm" icon={Download} loading={pulling} disabled={!pullName.trim() || !daemonRunning} onClick={() => void pullImage()}>
                 Pull Image
               </Button>
             </div>
             <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
               {images.map((img, i) => (
-                <div key={`${img.ID}-${i}`} className="rounded-xl border border-line bg-field px-3 py-2 text-xs">
-                  <p className="font-mono font-medium text-fg truncate">
-                    {img.Repository}:{img.Tag}
-                  </p>
-                  <p className="text-[11px] text-fg-3 mt-0.5">{img.Size}</p>
+                <div key={`${img.ID}-${i}`} className="rounded-xl border border-line bg-field px-3 py-2 text-xs flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <p className="font-mono font-medium text-fg truncate">
+                      {img.Repository}:{img.Tag}
+                    </p>
+                    <p className="text-[11px] text-fg-3 mt-0.5">{img.Size}</p>
+                  </div>
+                  <Button size="sm" variant="ghost" icon={Trash2} loading={busyId === img.ID} aria-label={`Remove ${img.Repository}:${img.Tag}`} onClick={() => void removeImage(img)} />
                 </div>
               ))}
             </div>
           </Card>
         </>
       )}
+
+      <Modal
+        open={runOpen}
+        onClose={() => setRunOpen(false)}
+        title="Run Docker Container"
+        description="Starts a detached container via docker run -d."
+        icon={Boxes}
+        size="sm"
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setRunOpen(false)}>Cancel</Button>
+            <Button icon={Play} loading={runningNew} disabled={!runImage.trim()} onClick={() => void runContainer()}>
+              Start Container
+            </Button>
+          </>
+        }
+      >
+        <div className="space-y-4">
+          <Field label="Image">
+            <Input value={runImage} onChange={(e) => setRunImage(e.target.value)} placeholder="nginx:alpine" className="font-mono text-xs" autoFocus />
+          </Field>
+          <Field label="Container Name (optional)">
+            <Input value={runName} onChange={(e) => setRunName(e.target.value)} placeholder="web-proxy" className="font-mono text-xs" />
+          </Field>
+          <Field label="Port Mapping (optional)" hint="Format: hostPort:containerPort (e.g. 8080:80)">
+            <Input value={runPorts} onChange={(e) => setRunPorts(e.target.value)} placeholder="8080:80" className="font-mono text-xs" />
+          </Field>
+          <Field label="Restart Policy">
+            <Select
+              ariaLabel="Restart policy"
+              value={runRestart}
+              onChange={setRunRestart}
+              options={[
+                { value: "unless-stopped", label: "unless-stopped" },
+                { value: "always", label: "always" },
+                { value: "on-failure", label: "on-failure" },
+                { value: "no", label: "no" },
+              ]}
+            />
+          </Field>
+        </div>
+      </Modal>
+
+      <Modal
+        open={!!logsModal}
+        onClose={() => setLogsModal(null)}
+        title={`Logs · ${logsModal?.name || ""}`}
+        icon={FileText}
+        size="lg"
+        footer={<Button onClick={() => setLogsModal(null)}>Close</Button>}
+      >
+        <pre className="rounded-xl border border-line bg-[#0b0f17] p-3 text-xs font-mono text-[#d7deeb] overflow-auto max-h-[55vh] whitespace-pre-wrap">
+          {logsModal?.logs}
+        </pre>
+      </Modal>
     </div>
   );
 }

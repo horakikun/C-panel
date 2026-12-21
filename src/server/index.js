@@ -269,13 +269,47 @@ function getBearerToken(req) {
   return auth.slice(7).trim();
 }
 
+function hydrateSessionUser(state, sess) {
+  if (!sess || sess.role !== 'subuser') return sess;
+  const sub = Array.isArray(state.subUsers)
+    ? state.subUsers.find((u) => u.id === sess.id || u.username === sess.username)
+    : null;
+  if (!sub || sub.status === 'suspended') return null;
+  return {
+    ...sess,
+    id: sub.id,
+    username: sub.username,
+    name: sub.displayName || sub.username,
+    email: sub.email,
+    role: 'subuser',
+    terminalPolicy: sub.terminalPolicy || 'disabled',
+    allowedModules: Array.isArray(sub.allowedModules) ? sub.allowedModules : ['overview', 'domains', 'databases', 'files', 'ssl', 'backups'],
+    scopedDomains: Array.isArray(sub.scopedDomains) ? sub.scopedDomains : [],
+    scopedDatabases: Array.isArray(sub.scopedDatabases) ? sub.scopedDatabases : [],
+    workspaceDir: sub.workspaceDir || `/var/www/tenants/${sub.username}`,
+    quotas: sub.quotas || { cpuPct: 25, ramMB: 512, diskMB: 5120, maxSites: 3, maxDbs: 3 },
+    panelTitle: sub.panelTitle || `${sub.username} Cloud`,
+    accentColor: sub.accentColor || '#8b5cf6',
+  };
+}
+
 function isAuthedToken(token) {
   if (!token) return false;
   const state = loadState();
   const pruned = pruneExpiredSessions(state);
-  const valid = Boolean(state.sessions && state.sessions[token]);
+  const sess = state.sessions && state.sessions[token];
+  if (!sess) {
+    if (pruned) saveState(state);
+    return false;
+  }
+  const hydrated = hydrateSessionUser(state, sess);
+  if (!hydrated) {
+    delete state.sessions[token];
+    saveState(state);
+    return false;
+  }
   if (pruned) saveState(state);
-  return valid;
+  return true;
 }
 
 function requireAuth(req, res, next) {
@@ -286,8 +320,15 @@ function requireAuth(req, res, next) {
     if (pruned) saveState(state);
     return res.status(401).json({ error: 'Unauthorized' });
   }
+  const hydrated = hydrateSessionUser(state, state.sessions[token]);
+  if (!hydrated) {
+    delete state.sessions[token];
+    saveState(state);
+    return res.status(401).json({ error: 'Account suspended or removed' });
+  }
+  state.sessions[token] = hydrated;
   if (pruned) saveState(state);
-  req.user = state.sessions[token];
+  req.user = hydrated;
   req.authToken = token;
   next();
 }
@@ -486,9 +527,13 @@ app.get('/api/stats', requireAuth, async (req, res) => {
     const isSub = req.user?.role === 'subuser';
     const q = req.user?.quotas || {};
     if (isSub) {
-      const ramTotal = (Number(q.ramMB) || 512) * 1024 * 1024;
-      const diskTotal = (Number(q.diskMB) || 5120) * 1024 * 1024;
-      const ramUsed = Math.min(ramTotal, Math.round(ramTotal * Math.min(0.85, (m.memory.percent || 5) / 100)));
+      const hostCores = m.cpu.logicalCores || 1;
+      const cpuPct = Math.max(5, Math.min(100, Number(q.cpuPct) || 25));
+      const allocatedCores = Math.max(1, Math.round((cpuPct / 100) * hostCores));
+      const ramTotal = Math.max(128, Number(q.ramMB) || 512) * 1024 * 1024;
+      const diskTotal = Math.max(256, Number(q.diskMB) || 5120) * 1024 * 1024;
+      const hostMemPct = typeof m.memory.usedPercent === 'number' ? m.memory.usedPercent : 0;
+      const ramUsed = Math.min(ramTotal, Math.round(ramTotal * (hostMemPct / 100)));
       let diskUsed = 0;
       try {
         const ws = req.user.workspaceDir;
@@ -497,31 +542,40 @@ app.get('/api/stats', requireAuth, async (req, res) => {
           diskUsed = Number(String(du.stdout || '').split(/\s+/)[0]) || 0;
         }
       } catch { /* ignore */ }
+      const perCore = Array.isArray(m.cpu.perCore) ? m.cpu.perCore.slice(0, allocatedCores) : [];
       return res.json({
         hostname: req.user.panelTitle || req.user.username,
         platform: 'Scoped Tenant Sandbox',
         uptimeSeconds: m.uptimeSeconds,
         ips: getServerIps(),
         cpu: {
-          model: `Allocated Quota (${Number(q.cpuPct) || 25}% vCPU)`,
-          cores: Math.max(1, Math.round(((Number(q.cpuPct) || 25) / 100) * (m.cpu.cores || 1))),
-          usagePercent: Math.min(100, m.cpu.usagePercent || 0),
-          loadAvg: m.cpu.loadAvg || [0, 0, 0]
+          model: `Allocated Quota (${cpuPct}% of ${hostCores} vCPU)`,
+          cores: allocatedCores,
+          usagePercent: m.cpu.usagePercent ?? 0,
+          loadAvg: m.cpu.loadAvg || [0, 0, 0],
+          perCore,
         },
         memory: {
           totalBytes: ramTotal,
           usedBytes: ramUsed,
           freeBytes: Math.max(0, ramTotal - ramUsed),
-          percent: Math.round((ramUsed / Math.max(1, ramTotal)) * 100)
+          percent: Number(((ramUsed / Math.max(1, ramTotal)) * 100).toFixed(1)),
         },
         disk: {
           totalBytes: diskTotal,
           usedBytes: Math.min(diskTotal, diskUsed),
           freeBytes: Math.max(0, diskTotal - diskUsed),
-          percent: Math.round((Math.min(diskTotal, diskUsed) / Math.max(1, diskTotal)) * 100),
-          mount: req.user.workspaceDir || '/'
+          percent: Number(((Math.min(diskTotal, diskUsed) / Math.max(1, diskTotal)) * 100).toFixed(1)),
+          mount: req.user.workspaceDir || '/',
         },
-        network: { rxBytes: rxTotal, txBytes: txTotal }
+        network: {
+          rxBytes: rxTotal,
+          txBytes: txTotal,
+          rxBps: m.network.rxBps,
+          txBps: m.network.txBps,
+          selectedInterface: m.network.selectedInterface,
+        },
+        timestamp: m.timestamp,
       });
     }
     res.json({
@@ -1103,11 +1157,7 @@ function resolveUserSafePath(rawPath, defaultRoot, user) {
   if (user?.role === 'subuser') {
     const ws = path.resolve(user.workspaceDir || `/var/www/tenants/${user.username}`);
     try { fs.mkdirSync(ws, { recursive: true, mode: 0o750 }); } catch { /* ignore */ }
-    const candidate = rawPath && String(rawPath).trim() ? path.resolve(String(rawPath)) : ws;
-    if (candidate === ws || candidate.startsWith(ws + path.sep)) return candidate;
-    const err = new Error('Access denied: Path is outside your private tenant workspace');
-    err.status = 403;
-    throw err;
+    return resolveSafePath(rawPath || ws, ws, [ws]);
   }
   return resolveSafePath(rawPath, defaultRoot);
 }
@@ -1185,7 +1235,21 @@ app.post('/api/domains', requireAuth, (req, res) => {
 
   let webRoot;
   try {
-    webRoot = resolveSafePath(root || `/var/www/${cleanDomain}`, `/var/www/${cleanDomain}`, ['/var/www']);
+    if (req.user?.role === 'subuser') {
+      const stateCheck = loadState();
+      const maxSites = Number(req.user.quotas?.maxSites) || 3;
+      const ownedCount = (stateCheck.domains || []).filter(
+        (d) => d.owner === req.user.username || (req.user.scopedDomains || []).includes(d.domain)
+      ).length;
+      if (ownedCount >= maxSites) {
+        return res.status(403).json({ error: `Site quota reached (${ownedCount}/${maxSites} domains)` });
+      }
+      const ws = path.resolve(req.user.workspaceDir || `/var/www/tenants/${req.user.username}`);
+      fs.mkdirSync(ws, { recursive: true, mode: 0o750 });
+      webRoot = resolveSafePath(root || path.join(ws, cleanDomain), path.join(ws, cleanDomain), [ws]);
+    } else {
+      webRoot = resolveSafePath(root || `/var/www/${cleanDomain}`, `/var/www/${cleanDomain}`, ['/var/www']);
+    }
   } catch (err) {
     return res.status(err.status || 400).json({ error: err.message });
   }
@@ -1250,9 +1314,17 @@ app.post('/api/domains', requireAuth, (req, res) => {
       proxyPort: portNum,
       ssl: false,
       status: 'active',
+      owner: req.user?.role === 'subuser' ? req.user.username : 'admin',
       createdAt: new Date().toISOString()
     };
     state.domains.push(record);
+    if (req.user?.role === 'subuser' && Array.isArray(state.subUsers)) {
+      const subRec = state.subUsers.find((u) => u.id === req.user.id || u.username === req.user.username);
+      if (subRec) {
+        if (!Array.isArray(subRec.scopedDomains)) subRec.scopedDomains = [];
+        if (!subRec.scopedDomains.includes(cleanDomain)) subRec.scopedDomains.push(cleanDomain);
+      }
+    }
     saveState(state);
     res.json({ domain: record });
   } catch (err) {
@@ -1281,6 +1353,12 @@ app.delete('/api/domains/:id', requireAuth, (req, res) => {
   if (idx === -1) return res.status(404).json({ error: 'Domain not found' });
 
   const removed = state.domains[idx];
+  if (req.user?.role === 'subuser') {
+    const allowed = new Set(req.user.scopedDomains || []);
+    if (removed.owner !== req.user.username && !allowed.has(removed.domain)) {
+      return res.status(403).json({ error: 'Access denied: domain belongs to another tenant' });
+    }
+  }
   if (DOMAIN_REGEX.test(removed.domain)) {
     const avail = `/etc/nginx/sites-available/${removed.domain}.conf`;
     const enabled = `/etc/nginx/sites-enabled/${removed.domain}.conf`;
@@ -1474,8 +1552,8 @@ app.post('/api/files/rename', requireAuth, (req, res) => {
     if (!req.body?.oldPath || !req.body?.newPath) {
       return res.status(400).json({ error: 'Both oldPath and newPath required' });
     }
-    const oldPath = resolveSafePath(req.body.oldPath, '');
-    const newPath = resolveSafePath(req.body.newPath, '');
+    const oldPath = resolveUserSafePath(req.body.oldPath, '', req.user);
+    const newPath = resolveUserSafePath(req.body.newPath, '', req.user);
     fs.renameSync(oldPath, newPath);
     res.json({ ok: true });
   } catch (err) {
@@ -1487,7 +1565,8 @@ app.post('/api/files/delete', requireAuth, (req, res) => {
   try {
     if (!req.body?.path) return res.status(400).json({ error: 'Path required' });
     const target = resolveUserSafePath(req.body.path, '', req.user);
-    if (APPROVED_FILE_ROOTS.includes(target) || target === '/') {
+    const wsRoot = req.user?.role === 'subuser' ? path.resolve(req.user.workspaceDir || `/var/www/tenants/${req.user.username}`) : null;
+    if (APPROVED_FILE_ROOTS.includes(target) || target === '/' || (wsRoot && target === wsRoot)) {
       return res.status(400).json({ error: 'Refusing to delete protected root directory' });
     }
     fs.rmSync(target, { recursive: true, force: true });
@@ -1533,7 +1612,8 @@ function ensureSftpOnlyMatchConfig() {
   }
 }
 
-app.get('/api/ftp/users', requireAuth, (_req, res) => {
+app.get('/api/ftp/users', requireAuth, (req, res) => {
+  if (req.user?.role === 'subuser') return res.status(403).json({ error: 'Admin access required' });
   const state = loadState();
   let vsftpdActive = false;
   try {
@@ -1546,6 +1626,7 @@ app.get('/api/ftp/users', requireAuth, (_req, res) => {
 });
 
 app.post('/api/ftp/users', requireAuth, (req, res) => {
+  if (req.user?.role === 'subuser') return res.status(403).json({ error: 'Admin access required' });
   const { username, password, directory = '/var/www' } = req.body || {};
   const cleanUser = String(username || '').trim().toLowerCase();
   if (!/^[a-z_][a-z0-9_-]{1,30}$/.test(cleanUser) || RESERVED_SYS_USERS.has(cleanUser)) {
@@ -1624,6 +1705,7 @@ app.post('/api/ftp/users', requireAuth, (req, res) => {
 });
 
 app.delete('/api/ftp/users/:username', requireAuth, (req, res) => {
+  if (req.user?.role === 'subuser') return res.status(403).json({ error: 'Admin access required' });
   const cleanUser = String(req.params.username || '').trim().toLowerCase();
   if (!/^[a-z_][a-z0-9_-]{1,30}$/.test(cleanUser) || RESERVED_SYS_USERS.has(cleanUser)) {
     return res.status(400).json({ error: 'Cannot remove system user' });
@@ -2639,7 +2721,7 @@ registerDatabaseRoutes(app, { requireAuth, loadState, saveState, DATA_DIR });
 registerBackupRoutes(app, { requireAuth, loadState, saveState, DATA_DIR });
 registerProjectRoutes(app, { requireAuth, requireStreamAuth, loadState, saveState });
 registerAnalyticsRoutes(app, { requireAuth, loadState, saveState });
-registerCoreOpsRoutes(app, { requireAuth, loadState, saveState, resolveSafePath });
+registerCoreOpsRoutes(app, { requireAuth, loadState, saveState, resolveSafePath, resolveUserSafePath });
 
 function recordBackendCrash(source, err) {
   try {

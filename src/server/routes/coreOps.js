@@ -4,7 +4,9 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
 
-export function registerCoreOpsRoutes(app, { requireAuth, loadState, saveState, resolveSafePath }) {
+export function registerCoreOpsRoutes(app, { requireAuth, loadState, saveState, resolveSafePath, resolveUserSafePath }) {
+  const safePathForReq = (raw, fallback, user) =>
+    resolveUserSafePath ? resolveUserSafePath(raw, fallback, user) : resolveSafePath(raw, fallback);
   // ── 1. Domains PATCH (DNS records, Redirects, Status, Force HTTPS / HSTS) ──
   app.patch('/api/domains/:id', requireAuth, (req, res) => {
     const state = loadState();
@@ -226,7 +228,7 @@ export function registerCoreOpsRoutes(app, { requireAuth, loadState, saveState, 
   // ── 5. File Manager Advanced: chmod, compress, extract ──
   app.post('/api/files/chmod', requireAuth, (req, res) => {
     try {
-      const target = resolveSafePath(req.body?.path, '');
+      const target = safePathForReq(req.body?.path, '', req.user);
       const modeStr = String(req.body?.mode || '').trim();
       if (!/^[0-7]{3,4}$/.test(modeStr)) {
         return res.status(400).json({ error: 'Valid octal mode required (e.g. 755 or 644)' });
@@ -240,11 +242,11 @@ export function registerCoreOpsRoutes(app, { requireAuth, loadState, saveState, 
 
   app.post('/api/files/compress', requireAuth, (req, res) => {
     try {
-      const target = resolveSafePath(req.body?.path, '');
+      const target = safePathForReq(req.body?.path, '', req.user);
       const format = req.body?.format === 'zip' ? 'zip' : 'tar.gz';
       const dir = path.dirname(target);
       const base = path.basename(target);
-      const outPath = resolveSafePath(path.join(dir, `${base}.${format}`), '');
+      const outPath = safePathForReq(path.join(dir, `${base}.${format}`), '', req.user);
       if (format === 'zip' && spawnSync('which', ['zip']).status === 0) {
         execFileSync('zip', ['-r', outPath, base], { cwd: dir, timeout: 60000 });
       } else {
@@ -258,7 +260,7 @@ export function registerCoreOpsRoutes(app, { requireAuth, loadState, saveState, 
 
   app.post('/api/files/extract', requireAuth, (req, res) => {
     try {
-      const archive = resolveSafePath(req.body?.path, '');
+      const archive = safePathForReq(req.body?.path, '', req.user);
       const destDir = path.dirname(archive);
       if (archive.endsWith('.zip')) {
         execFileSync('unzip', ['-o', archive, '-d', destDir], { timeout: 60000 });
@@ -276,7 +278,8 @@ export function registerCoreOpsRoutes(app, { requireAuth, loadState, saveState, 
   // ── 6. Security Center (IP Blocker, Firewall Rules, SSH Keys) ──
   const SSH_AUTH_KEYS = path.join(os.homedir(), '.ssh', 'authorized_keys');
 
-  app.get('/api/security', requireAuth, (_req, res) => {
+  app.get('/api/security', requireAuth, (req, res) => {
+    if (req.user?.role === 'subuser') return res.status(403).json({ error: 'Admin access required' });
     const state = loadState();
     let sshKeys = [];
     try {
@@ -303,6 +306,7 @@ export function registerCoreOpsRoutes(app, { requireAuth, loadState, saveState, 
   });
 
   app.post('/api/security/block-ip', requireAuth, (req, res) => {
+    if (req.user?.role === 'subuser') return res.status(403).json({ error: 'Admin access required' });
     const ip = String(req.body?.ip || '').trim();
     const reason = String(req.body?.reason || 'Manual block').trim();
     if (!/^([0-9]{1,3}\.){3}[0-9]{1,3}(\/\d{1,2})?$/.test(ip)) {
@@ -323,6 +327,7 @@ export function registerCoreOpsRoutes(app, { requireAuth, loadState, saveState, 
   });
 
   app.delete('/api/security/block-ip/:id', requireAuth, (req, res) => {
+    if (req.user?.role === 'subuser') return res.status(403).json({ error: 'Admin access required' });
     const state = loadState();
     if (!state.security) state.security = { blockedIps: [], firewallRules: [] };
     const target = state.security.blockedIps.find((x) => x.id === req.params.id);
@@ -337,6 +342,7 @@ export function registerCoreOpsRoutes(app, { requireAuth, loadState, saveState, 
   });
 
   app.post('/api/security/firewall', requireAuth, (req, res) => {
+    if (req.user?.role === 'subuser') return res.status(403).json({ error: 'Admin access required' });
     const port = String(req.body?.port || '').trim();
     const proto = req.body?.proto === 'udp' ? 'udp' : 'tcp';
     const action = req.body?.action === 'deny' ? 'deny' : 'allow';
@@ -358,6 +364,7 @@ export function registerCoreOpsRoutes(app, { requireAuth, loadState, saveState, 
   });
 
   app.delete('/api/security/firewall/:id', requireAuth, (req, res) => {
+    if (req.user?.role === 'subuser') return res.status(403).json({ error: 'Admin access required' });
     const state = loadState();
     if (!state.security) return res.json({ ok: true });
     state.security.firewallRules = (state.security.firewallRules || []).filter((r) => r.id !== req.params.id);
@@ -366,6 +373,7 @@ export function registerCoreOpsRoutes(app, { requireAuth, loadState, saveState, 
   });
 
   app.post('/api/security/ssh-keys', requireAuth, (req, res) => {
+    if (req.user?.role === 'subuser') return res.status(403).json({ error: 'Admin access required' });
     const key = String(req.body?.key || '').trim();
     if (!/^ssh-(rsa|ed25519|ecdsa)\s+[A-Za-z0-9+/=]+/.test(key)) {
       return res.status(400).json({ error: 'Valid OpenSSH public key required (ssh-ed25519 / ssh-rsa)' });
@@ -707,6 +715,30 @@ export function registerCoreOpsRoutes(app, { requireAuth, loadState, saveState, 
     }
     list[idx] = updated;
     state.subUsers = list;
+    // Sync active sessions for this sub-user immediately so quota/module edits apply live
+    if (state.sessions && typeof state.sessions === 'object') {
+      for (const [tok, sess] of Object.entries(state.sessions)) {
+        if (sess?.role === 'subuser' && (sess.id === updated.id || sess.username === updated.username)) {
+          if (updated.status === 'suspended') {
+            delete state.sessions[tok];
+          } else {
+            state.sessions[tok] = {
+              ...sess,
+              name: updated.displayName || updated.username,
+              email: updated.email,
+              terminalPolicy: updated.terminalPolicy,
+              allowedModules: updated.allowedModules,
+              scopedDomains: updated.scopedDomains,
+              scopedDatabases: updated.scopedDatabases,
+              workspaceDir: updated.workspaceDir,
+              quotas: updated.quotas,
+              panelTitle: updated.panelTitle,
+              accentColor: updated.accentColor,
+            };
+          }
+        }
+      }
+    }
     saveState(state);
     res.json({ ok: true, subUser: sanitizeSubUserOut(updated) });
   });
@@ -714,7 +746,15 @@ export function registerCoreOpsRoutes(app, { requireAuth, loadState, saveState, 
   app.delete('/api/subusers/:id', requireAuth, (req, res) => {
     if (req.user?.role === 'subuser') return res.status(403).json({ error: 'Admin access required' });
     const state = loadState();
+    const target = (state.subUsers || []).find((u) => u.id === req.params.id);
     state.subUsers = (state.subUsers || []).filter((u) => u.id !== req.params.id);
+    if (target && state.sessions) {
+      for (const [tok, sess] of Object.entries(state.sessions)) {
+        if (sess?.role === 'subuser' && (sess.id === target.id || sess.username === target.username)) {
+          delete state.sessions[tok];
+        }
+      }
+    }
     saveState(state);
     res.json({ ok: true });
   });
@@ -754,20 +794,78 @@ export function registerCoreOpsRoutes(app, { requireAuth, loadState, saveState, 
   app.get('/api/docker/overview', requireAuth, (req, res) => {
     if (req.user?.role === 'subuser') return res.status(403).json({ error: 'Admin access required' });
     const ver = spawnSync('docker', ['--version'], { encoding: 'utf8', timeout: 5000 });
-    if (ver.status !== 0) {
-      return res.json({ installed: false, version: '', containers: [], images: [] });
+    if (ver.error || ver.status !== 0) {
+      return res.json({ installed: false, daemonRunning: false, version: '', containers: [], images: [] });
     }
-    const ps = spawnSync('docker', ['ps', '-a', '--format', '{{json .}}'], { encoding: 'utf8', timeout: 8000 });
-    const imgs = spawnSync('docker', ['images', '--format', '{{json .}}'], { encoding: 'utf8', timeout: 8000 });
+    const composeVer = spawnSync('docker', ['compose', 'version', '--short'], { encoding: 'utf8', timeout: 4000 });
+    const info = spawnSync('docker', ['info', '--format', '{{.ServerVersion}}'], { encoding: 'utf8', timeout: 5000 });
+    const daemonRunning = !info.error && info.status === 0;
+    const daemonError = daemonRunning ? '' : String(info.stderr || info.stdout || info.error?.message || 'Docker daemon unreachable').trim();
+    const ps = daemonRunning ? spawnSync('docker', ['ps', '-a', '--format', '{{json .}}'], { encoding: 'utf8', timeout: 8000 }) : { stdout: '' };
+    const imgs = daemonRunning ? spawnSync('docker', ['images', '--format', '{{json .}}'], { encoding: 'utf8', timeout: 8000 }) : { stdout: '' };
     const parseLines = (out) => String(out || '').split('\n').map((l) => l.trim()).filter(Boolean).map((l) => {
       try { return JSON.parse(l); } catch { return null; }
     }).filter(Boolean);
     res.json({
       installed: true,
+      daemonRunning,
+      daemonError,
       version: String(ver.stdout || '').trim(),
+      composeVersion: composeVer.status === 0 ? `Compose ${String(composeVer.stdout || '').trim()}` : '',
       containers: parseLines(ps.stdout),
       images: parseLines(imgs.stdout),
     });
+  });
+
+  app.post('/api/docker/daemon/start', requireAuth, (req, res) => {
+    if (req.user?.role === 'subuser') return res.status(403).json({ error: 'Admin access required' });
+    const r = spawnSync('systemctl', ['start', 'docker'], { encoding: 'utf8', timeout: 15000 });
+    if (r.error || r.status !== 0) {
+      return res.status(500).json({ error: (r.stderr || r.stdout || r.error?.message || 'Failed to start docker.service').trim() });
+    }
+    res.json({ ok: true });
+  });
+
+  app.post('/api/docker/run', requireAuth, (req, res) => {
+    if (req.user?.role === 'subuser') return res.status(403).json({ error: 'Admin access required' });
+    const image = String(req.body?.image || '').trim();
+    const name = String(req.body?.name || '').trim();
+    const ports = String(req.body?.ports || '').trim();
+    const restartPolicy = ['no', 'always', 'on-failure', 'unless-stopped'].includes(req.body?.restartPolicy) ? req.body.restartPolicy : 'unless-stopped';
+    if (!image || !/^[a-zA-Z0-9._/:@-]{2,120}$/.test(image)) {
+      return res.status(400).json({ error: 'Valid Docker image name required' });
+    }
+    const args = ['run', '-d', '--restart', restartPolicy];
+    if (name) {
+      if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/.test(name)) {
+        return res.status(400).json({ error: 'Invalid container name' });
+      }
+      args.push('--name', name);
+    }
+    if (ports) {
+      if (!/^\d{1,5}:\d{1,5}$/.test(ports)) {
+        return res.status(400).json({ error: 'Ports must use hostPort:containerPort format (e.g. 8080:80)' });
+      }
+      args.push('-p', ports);
+    }
+    args.push(image);
+    const r = spawnSync('docker', args, { encoding: 'utf8', timeout: 120000 });
+    if (r.error || r.status !== 0) {
+      return res.status(500).json({ error: (r.stderr || r.stdout || r.error?.message || 'Docker run failed').trim() });
+    }
+    res.status(201).json({ ok: true, id: String(r.stdout || '').trim() });
+  });
+
+  app.get('/api/docker/containers/:id/logs', requireAuth, (req, res) => {
+    if (req.user?.role === 'subuser') return res.status(403).json({ error: 'Admin access required' });
+    const id = String(req.params.id || '').replace(/[^a-zA-Z0-9_.-]/g, '');
+    const lines = Math.max(10, Math.min(1000, Number(req.query.lines || 200) || 200));
+    if (!id) return res.status(400).json({ error: 'Invalid container ID' });
+    const r = spawnSync('docker', ['logs', '--tail', String(lines), id], { encoding: 'utf8', timeout: 8000 });
+    if (r.error || r.status !== 0) {
+      return res.status(500).json({ error: (r.stderr || r.error?.message || 'Failed to read container logs').trim() });
+    }
+    res.json({ logs: `${r.stdout || ''}${r.stderr || ''}`.trim() });
   });
 
   app.post('/api/docker/containers/:id/:action', requireAuth, (req, res) => {
@@ -779,7 +877,7 @@ export function registerCoreOpsRoutes(app, { requireAuth, loadState, saveState, 
     }
     const args = action === 'rm' ? ['rm', '-f', id] : [action, id];
     const r = spawnSync('docker', args, { encoding: 'utf8', timeout: 15000 });
-    if (r.status !== 0) return res.status(500).json({ error: (r.stderr || r.stdout || 'Docker action failed').trim() });
+    if (r.error || r.status !== 0) return res.status(500).json({ error: (r.stderr || r.stdout || r.error?.message || 'Docker action failed').trim() });
     res.json({ ok: true, output: String(r.stdout || '').trim() });
   });
 
@@ -790,8 +888,17 @@ export function registerCoreOpsRoutes(app, { requireAuth, loadState, saveState, 
       return res.status(400).json({ error: 'Valid Docker image name required (e.g. nginx:alpine)' });
     }
     const r = spawnSync('docker', ['pull', image], { encoding: 'utf8', timeout: 120000 });
-    if (r.status !== 0) return res.status(500).json({ error: (r.stderr || r.stdout || 'Docker pull failed').trim() });
+    if (r.error || r.status !== 0) return res.status(500).json({ error: (r.stderr || r.stdout || r.error?.message || 'Docker pull failed').trim() });
     res.json({ ok: true, output: String(r.stdout || '').trim() });
+  });
+
+  app.delete('/api/docker/images/:id', requireAuth, (req, res) => {
+    if (req.user?.role === 'subuser') return res.status(403).json({ error: 'Admin access required' });
+    const id = String(req.params.id || '').replace(/[^a-zA-Z0-9_.:-]/g, '');
+    if (!id) return res.status(400).json({ error: 'Invalid image ID' });
+    const r = spawnSync('docker', ['rmi', id], { encoding: 'utf8', timeout: 15000 });
+    if (r.error || r.status !== 0) return res.status(500).json({ error: (r.stderr || r.stdout || r.error?.message || 'Docker rmi failed').trim() });
+    res.json({ ok: true });
   });
 
 }

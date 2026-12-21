@@ -112,6 +112,7 @@ const PAGE_PATHS: Record<Page, string> = {
   ssl: "/ssl",
   backups: "/backups",
   apps: "/apps",
+  docker: "/docker",
   software: "/software",
   cron: "/cron",
   logs: "/logs",
@@ -134,6 +135,7 @@ const PAGE_LABELS: Record<Page, string> = {
   ssl: "SSL / TLS",
   backups: "Backups",
   apps: "App & Module Store",
+  docker: "Docker",
   software: "Software & PHP",
   cron: "Cron Jobs",
   logs: "Logs & Monitoring",
@@ -301,6 +303,7 @@ export function PanelProvider({ children }: { children: ReactNode }) {
     setToken(null);
     try {
       localStorage.removeItem("horeki-user");
+      localStorage.removeItem("horeki-user-obj");
     } catch {
       /* ignore */
     }
@@ -336,6 +339,7 @@ export function PanelProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (!loggedIn || !prefs.refresh) return;
     let active = true;
+    let ticks = 0;
     const poll = async () => {
       try {
         const s = await apiFetch<LiveSystemStats>("/api/stats");
@@ -345,12 +349,28 @@ export function PanelProvider({ children }: { children: ReactNode }) {
           ...m,
           cpu: [...m.cpu.slice(-39), s.cpu.usagePercent ?? null],
           mem: [...m.mem.slice(-39), s.memory.percent ?? null],
-          // real net rates (Mbps) when the collector has two samples; otherwise preserve null
           rx: [...m.rx.slice(-39), s.network.rxBps !== null && s.network.rxBps !== undefined ? (s.network.rxBps * 8) / 1e6 : null],
           tx: [...m.tx.slice(-39), s.network.txBps !== null && s.network.txBps !== undefined ? (s.network.txBps * 8) / 1e6 : null],
-          // real per-core utilization from /proc/stat deltas — preserve null if unavailable
           cores: s.cpu.perCore && s.cpu.perCore.length ? s.cpu.perCore : m.cores,
         }));
+        ticks += 1;
+        if (ticks % 4 === 0) {
+          apiFetch<{ user: Partial<User> }>("/api/auth/me")
+            .then((res) => {
+              if (!active || !res?.user?.username) return;
+              setUser((prev) => {
+                const merged: User = {
+                  ...prev,
+                  ...res.user,
+                  role: res.user.role || prev.role,
+                  plan: res.user.role === "subuser" ? "Scoped Tenant" : "Self-Hosted Node",
+                };
+                try { localStorage.setItem("horeki-user-obj", JSON.stringify(merged)); } catch { /* ignore */ }
+                return merged;
+              });
+            })
+            .catch(() => {});
+        }
       } catch {
         if (!getToken() && active) setLoggedIn(false);
       }

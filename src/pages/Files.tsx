@@ -70,8 +70,10 @@ function arrayBufferToBase64(buf: ArrayBuffer): string {
 
 const APPROVED_ROOTS = ["/var/www", "/opt/horeki/apps"] as const;
 
-function clampApprovedPath(raw?: unknown): string {
-  if (typeof raw !== "string" || !raw.trim()) return "/var/www";
+function clampApprovedPath(raw?: unknown, tenantRoot?: string | null): string {
+  const roots: readonly string[] = tenantRoot ? [tenantRoot] : APPROVED_ROOTS;
+  const fallback = tenantRoot || "/var/www";
+  if (typeof raw !== "string" || !raw.trim()) return fallback;
   const parts: string[] = [];
   for (const seg of raw.trim().split("/")) {
     if (!seg || seg === ".") continue;
@@ -79,15 +81,16 @@ function clampApprovedPath(raw?: unknown): string {
     else parts.push(seg);
   }
   const norm = "/" + parts.join("/");
-  for (const root of APPROVED_ROOTS) {
+  for (const root of roots) {
     if (norm === root || norm.startsWith(root + "/")) return norm;
   }
-  return "/var/www";
+  return fallback;
 }
 
 export function Files() {
   const p = usePanel();
-  const [currentDir, setCurrentDir] = useState(() => clampApprovedPath(p.params.path));
+  const tenantRoot = p.user.role === "subuser" ? (p.user.workspaceDir || `/var/www/tenants/${p.user.username}`) : null;
+  const [currentDir, setCurrentDir] = useState(() => clampApprovedPath(p.params.path, tenantRoot));
   const [items, setItems] = useState<FsItem[]>([]);
   const [loading, setLoading] = useState(false);
   const [uploading, setUploading] = useState(false);
@@ -125,10 +128,10 @@ export function Files() {
   };
 
   useEffect(() => {
-    const target = clampApprovedPath(p.params.path);
+    const target = clampApprovedPath(p.params.path, tenantRoot);
     loadDir(target);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [p.params.path]);
+  }, [p.params.path, tenantRoot]);
 
   const loadFtp = async () => {
     try {
@@ -143,7 +146,8 @@ export function Files() {
     if (ftpOpen) loadFtp();
   }, [ftpOpen]);
 
-  const activeRoot = APPROVED_ROOTS.find((r) => currentDir === r || currentDir.startsWith(r + "/")) || "/var/www";
+  const rootsToShow: readonly string[] = tenantRoot ? [tenantRoot] : APPROVED_ROOTS;
+  const activeRoot = rootsToShow.find((r) => currentDir === r || currentDir.startsWith(r + "/")) || (tenantRoot || "/var/www");
   const relSegments = currentDir === activeRoot ? [] : currentDir.slice(activeRoot.length + 1).split("/").filter(Boolean);
   const canGoUp = currentDir !== activeRoot;
   const s = q.trim().toLowerCase();
@@ -329,7 +333,7 @@ export function Files() {
   const goUp = () => {
     if (!canGoUp) return;
     const parent = currentDir.split("/").slice(0, -1).join("/") || activeRoot;
-    loadDir(clampApprovedPath(parent));
+    loadDir(clampApprovedPath(parent, tenantRoot));
   };
 
   return (
@@ -337,13 +341,17 @@ export function Files() {
       <div className="flex flex-col gap-4 md:flex-row md:items-end md:justify-between anim-fade-up">
         <div>
           <p className="text-[11px] font-semibold text-accent uppercase tracking-[0.14em] mb-1.5">Workspace</p>
-          <h1 className="text-2xl font-semibold tracking-tight text-fg">File Manager & SFTP</h1>
-          <p className="text-sm text-fg-3 mt-1">Live server filesystem access & SFTP user provisioning on {p.liveStats?.hostname || "server"}.</p>
+          <h1 className="text-2xl font-semibold tracking-tight text-fg">File Manager{p.user.role === "subuser" ? "" : " & SFTP"}</h1>
+          <p className="text-sm text-fg-3 mt-1">
+            {tenantRoot ? `Isolated workspace (${tenantRoot})` : `Live server filesystem access & SFTP user provisioning on ${p.liveStats?.hostname || "server"}.`}
+          </p>
         </div>
         <div className="flex items-center gap-2 flex-wrap">
-          <Button variant="outline" icon={KeyRound} onClick={() => setFtpOpen(true)}>
-            FTP / SFTP Users
-          </Button>
+          {p.user.role !== "subuser" && (
+            <Button variant="outline" icon={KeyRound} onClick={() => setFtpOpen(true)}>
+              FTP / SFTP Users
+            </Button>
+          )}
           <input
             ref={uploadRef}
             type="file"

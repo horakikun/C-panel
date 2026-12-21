@@ -748,7 +748,13 @@ export function CustomizePage() {
 
             <div className="grid gap-3 sm:grid-cols-2">
               <Field label="Username (lowercase)">
-                <Input value={suUsername} onChange={(e) => setSuUsername(e.target.value)} placeholder="client_alpha" className="font-mono text-xs" />
+                <Input
+                  value={suUsername}
+                  disabled={Boolean(editingSuId)}
+                  onChange={(e) => setSuUsername(e.target.value)}
+                  placeholder="client_alpha"
+                  className="font-mono text-xs"
+                />
               </Field>
               <Field label="Display Name / Brand">
                 <Input value={suDisplay} onChange={(e) => setSuDisplay(e.target.value)} placeholder="Alpha Studio" />
@@ -787,7 +793,7 @@ export function CustomizePage() {
             <div>
               <p className="text-xs font-medium text-fg mb-2">Allowed Panel Modules</p>
               <div className="flex flex-wrap gap-1.5">
-                {(["overview", "domains", "databases", "files", "ssl", "backups", "projects", "analytics", "email", "cron"] as Page[]).map((mod) => {
+                {(["overview", "domains", "databases", "files", "ssl", "backups", "projects", "analytics", "email", "cron", "logs"] as Page[]).map((mod) => {
                   const on = suModules.includes(mod);
                   return (
                     <button
@@ -806,9 +812,23 @@ export function CustomizePage() {
               </div>
             </div>
 
-            <Button size="sm" icon={Plus} loading={creatingSu} disabled={!suUsername.trim() || (!editingSuId && suPassword.length < 6)} onClick={() => void createSubUser()}>
-              {editingSuId ? "Save Tenant Changes" : "Create Scoped Sub-User"}
-            </Button>
+            <div className="flex items-center gap-2">
+              <Button size="sm" icon={Plus} loading={creatingSu} disabled={!suUsername.trim() || (!editingSuId && suPassword.length < 6)} onClick={() => void createSubUser()}>
+                {editingSuId ? "Save Tenant Changes" : "Create Scoped Sub-User"}
+              </Button>
+              {editingSuId && (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => {
+                    setEditingSuId(null);
+                    setSuUsername(""); setSuDisplay(""); setSuEmail(""); setSuPassword(""); setSuDomains("");
+                  }}
+                >
+                  Cancel Edit
+                </Button>
+              )}
+            </div>
           </Card>
 
           <Card className="p-5 space-y-3">

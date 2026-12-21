@@ -31,6 +31,8 @@ export function Overview() {
   const p = usePanel();
   const m = p.metrics;
   const live = p.liveStats;
+  const canOpen = (mod: import("../types").Page) =>
+    p.user.role !== "subuser" || !Array.isArray(p.user.allowedModules) || p.user.allowedModules.includes(mod);
 
   const cpu = live?.cpu.usagePercent ?? m.cpu[m.cpu.length - 1] ?? null;
   const mem = live?.memory.percent ?? m.mem[m.mem.length - 1] ?? null;
@@ -87,7 +89,7 @@ export function Overview() {
           sub={`${cpuCores} vCPU · ${cpuModel}`}
           chip={cpu === null ? "Collecting" : cpu > 80 ? "High" : "Optimal"}
           chipTone={cpu === null ? "neutral" : cpu > 80 ? "warn" : "ok"}
-          onClick={() => p.navigate("logs")}
+          onClick={() => { if (canOpen("logs")) p.navigate("logs"); }}
         >
           <CoresBars values={m.cores} />
         </Kpi>
@@ -100,7 +102,7 @@ export function Overview() {
           sub={mem !== null ? `Live Linux memory · ${mem.toFixed(1)}%` : "Collecting memory sample…"}
           chip={mem === null ? "Collecting" : mem > 85 ? "High" : "Healthy"}
           chipTone={mem === null ? "neutral" : mem > 85 ? "warn" : "ok"}
-          onClick={() => p.navigate("logs")}
+          onClick={() => { if (canOpen("logs")) p.navigate("logs"); }}
           delay={60}
         >
           <div className="w-28 shrink-0">
@@ -117,7 +119,7 @@ export function Overview() {
           sub={live ? `${diskFreeGB} GB available on /` : "Collecting disk stats…"}
           chip={diskPercent === null ? "Collecting" : diskPercent > 85 ? "Low space" : "Healthy"}
           chipTone={diskPercent === null ? "neutral" : diskPercent > 85 ? "warn" : "ok"}
-          onClick={() => p.navigate("files")}
+          onClick={() => { if (canOpen("files")) p.navigate("files"); }}
           delay={120}
         >
           <div className="w-28 shrink-0">
@@ -134,7 +136,7 @@ export function Overview() {
           sub={live ? `TX: ${txMB} MB · Active interfaces` : "Collecting network stats…"}
           chip={live ? "Online" : "Collecting"}
           chipTone={live ? "ok" : "neutral"}
-          onClick={() => p.navigate("logs")}
+          onClick={() => { if (canOpen("logs")) p.navigate("logs"); }}
           delay={180}
         >
           <div className="w-28 shrink-0">
@@ -159,9 +161,11 @@ export function Overview() {
             subtitle={`${hostname} · Live Kernel Info`}
             icon={Server}
             actions={
-              <Button size="sm" variant="ghost" icon={ArrowUpRight} onClick={() => p.navigate("software")}>
-                Stack
-              </Button>
+              canOpen("software") ? (
+                <Button size="sm" variant="ghost" icon={ArrowUpRight} onClick={() => p.navigate("software")}>
+                  Stack
+                </Button>
+              ) : undefined
             }
           />
           <div className="px-5 pb-4 grid grid-cols-2 gap-x-5">

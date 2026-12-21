@@ -104,67 +104,86 @@ function Root() {
   }, []);
 
   if (!p.loggedIn) return <Login />;
+  const isSubuser = p.user.role === "subuser";
+  const blockedSubuser =
+    isSubuser &&
+    Array.isArray(p.user.allowedModules) &&
+    p.page !== "overview" &&
+    !p.user.allowedModules.includes(p.page);
+
   let page: ReactNode;
-  if (p.user.role === "subuser" && Array.isArray(p.user.allowedModules) && !p.user.allowedModules.includes(p.page)) {
-    return <Overview />;
-  }
-  switch (p.page) {
-    case "domains":
-      page = <Domains />;
-      break;
-    case "projects":
-      page = <ProjectsPage />;
-      break;
-    case "analytics":
-      page = <AnalyticsPage />;
-      break;
-    case "databases":
-      page = <Databases />;
-      break;
-    case "files":
-      page = <Files />;
-      break;
-    case "ai":
-      page = <AIPage />;
-      break;
-    case "email":
-      page = <EmailPage />;
-      break;
-    case "ssl":
-      page = <SSL />;
-      break;
-    case "backups":
-      page = <BackupsPage />;
-      break;
-    case "security":
-      page = <SecurityPage />;
-      break;
-    case "software":
-      page = <SoftwarePage />;
-      break;
-    case "cron":
-      page = <CronPage />;
-      break;
-    case "logs":
-      page = <LogsPage />;
-      break;
-    case "terminal":
-      page = <TerminalPage />;
-      break;
-    case "cloudflare":
-      page = <CloudflarePage />;
-      break;
-    case "customize":
-      page = <CustomizePage />;
-      break;
-    case "settings":
-      page = <SettingsPage />;
-      break;
-    case "apps":
-      page = <AppsPage />;
-      break;
-    default:
-      page = <Overview />;
+  if (blockedSubuser) {
+    page = (
+      <div className="glass rounded-2xl p-8 max-w-lg mx-auto text-center space-y-3">
+        <h1 className="text-lg font-semibold text-fg">Module Not Enabled</h1>
+        <p className="text-sm text-fg-3">
+          This section is not enabled for tenant <span className="font-mono text-fg">{p.user.username}</span>.
+        </p>
+        <Button onClick={() => p.navigate("overview")}>Back to Overview</Button>
+      </div>
+    );
+  } else {
+    switch (p.page) {
+      case "domains":
+        page = <Domains />;
+        break;
+      case "projects":
+        page = <ProjectsPage />;
+        break;
+      case "analytics":
+        page = <AnalyticsPage />;
+        break;
+      case "databases":
+        page = <Databases />;
+        break;
+      case "files":
+        page = <Files />;
+        break;
+      case "ai":
+        page = <AIPage />;
+        break;
+      case "email":
+        page = <EmailPage />;
+        break;
+      case "ssl":
+        page = <SSL />;
+        break;
+      case "backups":
+        page = <BackupsPage />;
+        break;
+      case "security":
+        page = <SecurityPage />;
+        break;
+      case "docker":
+        page = <DockerPage />;
+        break;
+      case "software":
+        page = <SoftwarePage />;
+        break;
+      case "cron":
+        page = <CronPage />;
+        break;
+      case "logs":
+        page = <LogsPage />;
+        break;
+      case "terminal":
+        page = <TerminalPage />;
+        break;
+      case "cloudflare":
+        page = <CloudflarePage />;
+        break;
+      case "customize":
+        page = <CustomizePage />;
+        break;
+      case "settings":
+        page = <SettingsPage />;
+        break;
+      case "apps":
+        page = <AppsPage />;
+        break;
+      default:
+        page = <Overview />;
+    }
   }
   return (
     <Shell>
