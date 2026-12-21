@@ -71,6 +71,7 @@ export function CustomizePage() {
   const [suTerminal, setSuTerminal] = useState<"disabled" | "jailed">("disabled");
   const [suModules, setSuModules] = useState<Page[]>(["overview", "domains", "databases", "files", "ssl", "backups"]);
   const [creatingSu, setCreatingSu] = useState(false);
+  const [editingSuId, setEditingSuId] = useState<string | null>(null);
   const [provisioningId, setProvisioningId] = useState<string | null>(null);
 
   const importRef = useRef<HTMLInputElement>(null);
@@ -179,11 +180,28 @@ export function CustomizePage() {
     }
   };
 
+  const startEditSubUser = (u: SubUserAccount) => {
+    setEditingSuId(u.id);
+    setSuUsername(u.username);
+    setSuDisplay(u.displayName);
+    setSuEmail(u.email);
+    setSuPassword("");
+    setSuDomains((u.scopedDomains || []).join(", "));
+    setSuCpu(String(u.quotas?.cpuPct ?? 25));
+    setSuRam(String(u.quotas?.ramMB ?? 512));
+    setSuDisk(String(u.quotas?.diskMB ?? 5120));
+    setSuMaxSites(String(u.quotas?.maxSites ?? 3));
+    setSuMaxDbs(String(u.quotas?.maxDbs ?? 3));
+    setSuTerminal(u.terminalPolicy || "disabled");
+    setSuModules(u.allowedModules || ["overview", "domains", "databases", "files", "ssl", "backups"]);
+  };
+
   const createSubUser = async () => {
     setCreatingSu(true);
     try {
-      const res = await apiFetch<{ subUser: SubUserAccount }>("/api/subusers", {
-        method: "POST",
+      const isEdit = Boolean(editingSuId);
+      const res = await apiFetch<{ subUser: SubUserAccount }>(isEdit ? `/api/subusers/${editingSuId}` : "/api/subusers", {
+        method: isEdit ? "PUT" : "POST",
         body: JSON.stringify({
           username: suUsername,
           displayName: suDisplay || suUsername,
@@ -201,9 +219,10 @@ export function CustomizePage() {
           },
         }),
       });
-      setSubUsers((prev) => [res.subUser, ...prev]);
+      setSubUsers((prev) => isEdit ? prev.map((x) => x.id === res.subUser.id ? res.subUser : x) : [res.subUser, ...prev]);
+      setEditingSuId(null);
       setSuUsername(""); setSuDisplay(""); setSuEmail(""); setSuPassword(""); setSuDomains("");
-      p.toast("Sub-user created", `${res.subUser.username} scoped to ${res.subUser.workspaceDir}`, "ok");
+      p.toast(isEdit ? "Sub-user updated" : "Sub-user created", `${res.subUser.username} scoped to ${res.subUser.workspaceDir}`, "ok");
     } catch (err: unknown) {
       p.toast("Creation failed", err instanceof Error ? err.message : "Error", "bad");
     } finally {
@@ -787,8 +806,8 @@ export function CustomizePage() {
               </div>
             </div>
 
-            <Button size="sm" icon={Plus} loading={creatingSu} disabled={!suUsername.trim() || suPassword.length < 6} onClick={() => void createSubUser()}>
-              Create Scoped Sub-User
+            <Button size="sm" icon={Plus} loading={creatingSu} disabled={!suUsername.trim() || (!editingSuId && suPassword.length < 6)} onClick={() => void createSubUser()}>
+              {editingSuId ? "Save Tenant Changes" : "Create Scoped Sub-User"}
             </Button>
           </Card>
 
@@ -814,9 +833,12 @@ export function CustomizePage() {
                     <span className="px-1.5 py-0.5 rounded bg-hover">Shell: {u.terminalPolicy}</span>
                   </div>
                   <div className="flex items-center justify-between pt-1">
-                    <Button size="sm" variant="outline" loading={provisioningId === u.id} onClick={() => void provisionSubUser(u.id)}>
-                      {u.linuxProvisioned ? "Re-Sync Sandbox" : "Provision Linux Sandbox"}
-                    </Button>
+                    <div className="flex items-center gap-1.5">
+                      <Button size="sm" variant="outline" onClick={() => startEditSubUser(u)}>Edit</Button>
+                      <Button size="sm" variant="outline" loading={provisioningId === u.id} onClick={() => void provisionSubUser(u.id)}>
+                        {u.linuxProvisioned ? "Re-Sync" : "Provision"}
+                      </Button>
+                    </div>
                     <IconBtn icon={Trash2} label="Delete sub-user" className="h-7 w-7 hover:text-bad" onClick={() => void deleteSubUser(u.id)} />
                   </div>
                 </div>

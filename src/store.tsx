@@ -173,6 +173,8 @@ export function PanelProvider({ children }: { children: ReactNode }) {
   const [loggedIn, setLoggedIn] = useState<boolean>(() => !!getToken());
   const [user, setUser] = useState<User>(() => {
     try {
+      const raw = localStorage.getItem("horeki-user-obj");
+      if (raw) return { ...M.user, ...JSON.parse(raw) };
       const saved = localStorage.getItem("horeki-user");
       return saved ? { ...M.user, username: saved } : M.user;
     } catch {
@@ -199,6 +201,26 @@ export function PanelProvider({ children }: { children: ReactNode }) {
     typeof window !== "undefined" ? pageFromPath(window.location.pathname) : "overview"
   );
   const [params, setParams] = useState<NavParams>({});
+  useEffect(() => {
+    if (!loggedIn) return;
+    apiFetch<{ user: Partial<User> }>("/api/auth/me")
+      .then((res) => {
+        if (res?.user?.username) {
+          setUser((prev) => {
+            const merged: User = {
+              ...prev,
+              ...res.user,
+              role: res.user.role || prev.role,
+              plan: res.user.role === "subuser" ? "Scoped Tenant" : "Self-Hosted Node",
+            };
+            try { localStorage.setItem("horeki-user-obj", JSON.stringify(merged)); } catch { /* ignore */ }
+            return merged;
+          });
+        }
+      })
+      .catch(() => {});
+  }, [loggedIn]);
+
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [aiOpen, setAiOpen] = useState(false);
@@ -244,17 +266,27 @@ export function PanelProvider({ children }: { children: ReactNode }) {
   /* real backend auth */
   const login = useCallback(
     async (username: string, password: string, remember: boolean) => {
-      const data = await apiFetch<{ token: string; user: { username: string; email: string } }>("/api/auth/login", {
+      const data = await apiFetch<{ token: string; user: Partial<User> & { username: string; email: string } }>("/api/auth/login", {
         method: "POST",
         body: JSON.stringify({ username, password }),
       });
       setToken(data.token);
-      setUser({ ...M.user, username: data.user.username, email: data.user.email, plan: "Self-Hosted Node" });
+      const nextUser: User = {
+        ...M.user,
+        ...data.user,
+        username: data.user.username,
+        name: data.user.name || data.user.username,
+        email: data.user.email,
+        role: data.user.role || "System Administrator",
+        plan: data.user.role === "subuser" ? "Scoped Tenant" : "Self-Hosted Node",
+      };
+      setUser(nextUser);
       setLoggedIn(true);
-      const nextPage = typeof window !== "undefined" ? pageFromPath(window.location.pathname) : "overview";
+      const nextPage = data.user.role === "subuser" ? "overview" : (typeof window !== "undefined" ? pageFromPath(window.location.pathname) : "overview");
       setPage(nextPage);
       setParams({});
       try {
+        localStorage.setItem("horeki-user-obj", JSON.stringify(nextUser));
         if (remember) localStorage.setItem("horeki-user", data.user.username);
       } catch {
         /* ignore */

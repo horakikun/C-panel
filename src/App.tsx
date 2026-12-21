@@ -17,6 +17,7 @@ import { LogsPage } from "./pages/Monitoring";
 import { CloudflarePage } from "./pages/Cloudflare";
 import { TerminalPage } from "./pages/Terminal";
 import { AppsPage } from "./pages/Apps";
+import { DockerPage } from "./pages/Docker";
 import { AIChatDrawer } from "./components/ai";
 import { Button, Logo, ToneIcon } from "./components/ui";
 
@@ -104,6 +105,9 @@ function Root() {
 
   if (!p.loggedIn) return <Login />;
   let page: ReactNode;
+  if (p.user.role === "subuser" && Array.isArray(p.user.allowedModules) && !p.user.allowedModules.includes(p.page)) {
+    return <Overview />;
+  }
   switch (p.page) {
     case "domains":
       page = <Domains />;

@@ -34,7 +34,7 @@ export const PAGE_META: Record<Page, { label: string; icon: IconType; hint: stri
 const NAV: { section: string; items: Page[] }[] = [
   { section: "Workspace", items: ["overview", "domains", "projects", "analytics", "databases", "files", "ai", "email"] },
   { section: "Security", items: ["ssl", "backups", "security"] },
-  { section: "Server", items: ["apps", "software", "cron", "logs", "terminal", "cloudflare", "customize", "settings"] },
+  { section: "Server", items: ["apps", "docker", "software", "cron", "logs", "terminal", "cloudflare", "customize", "settings"] },
 ];
 
 function fmtGB(bytes: number) {
@@ -231,7 +231,7 @@ function SidebarContent({ collapsed }: { collapsed: boolean }) {
               {!collapsed && (
                 <div className="min-w-0 flex-1 text-left">
                   <p className="text-sm font-medium text-fg truncate">{p.user.username}</p>
-                  <p className="text-[11px] text-fg-3 truncate">{p.user.role}</p>
+                  <p className="text-[11px] text-fg-3 truncate">{p.user.role === "subuser" ? "Scoped Tenant" : p.user.role}</p>
                 </div>
               )}
             </button>

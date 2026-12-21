@@ -134,11 +134,15 @@ export function registerDatabaseRoutes(app, { requireAuth, loadState, saveState,
     return db;
   }
 
-  app.get('/api/databases', requireAuth, (_req, res) => {
+  app.get('/api/databases', requireAuth, (req, res) => {
     const state = loadState();
     const engines = probeEngines();
-    const list = (state.databases || []).map((db) => refreshDbMeta(db, engines));
+    let list = (state.databases || []).map((db) => refreshDbMeta(db, engines));
     saveState(state);
+    if (req.user?.role === 'subuser') {
+      const allowed = new Set(req.user.scopedDatabases || []);
+      list = list.filter((db) => allowed.has(db.name) || db.owner === req.user.username);
+    }
     res.json({ databases: list, engines });
   });
 

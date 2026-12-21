@@ -17,7 +17,8 @@ export type Page =
   | "security"
   | "customize"
   | "settings"
-  | "apps";
+  | "apps"
+  | "docker";
 
 export type DomainStatus = "active" | "provisioning" | "suspended";
 
@@ -142,6 +143,12 @@ export interface User {
   role: string;
   plan: string;
   email: string;
+  allowedModules?: Page[];
+  workspaceDir?: string;
+  quotas?: SubUserQuotas;
+  panelTitle?: string;
+  accentColor?: string;
+  terminalPolicy?: "disabled" | "jailed";
 }
 
 export interface Toast {

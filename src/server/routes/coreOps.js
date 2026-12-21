@@ -606,7 +606,7 @@ export function registerCoreOpsRoutes(app, { requireAuth, loadState, saveState, 
   function hashSubPassword(password) {
     const salt = crypto.randomBytes(16).toString('hex');
     const derived = crypto.scryptSync(String(password), salt, 64).toString('hex');
-    return `scrypt:${salt}:${derived}`;
+    return `scrypt$${salt}$${derived}`;
   }
 
   function sanitizeSubUserOut(u) {
@@ -747,6 +747,51 @@ export function registerCoreOpsRoutes(app, { requireAuth, loadState, saveState, 
     } catch (err) {
       res.status(500).json({ error: err.message || 'OS sandbox provisioning failed' });
     }
+  });
+
+
+  // ── 10. Docker Container & Image Manager (v4.3 — Admin Only) ──
+  app.get('/api/docker/overview', requireAuth, (req, res) => {
+    if (req.user?.role === 'subuser') return res.status(403).json({ error: 'Admin access required' });
+    const ver = spawnSync('docker', ['--version'], { encoding: 'utf8', timeout: 5000 });
+    if (ver.status !== 0) {
+      return res.json({ installed: false, version: '', containers: [], images: [] });
+    }
+    const ps = spawnSync('docker', ['ps', '-a', '--format', '{{json .}}'], { encoding: 'utf8', timeout: 8000 });
+    const imgs = spawnSync('docker', ['images', '--format', '{{json .}}'], { encoding: 'utf8', timeout: 8000 });
+    const parseLines = (out) => String(out || '').split('\n').map((l) => l.trim()).filter(Boolean).map((l) => {
+      try { return JSON.parse(l); } catch { return null; }
+    }).filter(Boolean);
+    res.json({
+      installed: true,
+      version: String(ver.stdout || '').trim(),
+      containers: parseLines(ps.stdout),
+      images: parseLines(imgs.stdout),
+    });
+  });
+
+  app.post('/api/docker/containers/:id/:action', requireAuth, (req, res) => {
+    if (req.user?.role === 'subuser') return res.status(403).json({ error: 'Admin access required' });
+    const id = String(req.params.id || '').replace(/[^a-zA-Z0-9_.-]/g, '');
+    const action = String(req.params.action || '');
+    if (!id || !['start', 'stop', 'restart', 'rm'].includes(action)) {
+      return res.status(400).json({ error: 'Invalid container ID or action' });
+    }
+    const args = action === 'rm' ? ['rm', '-f', id] : [action, id];
+    const r = spawnSync('docker', args, { encoding: 'utf8', timeout: 15000 });
+    if (r.status !== 0) return res.status(500).json({ error: (r.stderr || r.stdout || 'Docker action failed').trim() });
+    res.json({ ok: true, output: String(r.stdout || '').trim() });
+  });
+
+  app.post('/api/docker/pull', requireAuth, (req, res) => {
+    if (req.user?.role === 'subuser') return res.status(403).json({ error: 'Admin access required' });
+    const image = String(req.body?.image || '').trim();
+    if (!image || !/^[a-zA-Z0-9._/:@-]{2,120}$/.test(image)) {
+      return res.status(400).json({ error: 'Valid Docker image name required (e.g. nginx:alpine)' });
+    }
+    const r = spawnSync('docker', ['pull', image], { encoding: 'utf8', timeout: 120000 });
+    if (r.status !== 0) return res.status(500).json({ error: (r.stderr || r.stdout || 'Docker pull failed').trim() });
+    res.json({ ok: true, output: String(r.stdout || '').trim() });
   });
 
 }

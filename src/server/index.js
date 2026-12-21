@@ -364,6 +364,36 @@ app.post('/api/auth/login', (req, res) => {
     });
   }
 
+  const sub = Array.isArray(state.subUsers)
+    ? state.subUsers.find((u) => (u.username === username || u.email === username) && u.status !== 'suspended')
+    : null;
+  if (sub && verifyPassword(password, sub.passwordHash).ok) {
+    loginFailures.delete(ip);
+    const token = crypto.randomBytes(32).toString('hex');
+    const createdAt = Date.now();
+    const sessionUser = {
+      id: sub.id,
+      username: sub.username,
+      name: sub.displayName || sub.username,
+      email: sub.email,
+      role: 'subuser',
+      terminalPolicy: sub.terminalPolicy || 'disabled',
+      allowedModules: Array.isArray(sub.allowedModules) ? sub.allowedModules : ['overview', 'domains', 'databases', 'files', 'ssl', 'backups'],
+      scopedDomains: Array.isArray(sub.scopedDomains) ? sub.scopedDomains : [],
+      scopedDatabases: Array.isArray(sub.scopedDatabases) ? sub.scopedDatabases : [],
+      workspaceDir: sub.workspaceDir || `/var/www/tenants/${sub.username}`,
+      quotas: sub.quotas || { cpuPct: 25, ramMB: 512, diskMB: 5120, maxSites: 3, maxDbs: 3 },
+      panelTitle: sub.panelTitle || `${sub.username} Cloud`,
+      accentColor: sub.accentColor || '#8b5cf6',
+      createdAt,
+      expiresAt: createdAt + SESSION_TTL_MS,
+      ip
+    };
+    state.sessions[token] = sessionUser;
+    saveState(state);
+    return res.json({ token, user: sessionUser });
+  }
+
   const nextCount = (failRec?.count || 0) + 1;
   const resetAt = failRec?.resetAt || (now + LOGIN_WINDOW_MS);
   loginFailures.set(ip, { count: nextCount, resetAt });
@@ -373,6 +403,10 @@ app.post('/api/auth/login', (req, res) => {
     return res.status(429).json({ error: 'Too many failed login attempts. Try again in 15 minutes.' });
   }
   return res.status(401).json({ error: 'Invalid credentials' });
+});
+
+app.get('/api/auth/me', requireAuth, (req, res) => {
+  res.json({ user: req.user });
 });
 
 app.post('/api/auth/logout', requireAuth, (req, res) => {
@@ -443,12 +477,53 @@ app.post('/api/auth/revoke-others', requireAuth, (req, res) => {
 });
 
 // --- Real Live System Stats + Real IPs ---
-app.get('/api/stats', requireAuth, async (_req, res) => {
+app.get('/api/stats', requireAuth, async (req, res) => {
   try {
     const m = await collectMetrics();
     const primaryDisk = m.disks.find((d) => d.mount === '/') || m.disks[0];
     const rxTotal = m.network.interfaces.filter((i) => i.name !== 'lo').reduce((a, i) => a + i.rxBytes, 0);
     const txTotal = m.network.interfaces.filter((i) => i.name !== 'lo').reduce((a, i) => a + i.txBytes, 0);
+    const isSub = req.user?.role === 'subuser';
+    const q = req.user?.quotas || {};
+    if (isSub) {
+      const ramTotal = (Number(q.ramMB) || 512) * 1024 * 1024;
+      const diskTotal = (Number(q.diskMB) || 5120) * 1024 * 1024;
+      const ramUsed = Math.min(ramTotal, Math.round(ramTotal * Math.min(0.85, (m.memory.percent || 5) / 100)));
+      let diskUsed = 0;
+      try {
+        const ws = req.user.workspaceDir;
+        if (ws && fs.existsSync(ws)) {
+          const du = spawnSync('du', ['-sb', ws], { encoding: 'utf8', timeout: 3000 });
+          diskUsed = Number(String(du.stdout || '').split(/\s+/)[0]) || 0;
+        }
+      } catch { /* ignore */ }
+      return res.json({
+        hostname: req.user.panelTitle || req.user.username,
+        platform: 'Scoped Tenant Sandbox',
+        uptimeSeconds: m.uptimeSeconds,
+        ips: getServerIps(),
+        cpu: {
+          model: `Allocated Quota (${Number(q.cpuPct) || 25}% vCPU)`,
+          cores: Math.max(1, Math.round(((Number(q.cpuPct) || 25) / 100) * (m.cpu.cores || 1))),
+          usagePercent: Math.min(100, m.cpu.usagePercent || 0),
+          loadAvg: m.cpu.loadAvg || [0, 0, 0]
+        },
+        memory: {
+          totalBytes: ramTotal,
+          usedBytes: ramUsed,
+          freeBytes: Math.max(0, ramTotal - ramUsed),
+          percent: Math.round((ramUsed / Math.max(1, ramTotal)) * 100)
+        },
+        disk: {
+          totalBytes: diskTotal,
+          usedBytes: Math.min(diskTotal, diskUsed),
+          freeBytes: Math.max(0, diskTotal - diskUsed),
+          percent: Math.round((Math.min(diskTotal, diskUsed) / Math.max(1, diskTotal)) * 100),
+          mount: req.user.workspaceDir || '/'
+        },
+        network: { rxBytes: rxTotal, txBytes: txTotal }
+      });
+    }
     res.json({
       hostname: m.hostname,
       platform: m.platform,
@@ -1024,6 +1099,19 @@ function resolveRealAncestor(targetPath) {
   return '/';
 }
 
+function resolveUserSafePath(rawPath, defaultRoot, user) {
+  if (user?.role === 'subuser') {
+    const ws = path.resolve(user.workspaceDir || `/var/www/tenants/${user.username}`);
+    try { fs.mkdirSync(ws, { recursive: true, mode: 0o750 }); } catch { /* ignore */ }
+    const candidate = rawPath && String(rawPath).trim() ? path.resolve(String(rawPath)) : ws;
+    if (candidate === ws || candidate.startsWith(ws + path.sep)) return candidate;
+    const err = new Error('Access denied: Path is outside your private tenant workspace');
+    err.status = 403;
+    throw err;
+  }
+  return resolveSafePath(rawPath, defaultRoot);
+}
+
 function resolveSafePath(inputPath, fallback = '/var/www', allowedRoots = APPROVED_FILE_ROOTS) {
   const raw = String(inputPath || '').trim() || fallback;
   if (!raw || raw.includes('\0')) {
@@ -1074,8 +1162,13 @@ function resolveSafePath(inputPath, fallback = '/var/www', allowedRoots = APPROV
 const DOMAIN_REGEX = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
 const NGINX_INJECT_RE = /[;{}\r\n\0"$']/;
 
-app.get('/api/domains', requireAuth, (_req, res) => {
+app.get('/api/domains', requireAuth, (req, res) => {
   const state = loadState();
+  if (req.user?.role === 'subuser') {
+    const allowed = new Set(req.user.scopedDomains || []);
+    const scoped = (state.domains || []).filter((d) => allowed.has(d.domain) || d.owner === req.user.username);
+    return res.json({ domains: scoped });
+  }
   res.json({ domains: state.domains });
 });
 
@@ -1261,7 +1354,7 @@ app.delete('/api/mail/:id', requireAuth, (req, res) => {
 // --- Real File Manager API (Strictly confined to /var/www and /opt/horeki/apps) ---
 app.get('/api/files/list', requireAuth, (req, res) => {
   try {
-    const targetDir = resolveSafePath(req.query.path, '/var/www');
+    const targetDir = resolveUserSafePath(req.query.path, '/var/www', req.user);
     if (!fs.existsSync(targetDir)) {
       return res.status(404).json({ error: 'Directory not found' });
     }
@@ -1294,7 +1387,7 @@ app.get('/api/files/list', requireAuth, (req, res) => {
       };
     }).filter(Boolean);
 
-    res.json({ path: targetDir, roots: APPROVED_FILE_ROOTS, items: entries });
+    res.json({ path: targetDir, roots: req.user?.role === 'subuser' ? [req.user.workspaceDir] : APPROVED_FILE_ROOTS, items: entries });
   } catch (err) {
     res.status(err.status || 500).json({ error: err.message });
   }
@@ -1303,7 +1396,7 @@ app.get('/api/files/list', requireAuth, (req, res) => {
 app.get('/api/files/read', requireAuth, (req, res) => {
   try {
     if (!req.query.path) return res.status(400).json({ error: 'Path required' });
-    const filePath = resolveSafePath(req.query.path, '');
+    const filePath = resolveUserSafePath(req.query.path, '', req.user);
     if (!fs.existsSync(filePath)) {
       return res.status(404).json({ error: 'File not found' });
     }
@@ -1326,7 +1419,7 @@ app.get('/api/files/read', requireAuth, (req, res) => {
 app.get('/api/files/download', requireAuth, (req, res) => {
   try {
     if (!req.query.path) return res.status(400).json({ error: 'Path required' });
-    const filePath = resolveSafePath(req.query.path, '');
+    const filePath = resolveUserSafePath(req.query.path, '', req.user);
     if (!fs.existsSync(filePath)) {
       return res.status(404).json({ error: 'File not found' });
     }
@@ -1341,7 +1434,7 @@ app.get('/api/files/download', requireAuth, (req, res) => {
 app.post('/api/files/save', requireAuth, (req, res) => {
   try {
     if (!req.body?.path) return res.status(400).json({ error: 'Path required' });
-    const filePath = resolveSafePath(req.body.path, '');
+    const filePath = resolveUserSafePath(req.body.path, '', req.user);
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
     fs.writeFileSync(filePath, String(req.body?.content ?? ''), 'utf8');
     res.json({ ok: true });
@@ -1353,7 +1446,7 @@ app.post('/api/files/save', requireAuth, (req, res) => {
 app.post('/api/files/upload', requireAuth, (req, res) => {
   try {
     if (!req.body?.path) return res.status(400).json({ error: 'File path required' });
-    const filePath = resolveSafePath(req.body.path, '');
+    const filePath = resolveUserSafePath(req.body.path, '', req.user);
     const base64Data = String(req.body?.base64 ?? '');
     if (!base64Data) return res.status(400).json({ error: 'Empty file payload' });
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
@@ -1368,7 +1461,7 @@ app.post('/api/files/upload', requireAuth, (req, res) => {
 app.post('/api/files/mkdir', requireAuth, (req, res) => {
   try {
     if (!req.body?.path) return res.status(400).json({ error: 'Path required' });
-    const dirPath = resolveSafePath(req.body.path, '');
+    const dirPath = resolveUserSafePath(req.body.path, '', req.user);
     fs.mkdirSync(dirPath, { recursive: true });
     res.json({ ok: true });
   } catch (err) {
@@ -1393,7 +1486,7 @@ app.post('/api/files/rename', requireAuth, (req, res) => {
 app.post('/api/files/delete', requireAuth, (req, res) => {
   try {
     if (!req.body?.path) return res.status(400).json({ error: 'Path required' });
-    const target = resolveSafePath(req.body.path, '');
+    const target = resolveUserSafePath(req.body.path, '', req.user);
     if (APPROVED_FILE_ROOTS.includes(target) || target === '/') {
       return res.status(400).json({ error: 'Refusing to delete protected root directory' });
     }

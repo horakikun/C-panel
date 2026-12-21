@@ -370,7 +370,7 @@ export function Files() {
         <div className="flex flex-col gap-3 md:flex-row md:items-center px-4 pt-4 pb-3 border-b border-line">
           <div className="flex items-center gap-1.5 text-sm min-w-0 overflow-x-auto">
             <div className="flex items-center gap-1 mr-1 shrink-0">
-              {APPROVED_ROOTS.map((r) => (
+              {(tenantRoot ? [tenantRoot] : APPROVED_ROOTS).map((r) => (
                 <button
                   key={r}
                   type="button"
