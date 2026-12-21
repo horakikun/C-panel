@@ -72,7 +72,8 @@ build_dist() {  # builds into dist.new, then swaps: dist -> dist.prev, dist.new 
     set -euo pipefail
     cd "$APP_DIR"
     rm -rf dist.new
-    npm run build -- --outDir dist.new --logLevel warn
+    npx tsc -b
+    npx vite build --outDir dist.new --logLevel warn
     node deploy/build-info.mjs dist.new 2>/dev/null || true
     rm -rf dist.prev
     if [[ -d dist ]]; then mv dist dist.prev; fi
@@ -121,6 +122,9 @@ cmd_update() {
   fi
   after="$(lock_hash)"
   if [[ "$before" != "$after" ]]; then info "Dependencies changed"; npm_install; fi
+  if [[ -f "$APP_DIR/src/pages/Studio.tsx" ]] && ! as_app git -C "$APP_DIR" ls-files --error-unmatch src/pages/Studio.tsx >/dev/null 2>&1; then
+    rm -f "$APP_DIR/src/pages/Studio.tsx"
+  fi
   info "Rebuilding"
   build_dist
   nginx_ctl
