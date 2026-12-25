@@ -434,7 +434,7 @@ export function BackupsPage() {
     apiFetch<{ schedule?: { daily: boolean; weekly: boolean; monthly: boolean; retentionDays: number } }>("/api/backups")
       .then((res) => { if (res.schedule) setSched(res.schedule); })
       .catch(() => {});
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+     
   }, [p.params]);
 
   const saveSched = async (next: typeof sched) => {
