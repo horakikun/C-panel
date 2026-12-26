@@ -14,6 +14,7 @@ import { registerProjectRoutes } from './routes/projects.js';
 import { registerAnalyticsRoutes } from './routes/analytics.js';
 import { registerCoreOpsRoutes } from './routes/coreOps.js';
 import { registerScopedCloudflareRoutes } from './routes/cloudflareScoped.js';
+import { registerMailRoutes } from './routes/mailOps.js';
 
 
 const PORT = Number(process.env.HOREKI_API_PORT || 8091);
@@ -1394,41 +1395,7 @@ app.delete('/api/domains/:id', requireAuth, (req, res) => {
   res.json({ ok: true, removedVhost: true, keptDocumentRoot: true, root: removed.root });
 });
 
-// --- Real Mailbox Accounts ---
-app.get('/api/mail', requireAuth, (_req, res) => {
-  const state = loadState();
-  res.json({ emails: state.emails });
-});
-
-app.post('/api/mail', requireAuth, (req, res) => {
-  const { address, quota = 1024 } = req.body || {};
-  const cleanAddr = String(address || '').trim().toLowerCase();
-  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanAddr)) {
-    return res.status(400).json({ error: 'Valid email address required' });
-  }
-
-  const state = loadState();
-  const record = {
-    id: crypto.randomUUID(),
-    address: cleanAddr,
-    domain: cleanAddr.split('@')[1] || '',
-    quota: Number(quota) || 1024,
-    used: 0,
-    forwarders: [],
-    status: 'active',
-    createdAt: new Date().toISOString()
-  };
-  state.emails.push(record);
-  saveState(state);
-  res.json({ email: record });
-});
-
-app.delete('/api/mail/:id', requireAuth, (req, res) => {
-  const state = loadState();
-  state.emails = state.emails.filter((e) => e.id !== req.params.id);
-  saveState(state);
-  res.json({ ok: true });
-});
+// --- Mail Stack Routes registered via registerMailRoutes ---
 
 // --- Real File Manager API (Strictly confined to /var/www and /opt/horeki/apps) ---
 app.get('/api/files/list', requireAuth, (req, res) => {
@@ -2775,6 +2742,7 @@ registerProjectRoutes(app, { requireAuth, requireStreamAuth, loadState, saveStat
 registerAnalyticsRoutes(app, { requireAuth, loadState, saveState });
 registerCoreOpsRoutes(app, { requireAuth, loadState, saveState, resolveSafePath, resolveUserSafePath });
 registerScopedCloudflareRoutes(app, { requireAuth, loadState, saveState, panelPort: PORT });
+registerMailRoutes(app, { requireAuth, loadState, saveState, getServerIps, DATA_DIR });
 
 function recordBackendCrash(source, err) {
   try {

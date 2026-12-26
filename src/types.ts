@@ -144,6 +144,8 @@ export interface User {
   plan: string;
   email: string;
   allowedModules?: Page[];
+  scopedDomains?: string[];
+  scopedDatabases?: string[];
   workspaceDir?: string;
   quotas?: SubUserQuotas;
   panelTitle?: string;

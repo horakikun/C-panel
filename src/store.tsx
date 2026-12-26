@@ -73,7 +73,7 @@ export interface PanelValue {
   updateAssistant: (id: string, patch: Partial<Assistant>) => void;
   detachAssistant: (id: string) => void;
   emails: EmailAccount[];
-  addEmail: (e: Omit<EmailAccount, "id" | "used" | "forwarders" | "status">) => void;
+  addEmail: (e: Omit<EmailAccount, "id" | "used" | "forwarders" | "status"> & { password?: string }) => void;
   updateEmail: (id: string, patch: Partial<EmailAccount>) => void;
   deleteEmail: (id: string) => void;
   crons: CronJob[];
@@ -521,15 +521,15 @@ export function PanelProvider({ children }: { children: ReactNode }) {
 
   /* real mail actions */
   const addEmail = useCallback(
-    (e: Omit<EmailAccount, "id" | "used" | "forwarders" | "status">) => {
-      apiFetch<{ email: EmailAccount }>("/api/mail", {
+    (e: Omit<EmailAccount, "id" | "used" | "forwarders" | "status"> & { password?: string }) => {
+      apiFetch<{ email: EmailAccount; syncNotes?: string[] }>("/api/mail", {
         method: "POST",
-        body: JSON.stringify({ address: e.address, quota: e.quota }),
+        body: JSON.stringify({ address: e.address, password: e.password, quota: e.quota }),
       })
         .then((res) => {
           setEmails((l) => [res.email, ...l]);
-          addActivity(`Mailbox ${e.address} created`, "ok");
-          toast(`Mailbox ${e.address} created`, "Saved in server mail directory", "ok");
+          addActivity(`Mailbox ${e.address} provisioned`, "ok");
+          toast(`Mailbox ${e.address} ready`, res.syncNotes?.join(" · ") || "Saved & synced with mail stack", "ok");
         })
         .catch((err) => toast("Mailbox failed", err.message, "bad"));
     },

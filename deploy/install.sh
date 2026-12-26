@@ -266,6 +266,22 @@ location = /index.html {
     expires -1;
     try_files \$uri =404;
 }
+location = /webmail {
+    return 301 /webmail/;
+}
+location ^~ /webmail/data/ {
+    deny all;
+}
+location ^~ /webmail/ {
+    alias /var/www/webmail/;
+    index index.php;
+    try_files \$uri \$uri/ /webmail/index.php?\$args;
+    location ~ \\.php\$ {
+        include fastcgi_params;
+        fastcgi_param SCRIPT_FILENAME \$request_filename;
+        fastcgi_pass unix:/run/php/php8.3-fpm.sock;
+    }
+}
 location / {
     try_files \$uri \$uri/ /index.html;
 }

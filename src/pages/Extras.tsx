@@ -1,51 +1,270 @@
 import { useEffect, useState } from "react";
 import {
-  Activity, AlertTriangle, Archive, Bell, Boxes, Check, Clock, Database, Download, Globe, HardDrive, KeyRound, Lock, Mail, MemoryStick,
-  Palette, Pause, Play, Plus, Power, RefreshCw, RotateCcw, Save, Server, ShieldCheck, Smartphone, Trash2, Upload,
+  Activity, AlertTriangle, Archive, Bell, Boxes, Check, Clock, Database, Download, ExternalLink, Globe, HardDrive, KeyRound, Lock, Mail, MemoryStick,
+  Palette, Pause, Play, Plus, Power, RefreshCw, RotateCcw, Save, Send, Server, ShieldCheck, Smartphone, Trash2, Upload,
 } from "lucide-react";
 import { usePanel } from "../store";
 import { apiFetch, getToken } from "../utils/api";
 import { fmtMB, minutesAgo, randomPassword, relTime } from "../data/mock";
 import type { Backup, CronJob, EmailAccount } from "../types";
-import { Badge, Button, Card, CardHeader, ConfirmModal, Field, IconBtn, Input, KV, Modal, PageHeader, PasswordInput, Progress, RadioCard, Select, Stat, Td, Th, Toggle, StrengthMeter } from "../components/ui";
+import { Badge, Button, Card, CardHeader, ConfirmModal, CopyButton, Field, IconBtn, Input, KV, Modal, PageHeader, PasswordInput, Progress, RadioCard, Select, Stat, Td, Th, Toggle, StrengthMeter } from "../components/ui";
 
-/* ════════════════════════ Email ════════════════════════ */
+/* ════════════════════════ Email (Commercial Mail + SnappyMail + Relay + DKIM + Gmail Connect) ════════════════════════ */
+interface MailStatusData {
+  postfix: string;
+  dovecot: string;
+  rspamd: string;
+  opendkim: string;
+  webmail: string;
+  webmailUrl: string;
+  nginxWebmailRoute: boolean;
+  queue: number;
+  vmailRoot: string;
+  ips?: { publicIpv4?: string; localIpv4?: string };
+  relay?: {
+    configured: boolean;
+    provider: string;
+    host: string;
+    port: number;
+    username: string;
+    passwordMask: string;
+  };
+}
+
+interface MailAuthRecord {
+  type: string;
+  name: string;
+  host: string;
+  content: string;
+  priority?: number;
+  ttl: number;
+}
+
+const RELAY_PRESETS: Record<string, { label: string; host: string; port: string }> = {
+  brevo: { label: "Brevo (Sendinblue)", host: "smtp-relay.brevo.com", port: "587" },
+  ses: { label: "Amazon SES", host: "email-smtp.us-east-1.amazonaws.com", port: "587" },
+  mailgun: { label: "Mailgun", host: "smtp.mailgun.org", port: "587" },
+  custom: { label: "Custom SMTP Relay", host: "", port: "587" },
+  none: { label: "Disabled (Direct Postfix)", host: "", port: "587" },
+};
+
 export function EmailPage() {
   const p = usePanel();
+  const isSubuser = p.user.role === "subuser";
+  const allowedDomains = isSubuser
+    ? (p.user.scopedDomains || [])
+    : [...new Set([...p.domains.map((d) => d.name), ...p.emails.map((e) => e.domain)].filter(Boolean))];
+
+  const [mailStatus, setMailStatus] = useState<MailStatusData | null>(null);
+  const [statusLoading, setStatusLoading] = useState(true);
+  const [setupBusy, setSetupBusy] = useState(false);
+
   const [create, setCreate] = useState(false);
   const [local, setLocal] = useState("");
-  const [domain, setDomain] = useState(p.domains[0]?.name ?? "horeki.local");
+  const [domain, setDomain] = useState(allowedDomains[0] ?? "example.com");
   const [pw, setPw] = useState("");
   const [quota, setQuota] = useState("2048");
   const [del, setDel] = useState<EmailAccount | null>(null);
-  useEffect(() => setDomain(p.domains[0]?.name ?? "horeki.local"), [p.domains]);
+
+  const [gmailMailbox, setGmailMailbox] = useState<EmailAccount | null>(null);
+
+  const [relayOpen, setRelayOpen] = useState(false);
+  const [relayProvider, setRelayProvider] = useState("brevo");
+  const [relayHost, setRelayHost] = useState("smtp-relay.brevo.com");
+  const [relayPort, setRelayPort] = useState("587");
+  const [relayUser, setRelayUser] = useState("");
+  const [relayPass, setRelayPass] = useState("");
+  const [relayBusy, setRelayBusy] = useState(false);
+
+  const [dnsDomain, setDnsDomain] = useState(allowedDomains[0] ?? "");
+  const [authRecords, setAuthRecords] = useState<MailAuthRecord[]>([]);
+  const [cfConnected, setCfConnected] = useState(false);
+  const [dnsLoading, setDnsLoading] = useState(false);
+  const [pushingDns, setPushingDns] = useState(false);
+
+  const loadMailStatus = async () => {
+    setStatusLoading(true);
+    try {
+      const s = await apiFetch<MailStatusData>("/api/mail/status");
+      setMailStatus(s);
+      if (s.relay) {
+        setRelayProvider(s.relay.provider || "none");
+        setRelayHost(s.relay.host || "");
+        setRelayPort(String(s.relay.port || 587));
+        setRelayUser(s.relay.username || "");
+      }
+    } catch {
+      /* ignore */
+    } finally {
+      setStatusLoading(false);
+    }
+  };
+
+  const loadDnsAuth = async (targetDom: string) => {
+    if (!targetDom) {
+      setAuthRecords([]);
+      return;
+    }
+    setDnsLoading(true);
+    try {
+      const res = await apiFetch<{ records: MailAuthRecord[]; cloudflareConnected: boolean }>(
+        `/api/mail/dns-auth?domain=${encodeURIComponent(targetDom)}`
+      );
+      setAuthRecords(res.records || []);
+      setCfConnected(Boolean(res.cloudflareConnected));
+    } catch {
+      setAuthRecords([]);
+    } finally {
+      setDnsLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void loadMailStatus();
+  }, []);
+
+  useEffect(() => {
+    if (allowedDomains.length > 0) {
+      if (!allowedDomains.includes(domain)) setDomain(allowedDomains[0]);
+      if (!dnsDomain || !allowedDomains.includes(dnsDomain)) setDnsDomain(allowedDomains[0]);
+    }
+  }, [allowedDomains.join(",")]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    if (dnsDomain) void loadDnsAuth(dnsDomain);
+  }, [dnsDomain]);
+
   const used = p.emails.reduce((a, e) => a + e.used, 0);
+  const serverIp = mailStatus?.ips?.publicIpv4 || mailStatus?.ips?.localIpv4 || p.liveStats?.ips?.publicIpv4 || "127.0.0.1";
+
+  const handleSetupWebmail = async () => {
+    setSetupBusy(true);
+    try {
+      await apiFetch("/api/mail/setup-webmail", { method: "POST" });
+      p.toast("Webmail & Mail Stack Ready", "SnappyMail installed at /webmail/ and Postfix/Dovecot/Rspamd configured", "ok");
+      await loadMailStatus();
+    } catch (err: any) {
+      p.toast("Setup failed", err?.message || "Run sudo bash deploy/setup-mail.sh on server", "bad");
+    } finally {
+      setSetupBusy(false);
+    }
+  };
+
+  const handleSaveRelay = async () => {
+    setRelayBusy(true);
+    try {
+      await apiFetch("/api/mail/relay", {
+        method: "PUT",
+        body: JSON.stringify({
+          provider: relayProvider,
+          host: relayHost.trim(),
+          port: Number(relayPort) || 587,
+          username: relayUser.trim(),
+          password: relayPass,
+        }),
+      });
+      p.toast("SMTP Relay updated", relayProvider === "none" ? "Direct Postfix delivery restored" : `Routing outbound mail via ${relayHost}`, "ok");
+      setRelayOpen(false);
+      setRelayPass("");
+      await loadMailStatus();
+      if (dnsDomain) await loadDnsAuth(dnsDomain);
+    } catch (err: any) {
+      p.toast("Relay failed", err?.message || "Could not update Postfix SASL relay", "bad");
+    } finally {
+      setRelayBusy(false);
+    }
+  };
+
+  const handleToggleRspamd = async () => {
+    const next = mailStatus?.rspamd !== "running";
+    try {
+      await apiFetch("/api/mail/rspamd/toggle", { method: "POST", body: JSON.stringify({ enable: next }) });
+      p.toast(`Rspamd ${next ? "enabled" : "disabled"}`, undefined, "ok");
+      await loadMailStatus();
+    } catch (err: any) {
+      p.toast("Rspamd toggle failed", err?.message || "Install rspamd first", "bad");
+    }
+  };
+
+  const handlePushDns = async () => {
+    if (!dnsDomain || pushingDns) return;
+    setPushingDns(true);
+    try {
+      const res = await apiFetch<{ ok: boolean; zone: string; results: Array<{ type: string; name: string; action: string; ok: boolean; error?: string }> }>(
+        "/api/mail/dns-auth/push",
+        { method: "POST", body: JSON.stringify({ domain: dnsDomain }) }
+      );
+      const okCount = (res.results || []).filter((r) => r.ok).length;
+      p.toast("DNS Auth pushed to Cloudflare", `${okCount}/${res.results?.length || 0} records synced on ${res.zone}`, res.ok ? "ok" : "warn");
+    } catch (err: any) {
+      p.toast("Cloudflare push failed", err?.message || "Could not push DNS records", "bad");
+    } finally {
+      setPushingDns(false);
+    }
+  };
+
+  const toneForSvc = (s?: string) => (s === "running" || s === "snappymail" ? "ok" : s === "inactive" ? "warn" : "neutral");
 
   return (
     <div className="space-y-5">
       <PageHeader
         eyebrow="Workspace"
-        title="Email Accounts"
-        subtitle="Manage custom domain email accounts, quotas, forwarders, and status via /api/mail."
+        title="Commercial Email & Webmail"
+        subtitle="Real Dovecot virtual mailboxes, Postfix virtual maps, SnappyMail (/webmail/), Rspamd filtering, SMTP Relay, and Gmail POP3/SMTP connectivity."
         actions={
-          <div className="flex items-center gap-2">
-            <Badge tone="ok" dot>API Active</Badge>
-            <Button icon={Plus} onClick={() => { setPw(randomPassword()); setCreate(true); }}>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button variant="outline" size="sm" icon={RefreshCw} loading={statusLoading} onClick={() => void loadMailStatus()}>
+              Refresh
+            </Button>
+            <Button variant="outline" size="sm" icon={ExternalLink} onClick={() => window.open("/webmail/", "_blank", "noopener,noreferrer")}>
+              Open Webmail
+            </Button>
+            {!isSubuser && (
+              <>
+                <Button variant="outline" size="sm" icon={Send} onClick={() => setRelayOpen(true)}>
+                  SMTP Relay
+                </Button>
+                {mailStatus?.webmail !== "snappymail" && (
+                  <Button variant="outline" size="sm" icon={Download} loading={setupBusy} onClick={() => void handleSetupWebmail()}>
+                    Setup Webmail
+                  </Button>
+                )}
+              </>
+            )}
+            <Button icon={Plus} disabled={allowedDomains.length === 0} onClick={() => { setPw(randomPassword()); setCreate(true); }}>
               Create mailbox
             </Button>
           </div>
         }
       />
+
       <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
         <Stat label="Mailboxes" value={p.emails.length} sub={`${p.emails.filter((e) => e.status === "suspended").length} suspended`} icon={Mail} tone="accent" className="anim-fade-up" />
-        <Stat label="Storage tracked" value={fmtMB(used)} sub="across saved records" icon={HardDrive} tone="info" className="anim-fade-up" style={{ animationDelay: "60ms" }} />
-        <Stat label="Forwarders" value={p.emails.reduce((a, e) => a + e.forwarders.length, 0)} sub="configured records" icon={RotateCcw} tone="ok" className="anim-fade-up" style={{ animationDelay: "120ms" }} />
-        <Stat label="Mail Queue" value="—" sub="Postfix not configured" icon={Upload} tone="neutral" className="anim-fade-up" style={{ animationDelay: "180ms" }} />
+        <Stat label="Storage quota" value={fmtMB(used)} sub={mailStatus?.vmailRoot || "/var/mail/vhosts"} icon={HardDrive} tone="info" className="anim-fade-up" style={{ animationDelay: "60ms" }} />
+        <Stat
+          label="Postfix / Dovecot"
+          value={mailStatus ? `${mailStatus.postfix === "running" ? "UP" : mailStatus.postfix} · ${mailStatus.dovecot === "running" ? "UP" : mailStatus.dovecot}` : "…"}
+          sub={mailStatus?.relay?.configured ? `Relay: ${mailStatus.relay.provider}` : "Direct delivery"}
+          icon={Server}
+          tone={mailStatus?.postfix === "running" && mailStatus?.dovecot === "running" ? "ok" : "warn"}
+          className="anim-fade-up"
+          style={{ animationDelay: "120ms" }}
+        />
+        <Stat
+          label="Mail Queue"
+          value={mailStatus ? mailStatus.queue : "—"}
+          sub={mailStatus?.webmail === "snappymail" ? "SnappyMail /webmail/ ready" : "Webmail pending setup"}
+          icon={Upload}
+          tone={mailStatus?.webmail === "snappymail" ? "ok" : "neutral"}
+          className="anim-fade-up"
+          style={{ animationDelay: "180ms" }}
+        />
       </div>
+
       <div className="grid gap-4 xl:grid-cols-3">
         <Card className="xl:col-span-2 anim-fade-up">
           <div className="overflow-x-auto">
-            <table className="w-full min-w-[720px]">
+            <table className="w-full min-w-[780px]">
               <thead>
                 <tr><Th>Address</Th><Th>Usage</Th><Th>Forwarders</Th><Th>Status</Th><Th className="text-right">Actions</Th></tr>
               </thead>
@@ -63,7 +282,28 @@ export function EmailPage() {
                     <Td><Badge tone={e.status === "active" ? "ok" : "neutral"} dot={e.status === "active"}>{e.status}</Badge></Td>
                     <Td>
                       <div className="flex items-center justify-end gap-1">
-                        <Button size="sm" variant="ghost" icon={Power} onClick={() => { const next = e.status === "active" ? "suspended" : "active"; apiFetch(`/api/mail/${e.id}`, { method: "PATCH", body: JSON.stringify({ status: next }) }).then(() => { p.updateEmail(e.id, { status: next }); p.toast(`${e.address} ${next}`, "Saved to server state", "ok"); }).catch((err: any) => p.toast("Update failed", err.message, "bad")); }}>{e.status === "active" ? "Suspend" : "Activate"}</Button>
+                        <Button size="sm" variant="ghost" icon={ExternalLink} onClick={() => window.open("/webmail/", "_blank", "noopener,noreferrer")}>
+                          Open Webmail
+                        </Button>
+                        <Button size="sm" variant="ghost" icon={KeyRound} onClick={() => setGmailMailbox(e)}>
+                          Gmail Connect
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          icon={Power}
+                          onClick={() => {
+                            const next = e.status === "active" ? "suspended" : "active";
+                            apiFetch(`/api/mail/${e.id}`, { method: "PATCH", body: JSON.stringify({ status: next }) })
+                              .then(() => {
+                                p.updateEmail(e.id, { status: next });
+                                p.toast(`${e.address} ${next}`, "Updated mailbox status", "ok");
+                              })
+                              .catch((err: any) => p.toast("Update failed", err.message, "bad"));
+                          }}
+                        >
+                          {e.status === "active" ? "Suspend" : "Activate"}
+                        </Button>
                         <IconBtn icon={Trash2} label="Delete" onClick={() => setDel(e)} />
                       </div>
                     </Td>
@@ -71,33 +311,111 @@ export function EmailPage() {
                 ))}
                 {p.emails.length === 0 && (
                   <tr>
-                    <Td colSpan={5} className="text-center text-xs text-fg-3 py-8">No mailbox records saved yet.</Td>
+                    <Td colSpan={5} className="text-center text-xs text-fg-3 py-8">No mailboxes provisioned yet.</Td>
                   </tr>
                 )}
               </tbody>
             </table>
           </div>
         </Card>
+
         <Card className="anim-fade-up" style={{ animationDelay: "80ms" }}>
-          <CardHeader title="Mail server" subtitle="Provisioning status" icon={Server} actions={<Badge tone="warn">Not Configured</Badge>} />
+          <CardHeader
+            title="Live Mail Stack"
+            subtitle={p.liveStats?.hostname || serverIp}
+            icon={Server}
+            actions={<Badge tone={toneForSvc(mailStatus?.postfix)}>{mailStatus?.postfix || "checking"}</Badge>}
+          />
           <div className="px-5 pb-5 space-y-3">
-            <p className="text-xs text-fg-3 leading-relaxed">
-              Mailbox entries created here are stored in Horeki state via <span className="font-mono text-fg-2">/api/mail</span>. Automated Postfix, Dovecot, Roundcube, and DKIM/SPF provisioning is not yet configured.
-            </p>
             <div className="rounded-xl border border-line bg-field px-4 py-1">
-              <KV k="Host" v={p.liveStats?.hostname || "—"} mono />
-              <KV k="SMTP / IMAP" v="Not configured" />
-              <KV k="Webmail" v="Not configured" />
+              <KV k="Postfix (SMTP)" v={mailStatus?.postfix || "—"} />
+              <KV k="Dovecot (IMAP)" v={mailStatus?.dovecot || "—"} />
+              <KV k="SnappyMail" v={mailStatus?.webmail === "snappymail" ? "/webmail/ (active)" : "not installed"} mono />
+              <KV k="Nginx /webmail/" v={mailStatus?.nginxWebmailRoute ? "routed" : "pending"} />
+              <KV k="Rspamd Filter" v={mailStatus?.rspamd || "—"} />
+              <KV k="OpenDKIM" v={mailStatus?.opendkim || "—"} />
+              <KV k="SMTP Relay" v={mailStatus?.relay?.configured ? `${mailStatus.relay.provider} (${mailStatus.relay.host})` : "Direct"} />
             </div>
+            {!isSubuser && (
+              <div className="flex flex-wrap gap-2">
+                <Button size="sm" variant="outline" className="flex-1" onClick={() => void handleToggleRspamd()}>
+                  {mailStatus?.rspamd === "running" ? "Disable Rspamd" : "Enable Rspamd"}
+                </Button>
+                <Button size="sm" variant="outline" className="flex-1" onClick={() => setRelayOpen(true)}>
+                  Configure Relay
+                </Button>
+              </div>
+            )}
           </div>
         </Card>
       </div>
 
+      {/* Auto DNS Auth Generator (MX, SPF, DKIM, DMARC) + 1-Click Cloudflare Push */}
+      <Card className="p-5 space-y-4 anim-fade-up">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h3 className="text-base font-semibold text-fg flex items-center gap-2">
+              <ShieldCheck className="h-4 w-4 text-ok" /> Auto DNS Auth Generator (MX · SPF · DKIM · DMARC)
+            </h3>
+            <p className="text-xs text-fg-3 mt-0.5">
+              Generated with OpenDKIM RSA-2048 keys for high inbox deliverability on Gmail &amp; Outlook.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {allowedDomains.length > 0 && (
+              <Select
+                ariaLabel="DNS auth domain"
+                h="sm"
+                value={dnsDomain}
+                onChange={setDnsDomain}
+                options={allowedDomains.map((d) => ({ value: d, label: d }))}
+                className="w-52"
+              />
+            )}
+            <Button size="sm" variant="outline" icon={RefreshCw} loading={dnsLoading} disabled={!dnsDomain} onClick={() => void loadDnsAuth(dnsDomain)}>
+              Regenerate
+            </Button>
+            <Button size="sm" icon={Globe} loading={pushingDns} disabled={!dnsDomain || !cfConnected} onClick={() => void handlePushDns()}>
+              1-Click Push DNS Records
+            </Button>
+          </div>
+        </div>
+
+        {!cfConnected && (
+          <p className="text-xs text-fg-3">
+            Cloudflare API token is not connected yet — copy the records below manually or ask the administrator to connect Cloudflare.
+          </p>
+        )}
+
+        <div className="overflow-x-auto rounded-xl border border-line">
+          <table className="w-full min-w-[720px]">
+            <thead>
+              <tr><Th>Type</Th><Th>Host</Th><Th>Value / Content</Th><Th>Priority</Th><Th className="text-right">Copy</Th></tr>
+            </thead>
+            <tbody>
+              {authRecords.map((r, i) => (
+                <tr key={`${r.type}-${r.name}-${i}`}>
+                  <Td><Badge tone={r.type === "MX" ? "accent" : "neutral"}>{r.type}</Badge></Td>
+                  <Td className="font-mono text-xs text-fg">{r.host}</Td>
+                  <Td className="font-mono text-xs text-fg-2 max-w-[380px] truncate" title={r.content}>{r.content}</Td>
+                  <Td className="text-xs tabular">{r.priority ?? "—"}</Td>
+                  <Td className="text-right"><CopyButton text={r.content} size="sm" /></Td>
+                </tr>
+              ))}
+              {authRecords.length === 0 && (
+                <tr><Td colSpan={5} className="text-center text-xs text-fg-3 py-6">Add or select a domain to generate MX, SPF, DKIM, and DMARC records.</Td></tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      </Card>
+
+      {/* Create Mailbox Modal */}
       <Modal
         open={create}
         onClose={() => setCreate(false)}
-        title="Create mailbox record"
-        description="Saves a mailbox entry in /api/mail (MTA provisioning not configured)."
+        title="Create Dovecot / Postfix Mailbox"
+        description="Creates virtual user in /etc/dovecot/users, Maildir under /var/mail/vhosts, and Postfix maps."
         icon={Mail}
         size="sm"
         footer={
@@ -105,14 +423,19 @@ export function EmailPage() {
             <Button variant="ghost" onClick={() => setCreate(false)}>Cancel</Button>
             <Button
               icon={Check}
-              disabled={!local.trim() || pw.length < 8}
+              disabled={!local.trim() || pw.length < 6 || !domain}
               onClick={() => {
-                p.addEmail({ address: `${local.trim().toLowerCase().replace(/[^a-z0-9.-]/g, "")}@${domain}`, domain, quota: Number(quota) });
+                p.addEmail({
+                  address: `${local.trim().toLowerCase().replace(/[^a-z0-9._-]/g, "")}@${domain}`,
+                  domain,
+                  quota: Number(quota),
+                  password: pw,
+                });
                 setCreate(false);
                 setLocal("");
               }}
             >
-              Create mailbox
+              Provision mailbox
             </Button>
           </>
         }
@@ -120,9 +443,9 @@ export function EmailPage() {
         <div className="space-y-4">
           <Field label="Address">
             <div className="flex items-center gap-2">
-              <Input value={local} onChange={(e) => setLocal(e.target.value)} placeholder="name" className="flex-1" autoFocus />
+              <Input value={local} onChange={(e) => setLocal(e.target.value)} placeholder="hello" className="flex-1" autoFocus />
               <span className="text-fg-3">@</span>
-              <Select ariaLabel="Mailbox domain" value={domain} onChange={setDomain} options={[...new Set([...p.domains.map((d) => d.name), "horeki.local"])].map((d) => ({ value: d, label: d }))} className="w-52" />
+              <Select ariaLabel="Mailbox domain" value={domain} onChange={setDomain} options={allowedDomains.map((d) => ({ value: d, label: d }))} className="w-52" />
             </div>
           </Field>
           <Field label="Password" right={<button type="button" className="text-xs text-accent hover:underline" onClick={() => setPw(randomPassword())}>Generate</button>}>
@@ -132,7 +455,112 @@ export function EmailPage() {
           <Field label="Quota"><Select ariaLabel="Mailbox quota" value={quota} onChange={setQuota} options={[["512", "512 MB"], ["1024", "1 GB"], ["2048", "2 GB"], ["5120", "5 GB"], ["0", "Unlimited"]].map(([v, l]) => ({ value: v, label: l }))} /></Field>
         </div>
       </Modal>
-      <ConfirmModal open={!!del} onClose={() => setDel(null)} onConfirm={() => { if (del) { p.deleteEmail(del.id); p.toast(`${del.address} deleted`, undefined, "info"); } setDel(null); }} title={`Delete ${del?.address ?? "mailbox"}?`} description="Removes this mailbox record from the panel." />
+
+      {/* 1-Click Gmail Connect Modal */}
+      <Modal
+        open={!!gmailMailbox}
+        onClose={() => setGmailMailbox(null)}
+        title={`1-Click Gmail Connect · ${gmailMailbox?.address || ""}`}
+        description="Paste these credentials in Gmail → Settings → Accounts and Import."
+        icon={KeyRound}
+        size="lg"
+        footer={<Button onClick={() => setGmailMailbox(null)}>Done</Button>}
+      >
+        {gmailMailbox && (
+          <div className="space-y-4 text-xs">
+            <div className="rounded-xl border border-line bg-field p-4 space-y-2.5">
+              <p className="font-semibold text-fg">1. Check mail from other accounts (POP3 / IMAP)</p>
+              <div className="grid gap-2 sm:grid-cols-2">
+                <div className="flex items-center justify-between gap-2 rounded-lg border border-line px-3 py-2">
+                  <div><p className="text-fg-3">Username</p><p className="font-mono text-fg">{gmailMailbox.address}</p></div>
+                  <CopyButton text={gmailMailbox.address} size="sm" />
+                </div>
+                <div className="flex items-center justify-between gap-2 rounded-lg border border-line px-3 py-2">
+                  <div><p className="text-fg-3">POP3 / IMAP Server</p><p className="font-mono text-fg">mail.{gmailMailbox.domain}</p></div>
+                  <CopyButton text={`mail.${gmailMailbox.domain}`} size="sm" />
+                </div>
+                <div className="flex items-center justify-between gap-2 rounded-lg border border-line px-3 py-2">
+                  <div><p className="text-fg-3">Fallback Server IP</p><p className="font-mono text-fg">{serverIp}</p></div>
+                  <CopyButton text={serverIp} size="sm" />
+                </div>
+                <div className="rounded-lg border border-line px-3 py-2">
+                  <p className="text-fg-3">Ports</p>
+                  <p className="font-mono text-fg">POP3: 995 (SSL) · IMAP: 993 (SSL) / 143</p>
+                </div>
+              </div>
+            </div>
+
+            <div className="rounded-xl border border-line bg-field p-4 space-y-2.5">
+              <p className="font-semibold text-fg">2. Send mail as (Outbound SMTP)</p>
+              <div className="grid gap-2 sm:grid-cols-2">
+                <div className="flex items-center justify-between gap-2 rounded-lg border border-line px-3 py-2">
+                  <div><p className="text-fg-3">SMTP Server</p><p className="font-mono text-fg">mail.{gmailMailbox.domain}</p></div>
+                  <CopyButton text={`mail.${gmailMailbox.domain}`} size="sm" />
+                </div>
+                <div className="flex items-center justify-between gap-2 rounded-lg border border-line px-3 py-2">
+                  <div><p className="text-fg-3">SMTP Username</p><p className="font-mono text-fg">{gmailMailbox.address}</p></div>
+                  <CopyButton text={gmailMailbox.address} size="sm" />
+                </div>
+                <div className="rounded-lg border border-line px-3 py-2 sm:col-span-2">
+                  <p className="text-fg-3">Port &amp; Encryption</p>
+                  <p className="font-mono text-fg">Port 587 (Secured connection using TLS — recommended) or Port 465 (SSL)</p>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+      </Modal>
+
+      {/* External SMTP Relay Modal */}
+      <Modal
+        open={relayOpen}
+        onClose={() => !relayBusy && setRelayOpen(false)}
+        title="External SMTP Relay (Postfix SASL)"
+        description="Route outbound email through Brevo, Amazon SES, or Mailgun to prevent VPS IP blacklisting."
+        icon={Send}
+        size="md"
+        footer={
+          <>
+            <Button variant="ghost" disabled={relayBusy} onClick={() => setRelayOpen(false)}>Cancel</Button>
+            <Button icon={Save} loading={relayBusy} onClick={() => void handleSaveRelay()}>Save &amp; Reload Postfix</Button>
+          </>
+        }
+      >
+        <div className="space-y-4">
+          <Field label="Relay Provider">
+            <Select
+              ariaLabel="SMTP Relay Provider"
+              value={relayProvider}
+              onChange={(v) => {
+                setRelayProvider(v);
+                if (RELAY_PRESETS[v]?.host) setRelayHost(RELAY_PRESETS[v].host);
+                if (RELAY_PRESETS[v]?.port) setRelayPort(RELAY_PRESETS[v].port);
+              }}
+              options={Object.entries(RELAY_PRESETS).map(([k, v]) => ({ value: k, label: v.label }))}
+            />
+          </Field>
+          {relayProvider !== "none" && (
+            <>
+              <div className="grid gap-3 sm:grid-cols-3">
+                <Field label="SMTP Host" className="sm:col-span-2">
+                  <Input value={relayHost} onChange={(e) => setRelayHost(e.target.value)} placeholder="smtp-relay.brevo.com" className="font-mono text-xs" />
+                </Field>
+                <Field label="Port">
+                  <Input value={relayPort} onChange={(e) => setRelayPort(e.target.value)} placeholder="587" className="font-mono text-xs" />
+                </Field>
+              </div>
+              <Field label="Relay Username / Login">
+                <Input value={relayUser} onChange={(e) => setRelayUser(e.target.value)} placeholder="user@domain.com or SMTP key ID" className="font-mono text-xs" />
+              </Field>
+              <Field label="Relay Password / API Key" hint={mailStatus?.relay?.passwordMask ? `Saved: ${mailStatus.relay.passwordMask} (leave blank to keep)` : undefined}>
+                <PasswordInput value={relayPass} onChange={setRelayPass} placeholder="SMTP key / password" autoComplete="off" />
+              </Field>
+            </>
+          )}
+        </div>
+      </Modal>
+
+      <ConfirmModal open={!!del} onClose={() => setDel(null)} onConfirm={() => { if (del) { p.deleteEmail(del.id); p.toast(`${del.address} deleted`, "Removed from Dovecot & Postfix maps", "info"); } setDel(null); }} title={`Delete ${del?.address ?? "mailbox"}?`} description="Removes this virtual mailbox from Dovecot and Postfix." />
     </div>
   );
 }
