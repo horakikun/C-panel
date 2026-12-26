@@ -494,5 +494,34 @@
     "service": "",
     "bin": "htop",
     "ports": []
+  },
+  {
+    "id": "wordpress",
+    "name": "WordPress",
+    "category": "One-Click Apps",
+    "desc": "1-Click WordPress with auto MariaDB/DB, XML-RPC block & Auto-Update toggle",
+    "icon": "globe",
+    "type": "site-app",
+    "downloadUrl": "https://wordpress.org/latest.tar.gz",
+    "runtime": "php"
+  },
+  {
+    "id": "ghost",
+    "name": "Ghost CMS",
+    "category": "One-Click Apps",
+    "desc": "Modern Node.js headless publishing platform with Nginx proxy",
+    "icon": "layers",
+    "type": "site-app",
+    "runtime": "node"
+  },
+  {
+    "id": "nextcloud",
+    "name": "Nextcloud",
+    "category": "One-Click Apps",
+    "desc": "Self-hosted cloud storage, calendar & collaboration suite",
+    "icon": "server",
+    "type": "site-app",
+    "downloadUrl": "https://download.nextcloud.com/server/releases/latest.tar.bz2",
+    "runtime": "php"
   }
 ]

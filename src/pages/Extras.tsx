@@ -1256,6 +1256,11 @@ export function SettingsPage() {
   const [sessions, setSessions] = useState<SessionInfo[]>([]);
   const [revokingBusy, setRevokingBusy] = useState(false);
 
+  const [billingKeys, setBillingKeys] = useState<Array<{ id: string; name: string; prefix: string; createdAt: string; lastUsedAt: string | null }>>([]);
+  const [billingKeyName, setBillingKeyName] = useState("");
+  const [newPlainBillingKey, setNewPlainBillingKey] = useState<string | null>(null);
+  const [billingKeyBusy, setBillingKeyBusy] = useState(false);
+
   const loadSessions = async () => {
     try {
       const res = await apiFetch<{ sessions: SessionInfo[] }>("/api/auth/sessions");
@@ -1265,8 +1270,18 @@ export function SettingsPage() {
     }
   };
 
+  const loadBillingKeys = async () => {
+    try {
+      const res = await apiFetch<{ keys: Array<{ id: string; name: string; prefix: string; createdAt: string; lastUsedAt: string | null }> }>("/api/billing/keys");
+      setBillingKeys(res.keys || []);
+    } catch {
+      /* ignore */
+    }
+  };
+
   useEffect(() => {
     if (tab === "security") loadSessions();
+    if (tab === "api") loadBillingKeys();
   }, [tab]);
 
   const pwOk = pw.next.length >= 8 && pw.next === pw.again && pw.cur.length > 0;
@@ -1438,17 +1453,111 @@ export function SettingsPage() {
           )}
 
           {tab === "api" && (
-            <div className="anim-fade-in max-w-2xl space-y-3">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-2">
-                  <h2 className="text-base font-semibold text-fg">API tokens</h2>
-                  <Badge tone="neutral">Coming Soon</Badge>
+            <div className="anim-fade-in max-w-3xl space-y-6">
+              <div className="space-y-3">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <h2 className="text-base font-semibold text-fg">Billing Auto-Provisioning API Keys</h2>
+                    <p className="text-xs text-fg-3 mt-0.5">
+                      Authenticate FOSSBilling, Paymenter, or WHMCS via <span className="font-mono text-fg-2">X-Horeki-Api-Key</span> header.
+                    </p>
+                  </div>
+                  <Badge tone="ok" dot>v1 Ready</Badge>
                 </div>
-                <Button size="sm" icon={Plus} disabled>Generate token</Button>
+
+                <div className="flex gap-2">
+                  <Input
+                    value={billingKeyName}
+                    onChange={(e) => setBillingKeyName(e.target.value)}
+                    placeholder="FOSSBilling Production / Paymenter"
+                    className="flex-1"
+                  />
+                  <Button
+                    icon={Plus}
+                    loading={billingKeyBusy}
+                    disabled={!billingKeyName.trim()}
+                    onClick={async () => {
+                      setBillingKeyBusy(true);
+                      try {
+                        const res = await apiFetch<{ plainKey: string }>("/api/billing/keys", {
+                          method: "POST",
+                          body: JSON.stringify({ name: billingKeyName.trim() }),
+                        });
+                        setNewPlainBillingKey(res.plainKey);
+                        setBillingKeyName("");
+                        p.toast("Billing API key created", "Copy it now — shown only once", "ok");
+                        await loadBillingKeys();
+                      } catch (err: any) {
+                        p.toast("Key generation failed", err?.message || "Error", "bad");
+                      } finally {
+                        setBillingKeyBusy(false);
+                      }
+                    }}
+                  >
+                    Generate Billing Key
+                  </Button>
+                </div>
+
+                {newPlainBillingKey && (
+                  <div className="rounded-xl border border-ok/40 bg-ok/8 p-3 space-y-2">
+                    <p className="text-xs font-medium text-ok">Copy your Billing API Key now (shown once):</p>
+                    <div className="flex items-center gap-2">
+                      <code className="flex-1 font-mono text-xs text-fg break-all">{newPlainBillingKey}</code>
+                      <CopyButton text={newPlainBillingKey} size="sm" />
+                    </div>
+                  </div>
+                )}
+
+                <ul className="space-y-2">
+                  {billingKeys.map((k) => (
+                    <li key={k.id} className="flex items-center gap-3 rounded-xl border border-line bg-field p-3">
+                      <KeyRound className="h-4 w-4 text-accent" />
+                      <div className="flex-1 min-w-0">
+                        <p className="text-sm text-fg truncate">{k.name}</p>
+                        <p className="text-[11px] font-mono text-fg-3">
+                          {k.prefix} · {k.lastUsedAt ? `last used ${relTime(k.lastUsedAt)}` : "never used"}
+                        </p>
+                      </div>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        className="text-bad"
+                        onClick={async () => {
+                          await apiFetch(`/api/billing/keys/${encodeURIComponent(k.id)}`, { method: "DELETE" });
+                          p.toast("Billing key revoked", k.name, "warn");
+                          await loadBillingKeys();
+                        }}
+                      >
+                        Revoke
+                      </Button>
+                    </li>
+                  ))}
+                  {billingKeys.length === 0 && (
+                    <li className="text-xs text-fg-3 py-2">No Billing API keys generated yet.</li>
+                  )}
+                </ul>
               </div>
-              <p className="text-xs text-fg-3">
-                Scoped long-lived API keys are not yet implemented server-side. Use session tokens from <span className="font-mono text-fg-2">POST /api/auth/login</span> for CLI automation.
-              </p>
+
+              {/* FOSSBilling / Paymenter / WHMCS Webhook Docs Card */}
+              <div className="rounded-xl border border-line bg-field p-4 space-y-3 text-xs">
+                <div className="flex items-center justify-between">
+                  <p className="font-semibold text-fg">FOSSBilling / Paymenter / WHMCS Integration Reference</p>
+                  <Badge tone="neutral">Header: X-Horeki-Api-Key</Badge>
+                </div>
+                <div className="grid gap-1.5 font-mono text-[11px] text-fg-2">
+                  <div><span className="text-ok">POST</span> /api/v1/billing/provision — Create tenant, Linux sandbox, cgroup quotas, domain &amp; DB</div>
+                  <div><span className="text-warn">POST</span> /api/v1/billing/suspend — Suspend tenant login &amp; Nginx vhosts</div>
+                  <div><span className="text-ok">POST</span> /api/v1/billing/unsuspend — Restore tenant login &amp; Nginx vhosts</div>
+                  <div><span className="text-info">POST</span> /api/v1/billing/upgrade — Update quotas &amp; refresh live cgroups</div>
+                  <div><span className="text-bad">DELETE</span> /api/v1/billing/terminate — Archive backup &amp; delete tenant</div>
+                </div>
+                <pre className="rounded-lg bg-[#0b0f17] p-3 text-[11px] font-mono text-[#d7deeb] overflow-x-auto">
+{`curl -X POST ${typeof window !== "undefined" ? window.location.origin : "https://your-panel"}/api/v1/billing/provision \\
+  -H "Content-Type: application/json" \\
+  -H "X-Horeki-Api-Key: hkb_..." \\
+  -d '{"username":"client01","email":"client@example.com","domain":"client01.com","quotas":{"cpuPct":50,"ramMB":1024,"diskMB":10240}}'`}
+                </pre>
+              </div>
             </div>
           )}
         </Card>

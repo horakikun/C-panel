@@ -16,6 +16,8 @@ import { registerCoreOpsRoutes } from './routes/coreOps.js';
 import { registerScopedCloudflareRoutes } from './routes/cloudflareScoped.js';
 import { registerMailRoutes } from './routes/mailOps.js';
 import { registerDevToolsRoutes } from './routes/devTools.js';
+import { registerAppInstallerRoutes } from './routes/appInstaller.js';
+import { registerBillingRoutes } from './routes/billing.js';
 import { getWorkspaceInodeStats } from './lib/cgroups.js';
 
 
@@ -2770,6 +2772,8 @@ registerCoreOpsRoutes(app, { requireAuth, loadState, saveState, resolveSafePath,
 registerScopedCloudflareRoutes(app, { requireAuth, loadState, saveState, panelPort: PORT });
 registerMailRoutes(app, { requireAuth, loadState, saveState, getServerIps, DATA_DIR });
 registerDevToolsRoutes(app, { requireAuth, loadState, saveState, DATA_DIR });
+registerAppInstallerRoutes(app, { requireAuth, loadState, saveState, DATA_DIR });
+registerBillingRoutes(app, { requireAuth, loadState, saveState, hashPasswordScrypt, DATA_DIR });
 
 function recordBackendCrash(source, err) {
   try {

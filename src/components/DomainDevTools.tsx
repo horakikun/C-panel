@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { CopyCheck, Cpu, Database, GitBranch, Play, RefreshCw, Rocket, Save, Trash2 } from "lucide-react";
+import { CopyCheck, Cpu, Database, Download, GitBranch, Package, Play, RefreshCw, Rocket, Save, ShieldCheck, Trash2 } from "lucide-react";
 import { apiFetch, errorMessage } from "../utils/api";
 import { usePanel } from "../store";
 import type { Domain } from "../types";
@@ -36,6 +36,14 @@ interface CacheInfo {
   prefix: string;
 }
 
+interface WordPressStatus {
+  version: string;
+  autoUpdate: boolean;
+  xmlRpcBlocked: boolean;
+  plugins: string[];
+  themes: string[];
+}
+
 export function DomainDevTools({ domain, onChanged }: { domain: Domain; onChanged?: () => void }) {
   const p = usePanel();
   const isSubuser = p.user.role === "subuser";
@@ -69,16 +77,27 @@ export function DomainDevTools({ domain, onChanged }: { domain: Domain; onChange
   const [cache, setCache] = useState<CacheInfo | null>(null);
   const [cacheBusy, setCacheBusy] = useState(false);
 
+  // 5. 1-Click App Installer (WordPress, Ghost, Nextcloud)
+  const [installedApp, setInstalledApp] = useState<{ id: string; installedAt?: string; dbName?: string; autoUpdate?: boolean } | null>(null);
+  const [wpStatus, setWpStatus] = useState<WordPressStatus | null>(null);
+  const [appPick, setAppPick] = useState<"wordpress" | "ghost" | "nextcloud">("wordpress");
+  const [installingApp, setInstallingApp] = useState(false);
+
   const loadAll = useCallback(async () => {
     try {
-      const [rtRes, gitRes, cacheRes] = await Promise.all([
+      const [rtRes, gitRes, cacheRes, appRes] = await Promise.all([
         apiFetch<{ php: RuntimeOption[]; node: RuntimeOption[]; python: RuntimeOption[] }>("/api/runtimes"),
         apiFetch<{ git: GitConfig }>(`/api/domains/${encodeURIComponent(domain.id)}/git`),
         apiFetch<CacheInfo>(`/api/domains/${encodeURIComponent(domain.id)}/cache`),
+        apiFetch<{ installedApp: { id: string; installedAt?: string; dbName?: string; autoUpdate?: boolean } | null; wordpress: WordPressStatus | null }>(`/api/domains/${encodeURIComponent(domain.id)}/app`),
       ]);
       setRuntimes({ php: rtRes.php || [], node: rtRes.node || [], python: rtRes.python || [] });
       if (gitRes?.git) setGit(gitRes.git);
       if (cacheRes) setCache(cacheRes);
+      if (appRes) {
+        setInstalledApp(appRes.installedApp || null);
+        setWpStatus(appRes.wordpress || null);
+      }
     } catch {
       /* ignore */
     }
@@ -220,11 +239,91 @@ export function DomainDevTools({ domain, onChanged }: { domain: Domain; onChange
     }
   };
 
+  const installOneClickApp = async () => {
+    setInstallingApp(true);
+    try {
+      const res = await apiFetch<{ database: { name: string; backend: string } }>(
+        `/api/domains/${encodeURIComponent(domain.id)}/install-app`,
+        { method: "POST", body: JSON.stringify({ app: appPick }) }
+      );
+      p.toast(`${appPick.toUpperCase()} installed`, `DB ${res.database?.name} (${res.database?.backend}) configured & hardened`, "ok");
+      await loadAll();
+    } catch (err) {
+      p.toast("App install failed", errorMessage(err), "bad");
+    } finally {
+      setInstallingApp(false);
+    }
+  };
+
+  const toggleWpAutoUpdate = async (autoUpdate: boolean) => {
+    try {
+      await apiFetch(`/api/domains/${encodeURIComponent(domain.id)}/app/wordpress`, {
+        method: "PUT",
+        body: JSON.stringify({ autoUpdate }),
+      });
+      setWpStatus((w) => (w ? { ...w, autoUpdate } : w));
+      p.toast(`WordPress Auto-Update ${autoUpdate ? "enabled" : "disabled"}`, "wp-config.php updated", "ok");
+    } catch (err) {
+      p.toast("Update failed", errorMessage(err), "bad");
+    }
+  };
+
   const isStaging = domain.name.startsWith("staging.");
   const webhookUrl = `${origin}/api/webhooks/git/${domain.id}`;
 
   return (
     <div className="space-y-5 anim-fade-in">
+      {/* 0. 1-Click App Installer (WordPress, Ghost, Nextcloud) */}
+      <Card className="p-4 space-y-3">
+        <div className="flex items-center justify-between gap-2">
+          <div>
+            <p className="text-sm font-semibold text-fg flex items-center gap-2">
+              <Package className="h-4 w-4 text-accent" /> 1-Click App Installer
+            </p>
+            <p className="text-xs text-fg-3 mt-0.5">
+              Auto-provisions database + user, hardens permissions &amp; blocks WordPress XML-RPC.
+            </p>
+          </div>
+          {installedApp && <Badge tone="ok" dot>{installedApp.id}</Badge>}
+        </div>
+
+        <div className="flex flex-wrap items-end gap-2">
+          <Field label="Application" className="flex-1 min-w-[200px]">
+            <Select
+              ariaLabel="1-Click Application"
+              h="sm"
+              value={appPick}
+              onChange={(v) => setAppPick(v as "wordpress" | "ghost" | "nextcloud")}
+              options={[
+                { value: "wordpress", label: "WordPress (PHP + MariaDB + Hardened)" },
+                { value: "ghost", label: "Ghost CMS (Node.js + Nginx Proxy)" },
+                { value: "nextcloud", label: "Nextcloud (Private Cloud Drive)" },
+              ]}
+            />
+          </Field>
+          <Button size="sm" icon={Download} loading={installingApp} onClick={() => void installOneClickApp()}>
+            {installedApp?.id === appPick ? `Reinstall ${appPick}` : `Install ${appPick}`}
+          </Button>
+        </div>
+
+        {wpStatus && (
+          <div className="rounded-xl border border-line bg-field p-3 space-y-2 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <ShieldCheck className="h-3.5 w-3.5 text-ok" />
+                <span className="font-medium text-fg">WordPress {wpStatus.version}</span>
+                {wpStatus.xmlRpcBlocked && <Badge tone="ok">XML-RPC Blocked</Badge>}
+              </div>
+              <Toggle size="sm" checked={wpStatus.autoUpdate} onChange={(v) => void toggleWpAutoUpdate(v)} label="Auto-Update Core" />
+            </div>
+            <div className="flex flex-wrap gap-3 text-[11px] text-fg-3">
+              <span>Plugins ({wpStatus.plugins.length}): <span className="font-mono text-fg-2">{wpStatus.plugins.join(", ") || "none"}</span></span>
+              <span>Themes ({wpStatus.themes.length}): <span className="font-mono text-fg-2">{wpStatus.themes.join(", ") || "none"}</span></span>
+            </div>
+          </div>
+        )}
+      </Card>
+
       {/* 1. Per-Site Isolated Runtime Switcher */}
       <Card className="p-4 space-y-3">
         <div className="flex items-center justify-between">
