@@ -24,7 +24,7 @@ function parseNginxAccessLogs(maxLines = 4000) {
   let files = [];
   try {
     files = fs.readdirSync(NGINX_LOG_DIR)
-      .filter((f) => f.endsWith('.log') && /access/i.test(f))
+      .filter((f) => f.endsWith('.log') && /access/i.test(f) && !/horeki/i.test(f))
       .map((f) => path.join(NGINX_LOG_DIR, f));
   } catch {
     return stats;
@@ -48,6 +48,7 @@ function parseNginxAccessLogs(maxLines = 4000) {
       const m = lineRe.exec(line);
       if (!m) continue;
       const [, ip, timeStr, method, reqPath, statusStr, bytesStr, ref, ua] = m;
+      if (/^\/api\//i.test(reqPath)) continue;
       const code = Number(statusStr);
       const bytes = Number(bytesStr) || 0;
       stats.totalRequests++;
@@ -143,11 +144,13 @@ export function registerAnalyticsRoutes(app, { requireAuth, loadState, saveState
     res.status(204).end();
   });
 
-  app.get('/api/analytics/summary', requireAuth, (_req, res) => {
+  app.get('/api/analytics/summary', requireAuth, (req, res) => {
     const state = loadState();
     const edge = state.edgeConfig || { underAttackMode: false, lastCachePurge: null };
     const nginx = parseNginxAccessLogs();
-    const events = Array.isArray(state.analyticsEvents) ? state.analyticsEvents : [];
+    const allEvents = Array.isArray(state.analyticsEvents) ? state.analyticsEvents : [];
+    const scoped = req.user?.role === 'subuser' ? new Set(req.user.scopedDomains || []) : null;
+    const events = scoped ? allEvents.filter((e) => scoped.has(e.site)) : allEvents;
     const now = Date.now();
 
     const activeVisitors = new Set(events.filter((e) => now - e.ts <= 5 * 60 * 1000).map((e) => e.visitorId)).size;

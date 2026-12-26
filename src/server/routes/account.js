@@ -222,6 +222,12 @@ export function registerAccountRoutes(app, { requireAuth, loadState, saveState, 
     const state = loadState();
     const acc = (state.emails || []).find((e) => e.id === req.params.id);
     if (!acc) return res.status(404).json({ error: 'Mailbox not found' });
+    if (req.user?.role === 'subuser') {
+      const domain = String(acc.domain || '').toLowerCase();
+      if (!Array.isArray(req.user.scopedDomains) || !req.user.scopedDomains.includes(domain)) {
+        return res.status(403).json({ error: 'Access denied: mailbox belongs to another tenant' });
+      }
+    }
 
     const notes = [];
     const [local, domain] = String(acc.address || '').split('@');
