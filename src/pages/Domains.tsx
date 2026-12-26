@@ -6,6 +6,7 @@ import { fmtDate, fmtMB, uid } from "../data/mock";
 import type { Domain, DnsRecord } from "../types";
 import { Badge, Button, Card, ConfirmModal, CopyButton, Drawer, Dropdown, EmptyState, Field, IconBtn, Input, KV, Modal, PageHeader, Progress, RadioCard, Select, Stat, Stepper, Tabs, Td, Th, TaskList, Toggle, Checkbox, type Tone } from "../components/ui";
 import { CloudflareScopedPanel } from "../components/CloudflareScopedPanel";
+import { DomainDevTools } from "../components/DomainDevTools";
 
 const DOMAIN_RE = /^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}$/i;
 const APPS = ["Empty site", "WordPress", "Laravel", "Node.js app", "Python app", "Static site", "Docker container"];
@@ -364,9 +365,10 @@ function AddDomainWizard({ open, onClose }: { open: boolean; onClose: () => void
 }
 
 /* ───────── Domain drawer ───────── */
-type DrawerTab = "overview" | "ssl" | "dns" | "danger";
+type DrawerTab = "overview" | "devtools" | "ssl" | "dns" | "danger";
 const TABS: { id: DrawerTab; label: string }[] = [
   { id: "overview", label: "Overview" },
+  { id: "devtools", label: "Dev Tools" },
   { id: "ssl", label: "SSL & security" },
   { id: "dns", label: "DNS records" },
   { id: "danger", label: "Danger zone" },
@@ -472,6 +474,10 @@ function DomainDrawer({ domainId, onClose }: { domainId: string | null; onClose:
               <KV k="HSTS" v={d.hsts ? "Enabled" : "Off"} />
             </div>
           </div>
+        )}
+
+        {tab === "devtools" && (
+          <DomainDevTools domain={d} onChanged={() => window.location.reload()} />
         )}
 
         {tab === "ssl" && (

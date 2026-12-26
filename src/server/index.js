@@ -15,6 +15,7 @@ import { registerAnalyticsRoutes } from './routes/analytics.js';
 import { registerCoreOpsRoutes } from './routes/coreOps.js';
 import { registerScopedCloudflareRoutes } from './routes/cloudflareScoped.js';
 import { registerMailRoutes } from './routes/mailOps.js';
+import { registerDevToolsRoutes } from './routes/devTools.js';
 import { getWorkspaceInodeStats } from './lib/cgroups.js';
 
 
@@ -198,7 +199,12 @@ app.use((req, res, next) => {
 
 // DO NOT REMOVE — login & API routes depend on express.json() body parsing
 // Tightened JSON Body Limits (2MB default, 50MB only for /api/files/upload)
-const defaultJsonParser = express.json({ limit: '2mb' });
+const defaultJsonParser = express.json({
+  limit: '2mb',
+  verify: (req, _res, buf) => {
+    if (req.path.startsWith('/api/webhooks/')) req.rawBody = buf;
+  },
+});
 const uploadJsonParser = express.json({ limit: '50mb' });
 app.use((req, res, next) => {
   if (req.path === '/api/files/upload') {
@@ -2763,6 +2769,7 @@ registerAnalyticsRoutes(app, { requireAuth, loadState, saveState });
 registerCoreOpsRoutes(app, { requireAuth, loadState, saveState, resolveSafePath, resolveUserSafePath });
 registerScopedCloudflareRoutes(app, { requireAuth, loadState, saveState, panelPort: PORT });
 registerMailRoutes(app, { requireAuth, loadState, saveState, getServerIps, DATA_DIR });
+registerDevToolsRoutes(app, { requireAuth, loadState, saveState, DATA_DIR });
 
 function recordBackendCrash(source, err) {
   try {
