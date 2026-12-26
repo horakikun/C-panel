@@ -66,6 +66,7 @@ export function CustomizePage() {
   const [suCpu, setSuCpu] = useState("25");
   const [suRam, setSuRam] = useState("512");
   const [suDisk, setSuDisk] = useState("5120");
+  const [suInodes, setSuInodes] = useState("50000");
   const [suMaxSites, setSuMaxSites] = useState("3");
   const [suMaxDbs, setSuMaxDbs] = useState("3");
   const [suTerminal, setSuTerminal] = useState<"disabled" | "jailed">("disabled");
@@ -190,6 +191,7 @@ export function CustomizePage() {
     setSuCpu(String(u.quotas?.cpuPct ?? 25));
     setSuRam(String(u.quotas?.ramMB ?? 512));
     setSuDisk(String(u.quotas?.diskMB ?? 5120));
+    setSuInodes(String(u.quotas?.inodeLimit ?? 50000));
     setSuMaxSites(String(u.quotas?.maxSites ?? 3));
     setSuMaxDbs(String(u.quotas?.maxDbs ?? 3));
     setSuTerminal(u.terminalPolicy || "disabled");
@@ -214,6 +216,7 @@ export function CustomizePage() {
             cpuPct: Number(suCpu) || 25,
             ramMB: Number(suRam) || 512,
             diskMB: Number(suDisk) || 5120,
+            inodeLimit: Number(suInodes) || 50000,
             maxSites: Number(suMaxSites) || 3,
             maxDbs: Number(suMaxDbs) || 3,
           },
@@ -771,10 +774,11 @@ export function CustomizePage() {
               <Input value={suDomains} onChange={(e) => setSuDomains(e.target.value)} placeholder="site1.com, app.site1.com" className="font-mono text-xs" />
             </Field>
 
-            <div className="grid gap-3 grid-cols-2 sm:grid-cols-5">
+            <div className="grid gap-3 grid-cols-2 sm:grid-cols-6">
               <Field label="CPU %"><Input value={suCpu} onChange={(e) => setSuCpu(e.target.value)} className="font-mono text-xs" /></Field>
               <Field label="RAM (MB)"><Input value={suRam} onChange={(e) => setSuRam(e.target.value)} className="font-mono text-xs" /></Field>
               <Field label="Disk (MB)"><Input value={suDisk} onChange={(e) => setSuDisk(e.target.value)} className="font-mono text-xs" /></Field>
+              <Field label="Inodes"><Input value={suInodes} onChange={(e) => setSuInodes(e.target.value)} className="font-mono text-xs" /></Field>
               <Field label="Max Sites"><Input value={suMaxSites} onChange={(e) => setSuMaxSites(e.target.value)} className="font-mono text-xs" /></Field>
               <Field label="Max DBs"><Input value={suMaxDbs} onChange={(e) => setSuMaxDbs(e.target.value)} className="font-mono text-xs" /></Field>
             </div>
@@ -850,6 +854,7 @@ export function CustomizePage() {
                     <span className="px-1.5 py-0.5 rounded bg-hover">CPU {u.quotas.cpuPct}%</span>
                     <span className="px-1.5 py-0.5 rounded bg-hover">RAM {u.quotas.ramMB}MB</span>
                     <span className="px-1.5 py-0.5 rounded bg-hover">Disk {u.quotas.diskMB}MB</span>
+                    <span className="px-1.5 py-0.5 rounded bg-hover">Inodes {(u.quotas.inodeLimit ?? 50000).toLocaleString()}</span>
                     <span className="px-1.5 py-0.5 rounded bg-hover">Shell: {u.terminalPolicy}</span>
                   </div>
                   <div className="flex items-center justify-between pt-1">

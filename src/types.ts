@@ -298,6 +298,8 @@ export interface SubUserQuotas {
   cpuPct: number;
   ramMB: number;
   diskMB: number;
+  inodeLimit?: number;
+  tasksMax?: number;
   maxSites: number;
   maxDbs: number;
 }

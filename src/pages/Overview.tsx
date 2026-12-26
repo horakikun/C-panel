@@ -1,5 +1,5 @@
 import { useMemo, type ReactNode } from "react";
-import { Activity, ArrowUpRight, Cpu, Database, Globe, HardDrive, MemoryStick, Network, Server, ShieldCheck, Sparkles, Wifi, Zap } from "lucide-react";
+import { Activity, AlertTriangle, ArrowUpRight, Cpu, Database, Globe, HardDrive, MemoryStick, Network, Server, ShieldCheck, Sparkles, Wifi, Zap } from "lucide-react";
 import { usePanel } from "../store";
 import { fmtMB, fmtShortClock, relTime } from "../data/mock";
 import { Badge, Button, Card, CardHeader, KV, Progress, ToneIcon, type Tone } from "../components/ui";
@@ -43,6 +43,7 @@ export function Overview() {
   const diskTotalGB = live ? fmtBytesGB(live.disk.totalBytes) : "—";
   const diskFreeGB = live ? fmtBytesGB(live.disk.freeBytes) : "—";
   const diskPercent = live ? live.disk.percent : null;
+  const inodes = live?.disk?.inodes || null;
 
   const rxMB = live ? (live.network.rxBytes / (1024 * 1024)).toFixed(1) : "—";
   const txMB = live ? (live.network.txBytes / (1024 * 1024)).toFixed(1) : "—";
@@ -78,6 +79,17 @@ export function Overview() {
           </Badge>
         </div>
       </div>
+
+      {/* Auto 90% Inode Warning Banner */}
+      {inodes && inodes.percent >= 90 && (
+        <div className="rounded-xl border border-warn/50 bg-warn/10 px-4 py-3 flex items-center gap-3 text-xs text-fg anim-fade-up">
+          <AlertTriangle className="h-4 w-4 text-warn shrink-0" />
+          <p>
+            <span className="font-semibold text-warn">Inode quota warning ({inodes.percent}% used):</span>{" "}
+            {inodes.used.toLocaleString()} of {inodes.limit.toLocaleString()} files/folders used in your workspace. Remove unused cache/logs or request a higher inode limit.
+          </p>
+        </div>
+      )}
 
       {/* Real KPIs */}
       <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
@@ -116,9 +128,23 @@ export function Overview() {
           label="Root storage"
           value={diskUsedGB}
           unit={live ? ` / ${diskTotalGB} GB` : ""}
-          sub={live ? `${diskFreeGB} GB available on /` : "Collecting disk stats…"}
-          chip={diskPercent === null ? "Collecting" : diskPercent > 85 ? "Low space" : "Healthy"}
-          chipTone={diskPercent === null ? "neutral" : diskPercent > 85 ? "warn" : "ok"}
+          sub={
+            inodes
+              ? `Inodes ${inodes.used.toLocaleString()} / ${inodes.limit.toLocaleString()} (${inodes.percent}%)`
+              : live
+                ? `${diskFreeGB} GB available on /`
+                : "Collecting disk stats…"
+          }
+          chip={
+            inodes?.warning
+              ? "Inodes ≥ 90%"
+              : diskPercent === null
+                ? "Collecting"
+                : diskPercent > 85
+                  ? "Low space"
+                  : "Healthy"
+          }
+          chipTone={inodes?.warning ? "warn" : diskPercent === null ? "neutral" : diskPercent > 85 ? "warn" : "ok"}
           onClick={() => { if (canOpen("files")) p.navigate("files"); }}
           delay={120}
         >

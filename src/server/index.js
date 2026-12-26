@@ -15,6 +15,7 @@ import { registerAnalyticsRoutes } from './routes/analytics.js';
 import { registerCoreOpsRoutes } from './routes/coreOps.js';
 import { registerScopedCloudflareRoutes } from './routes/cloudflareScoped.js';
 import { registerMailRoutes } from './routes/mailOps.js';
+import { getWorkspaceInodeStats } from './lib/cgroups.js';
 
 
 const PORT = Number(process.env.HOREKI_API_PORT || 8091);
@@ -544,6 +545,7 @@ app.get('/api/stats', requireAuth, async (req, res) => {
           diskUsed = Number(String(du.stdout || '').split(/\s+/)[0]) || 0;
         }
       } catch { /* ignore */ }
+      const inodeStats = getWorkspaceInodeStats(req.user.workspaceDir, q.inodeLimit);
       const perCore = Array.isArray(m.cpu.perCore) ? m.cpu.perCore.slice(0, allocatedCores) : [];
       return res.json({
         hostname: req.user.panelTitle || req.user.username,
@@ -569,6 +571,17 @@ app.get('/api/stats', requireAuth, async (req, res) => {
           freeBytes: Math.max(0, diskTotal - diskUsed),
           percent: Number(((Math.min(diskTotal, diskUsed) / Math.max(1, diskTotal)) * 100).toFixed(1)),
           mount: req.user.workspaceDir || '/',
+          inodes: {
+            used: inodeStats.usedInodes,
+            limit: inodeStats.inodeLimit,
+            percent: inodeStats.inodePercent,
+            warning: inodeStats.warning,
+          },
+        },
+        cgroup: {
+          cpuPct,
+          ramMB: Math.max(128, Number(q.ramMB) || 512),
+          tasksMax: Math.max(32, Number(q.tasksMax) || 256),
         },
         network: {
           rxBytes: rxTotal,
@@ -621,6 +634,13 @@ app.get('/api/monitoring/metrics', requireAuth, async (req, res) => {
       collectMetrics(req.query.iface || undefined),
       detectDropCaches(),
     ]);
+    if (req.user?.role === 'subuser') {
+      const tenantInodes = getWorkspaceInodeStats(req.user.workspaceDir, req.user.quotas?.inodeLimit);
+      const disks = Array.isArray(data.disks)
+        ? data.disks.map((d, i) => (i === 0 ? { ...d, inodeUsedPercent: tenantInodes.inodePercent } : d))
+        : [];
+      return res.json({ ...data, disks, tenantInodes, dropCaches });
+    }
     res.json({ ...data, dropCaches });
   } catch (err) {
     res.status(500).json({ error: err.message });

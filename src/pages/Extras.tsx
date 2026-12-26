@@ -847,21 +847,69 @@ export function CronPage() {
   );
 }
 
-/* ════════════════════════ Backups ════════════════════════ */
+/* ════════════════════════ Backups (Local + Remote Cloud via rclone) ════════════════════════ */
+interface RemoteCfgSummary {
+  configured: boolean;
+  provider: string;
+  bucketPath: string;
+  region?: string;
+  endpoint?: string;
+  accountLabel?: string;
+}
+
 export function BackupsPage() {
   const p = usePanel();
+  const isSubuser = p.user.role === "subuser";
   const [create, setCreate] = useState(false);
   const [creating, setCreating] = useState(false);
   const [restoring, setRestoring] = useState<string | null>(null);
   const [type, setType] = useState<Backup["type"]>("full");
-  const [dest, setDest] = useState("Local NVMe");
-  const [sched, setSched] = useState({ daily: false, weekly: true, monthly: false, retentionDays: 14 });
+  const [uploadRemote, setUploadRemote] = useState(false);
+  const [sched, setSched] = useState({ daily: false, weekly: true, monthly: false, retentionDays: 14, uploadRemote: true });
+  const [rcloneInfo, setRcloneInfo] = useState<{ installed: boolean; version: string }>({ installed: false, version: "" });
+  const [remoteCfg, setRemoteCfg] = useState<RemoteCfgSummary>({ configured: false, provider: "none", bucketPath: "" });
+  const [installingRclone, setInstallingRclone] = useState(false);
+
+  const [remoteOpen, setRemoteOpen] = useState(false);
+  const [remProvider, setRemProvider] = useState<"none" | "s3" | "b2" | "gdrive">("s3");
+  const [remBucket, setRemBucket] = useState("");
+  const [remS3Key, setRemS3Key] = useState("");
+  const [remS3Secret, setRemS3Secret] = useState("");
+  const [remS3Region, setRemS3Region] = useState("us-east-1");
+  const [remS3Endpoint, setRemS3Endpoint] = useState("");
+  const [remB2Acc, setRemB2Acc] = useState("");
+  const [remB2Key, setRemB2Key] = useState("");
+  const [remGdriveToken, setRemGdriveToken] = useState("");
+  const [remGdriveFolder, setRemGdriveFolder] = useState("");
+  const [savingRemote, setSavingRemote] = useState(false);
+  const [testingRemote, setTestingRemote] = useState(false);
+
+  const loadBackupMeta = async () => {
+    try {
+      const res = await apiFetch<{
+        schedule?: { daily: boolean; weekly: boolean; monthly: boolean; retentionDays: number; uploadRemote?: boolean };
+        rclone?: { installed: boolean; version: string };
+        remoteConfig?: RemoteCfgSummary;
+      }>("/api/backups");
+      if (res.schedule) setSched({ uploadRemote: true, ...res.schedule });
+      if (res.rclone) setRcloneInfo(res.rclone);
+      if (res.remoteConfig) {
+        setRemoteCfg(res.remoteConfig);
+        if (res.remoteConfig.configured) {
+          setRemProvider(res.remoteConfig.provider as "s3" | "b2" | "gdrive");
+          setRemBucket(res.remoteConfig.bucketPath || "");
+          setRemS3Region(res.remoteConfig.region || "us-east-1");
+          setRemS3Endpoint(res.remoteConfig.endpoint || "");
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+  };
 
   useEffect(() => {
     if (p.params.create) setCreate(true);
-    apiFetch<{ schedule?: { daily: boolean; weekly: boolean; monthly: boolean; retentionDays: number } }>("/api/backups")
-      .then((res) => { if (res.schedule) setSched(res.schedule); })
-      .catch(() => {});
+    void loadBackupMeta();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [p.params]);
 
@@ -869,18 +917,74 @@ export function BackupsPage() {
     setSched(next);
     try {
       await apiFetch("/api/backups/schedule", { method: "PUT", body: JSON.stringify(next) });
-      p.toast("Backup schedule updated", "Synced to server cron scheduler", "ok");
+      p.toast("Backup schedule updated", "Synced to /etc/cron.d/horeki-backups", "ok");
     } catch (e: any) {
       p.toast("Schedule update failed", e.message, "bad");
+    }
+  };
+
+  const installRclone = async () => {
+    setInstallingRclone(true);
+    try {
+      const res = await apiFetch<{ rclone: { installed: boolean; version: string } }>("/api/backups/install-rclone", { method: "POST" });
+      if (res.rclone) setRcloneInfo(res.rclone);
+      p.toast("rclone installed", res.rclone?.version || "Remote cloud backups ready", "ok");
+    } catch (e: any) {
+      p.toast("Install failed", e.message, "bad");
+    } finally {
+      setInstallingRclone(false);
+    }
+  };
+
+  const saveRemoteConfig = async () => {
+    setSavingRemote(true);
+    try {
+      const res = await apiFetch<{ remoteConfig: RemoteCfgSummary }>("/api/backups/remote", {
+        method: "PUT",
+        body: JSON.stringify({
+          provider: remProvider,
+          bucketPath: remBucket.trim(),
+          accessKeyId: remS3Key.trim() || undefined,
+          secretAccessKey: remS3Secret.trim() || undefined,
+          region: remS3Region.trim() || undefined,
+          endpoint: remS3Endpoint.trim() || undefined,
+          accountId: remB2Acc.trim() || undefined,
+          applicationKey: remB2Key.trim() || undefined,
+          tokenJson: remGdriveToken.trim() || undefined,
+          rootFolderId: remGdriveFolder.trim() || undefined,
+        }),
+      });
+      setRemoteCfg(res.remoteConfig);
+      setRemS3Secret("");
+      setRemB2Key("");
+      setRemGdriveToken("");
+      p.toast("Remote storage saved", remProvider === "none" ? "Remote backups disabled" : `${remProvider.toUpperCase()} rclone config written (0600)`, "ok");
+      setRemoteOpen(false);
+    } catch (e: any) {
+      p.toast("Remote config failed", e.message, "bad");
+    } finally {
+      setSavingRemote(false);
+    }
+  };
+
+  const testRemoteConnection = async () => {
+    setTestingRemote(true);
+    try {
+      const res = await apiFetch<{ message: string }>("/api/backups/remote/test", { method: "POST" });
+      p.toast("Remote connection OK", res.message, "ok");
+    } catch (e: any) {
+      p.toast("Remote test failed", e.message, "bad");
+    } finally {
+      setTestingRemote(false);
     }
   };
 
   const createBackup = async () => {
     setCreating(true);
     try {
-      await apiFetch("/api/backups", { method: "POST", body: JSON.stringify({ type, storage: dest }) });
+      await apiFetch("/api/backups", { method: "POST", body: JSON.stringify({ type, uploadRemote }) });
       await p.refreshBackups();
-      p.toast("Backup created", `Real .tar.gz ${type} snapshot saved on server`, "ok");
+      p.toast("Backup created", uploadRemote ? `.tar.gz archived & uploaded via rclone` : `Real .tar.gz ${type} snapshot saved on server`, "ok");
       setCreate(false);
     } catch (e: any) {
       p.toast("Backup failed", e.message, "bad");
@@ -909,7 +1013,7 @@ export function BackupsPage() {
     setRestoring(b.id);
     try {
       await apiFetch(`/api/backups/${b.id}/restore`, { method: "POST" });
-      p.toast("Restore complete", `${b.name} extracted successfully`, "ok");
+      p.toast("Restore complete", `${b.name} safely extracted & restored`, "ok");
     } catch (e: any) {
       p.toast("Restore failed", e.message, "bad");
     } finally {
@@ -931,18 +1035,32 @@ export function BackupsPage() {
     <div className="space-y-5">
       <PageHeader
         eyebrow="Security"
-        title="Backups"
-        subtitle="Create real compressed .tar.gz full, database, or file snapshots with one-click restore, direct download, and automated cron scheduling."
+        title="Backups & Remote Cloud Sync"
+        subtitle={
+          isSubuser
+            ? "Scoped snapshots of your private workspace & databases with automated rclone uploads (S3 / Backblaze B2 / Google Drive) and 1-Click Restore."
+            : "Real compressed .tar.gz snapshots with automated rclone remote uploads (S3 / Backblaze B2 / Google Drive) and 1-Click Restore."
+        }
         actions={
-          <div className="flex items-center gap-2">
-            <Badge tone="ok" dot>Snapshot Engine Active</Badge>
+          <div className="flex flex-wrap items-center gap-2">
+            <Badge tone={rcloneInfo.installed ? "ok" : "warn"} dot>
+              {rcloneInfo.installed ? rcloneInfo.version : "rclone not installed"}
+            </Badge>
+            {!isSubuser && !rcloneInfo.installed && (
+              <Button variant="outline" size="sm" icon={Download} loading={installingRclone} onClick={() => void installRclone()}>
+                Install rclone
+              </Button>
+            )}
+            <Button variant="outline" size="sm" icon={Globe} onClick={() => setRemoteOpen(true)}>
+              {remoteCfg.configured ? `Remote: ${remoteCfg.provider.toUpperCase()}` : "Setup Remote Storage"}
+            </Button>
             <Button icon={Plus} onClick={() => setCreate(true)}>Create backup</Button>
           </div>
         }
       />
       <div className="grid gap-4 xl:grid-cols-3">
         <Card className="xl:col-span-2 anim-fade-up">
-          <CardHeader title="Snapshots" subtitle={`${p.backups.length} archive(s) stored in /opt/horeki/data/backups`} icon={Archive} />
+          <CardHeader title="Snapshots" subtitle={`${p.backups.length} archive(s) · scoped local + cloud`} icon={Archive} />
           <div className="overflow-x-auto">
             <table className="w-full min-w-[680px]">
               <thead><tr><Th>Name</Th><Th>Type</Th><Th>Size</Th><Th>Created</Th><Th>Storage</Th><Th>Status</Th><Th className="text-right">Actions</Th></tr></thead>
@@ -980,22 +1098,26 @@ export function BackupsPage() {
               <Toggle size="sm" checked={sched.daily} onChange={(v) => void saveSched({ ...sched, daily: v })} label="Daily · 03:00" description="Automated daily snapshot" className="px-4" />
               <Toggle size="sm" checked={sched.weekly} onChange={(v) => void saveSched({ ...sched, weekly: v })} label="Weekly · Sunday" description="Automated weekly archive" className="px-4" />
               <Toggle size="sm" checked={sched.monthly} onChange={(v) => void saveSched({ ...sched, monthly: v })} label="Monthly · 1st" description="Long-term monthly archive" className="px-4" />
+              <Toggle size="sm" checked={sched.uploadRemote} onChange={(v) => void saveSched({ ...sched, uploadRemote: v })} label="Upload to Remote Cloud" description="Push scheduled snapshots via rclone" className="px-4" />
             </div>
             <Field label="Retention (days)">
               <Select ariaLabel="Backup retention days" value={String(sched.retentionDays)} onChange={(v) => void saveSched({ ...sched, retentionDays: Number(v) })} options={["7", "14", "30", "90"].map((r) => ({ value: r, label: `${r} days` }))} />
             </Field>
             <div className="rounded-xl border border-line bg-field px-4 py-1">
               <KV k="Local Storage" v="/opt/horeki/data/backups" mono />
+              <KV k="Remote Cloud" v={remoteCfg.configured ? `${remoteCfg.provider.toUpperCase()} (${remoteCfg.bucketPath || "root"})` : "Not configured"} />
               <KV k="Format" v="gzipped tar (.tar.gz)" />
             </div>
           </div>
         </Card>
       </div>
+
+      {/* Create Backup Modal */}
       <Modal
         open={create}
         onClose={() => setCreate(false)}
-        title="Create server backup"
-        description="Generates a real compressed .tar.gz archive on disk."
+        title="Create backup snapshot"
+        description={isSubuser ? "Archives your private workspace files & scoped databases." : "Generates a compressed .tar.gz archive on disk."}
         icon={Archive}
         size="sm"
         footer={
@@ -1012,14 +1134,100 @@ export function BackupsPage() {
                 key={t}
                 selected={type === t}
                 onClick={() => setType(t)}
-                title={t === "full" ? "Full server" : t === "database" ? "All databases" : "Website files"}
-                description={t === "full" ? "/var/www + /opt/horeki/apps + databases + config" : t === "database" ? "Databases & panel state" : "Document roots & apps"}
+                title={t === "full" ? (isSubuser ? "Full tenant" : "Full server") : t === "database" ? "Databases" : "Workspace files"}
+                description={t === "full" ? "Workspace files + scoped databases" : t === "database" ? "Database snapshots" : "Document roots"}
               />
             ))}
           </div>
-          <Field label="Destination">
-            <Select ariaLabel="Backup destination" value={dest} onChange={setDest} options={[{ value: "Local NVMe", label: "Local NVMe (/opt/horeki/data/backups)" }]} />
+          <Toggle
+            size="sm"
+            checked={uploadRemote}
+            disabled={!remoteCfg.configured || !rcloneInfo.installed}
+            onChange={setUploadRemote}
+            label={`Also upload to ${remoteCfg.configured ? remoteCfg.provider.toUpperCase() : "Remote Cloud"}`}
+            description={!remoteCfg.configured ? "Configure Remote Storage first" : "Pushes archive via rclone copyto"}
+          />
+        </div>
+      </Modal>
+
+      {/* Remote Cloud Storage Modal (S3 / B2 / Google Drive) */}
+      <Modal
+        open={remoteOpen}
+        onClose={() => !savingRemote && setRemoteOpen(false)}
+        title="Remote Cloud Backup Storage (rclone)"
+        description="Configure S3, Backblaze B2, or Google Drive for automated off-site backups."
+        icon={Globe}
+        size="md"
+        footer={
+          <>
+            <Button variant="ghost" disabled={savingRemote} onClick={() => setRemoteOpen(false)}>Cancel</Button>
+            {remoteCfg.configured && (
+              <Button variant="outline" loading={testingRemote} onClick={() => void testRemoteConnection()}>
+                Test Connection
+              </Button>
+            )}
+            <Button icon={Save} loading={savingRemote} onClick={() => void saveRemoteConfig()}>
+              Save Remote
+            </Button>
+          </>
+        }
+      >
+        <div className="space-y-4">
+          <Field label="Cloud Provider">
+            <Select
+              ariaLabel="Remote backup provider"
+              value={remProvider}
+              onChange={(v) => setRemProvider(v as "none" | "s3" | "b2" | "gdrive")}
+              options={[
+                { value: "s3", label: "Amazon S3 / S3-Compatible (MinIO, Wasabi, R2)" },
+                { value: "b2", label: "Backblaze B2" },
+                { value: "gdrive", label: "Google Drive (rclone OAuth token)" },
+                { value: "none", label: "Disabled (Local only)" },
+              ]}
+            />
           </Field>
+
+          {remProvider !== "none" && (
+            <Field label={remProvider === "gdrive" ? "Subfolder Path (optional)" : "Bucket / Path"} hint={remProvider === "gdrive" ? "Optional folder inside Drive" : "e.g. my-horeki-backups/tenants"}>
+              <Input value={remBucket} onChange={(e) => setRemBucket(e.target.value)} placeholder={remProvider === "gdrive" ? "horeki-backups" : "my-bucket/horeki"} className="font-mono text-xs" />
+            </Field>
+          )}
+
+          {remProvider === "s3" && (
+            <div className="space-y-3">
+              <div className="grid gap-3 sm:grid-cols-2">
+                <Field label="Access Key ID"><Input value={remS3Key} onChange={(e) => setRemS3Key(e.target.value)} placeholder="AKIA..." className="font-mono text-xs" /></Field>
+                <Field label="Secret Access Key"><PasswordInput value={remS3Secret} onChange={setRemS3Secret} placeholder="Leave blank to keep existing" autoComplete="off" /></Field>
+              </div>
+              <div className="grid gap-3 sm:grid-cols-2">
+                <Field label="Region"><Input value={remS3Region} onChange={(e) => setRemS3Region(e.target.value)} placeholder="us-east-1" className="font-mono text-xs" /></Field>
+                <Field label="Custom Endpoint (optional)"><Input value={remS3Endpoint} onChange={(e) => setRemS3Endpoint(e.target.value)} placeholder="https://s3.us-west-002.backblazeb2.com" className="font-mono text-xs" /></Field>
+              </div>
+            </div>
+          )}
+
+          {remProvider === "b2" && (
+            <div className="grid gap-3 sm:grid-cols-2">
+              <Field label="B2 Account ID / Key ID"><Input value={remB2Acc} onChange={(e) => setRemB2Acc(e.target.value)} placeholder="00123456789abcdef" className="font-mono text-xs" /></Field>
+              <Field label="Application Key"><PasswordInput value={remB2Key} onChange={setRemB2Key} placeholder="Leave blank to keep existing" autoComplete="off" /></Field>
+            </div>
+          )}
+
+          {remProvider === "gdrive" && (
+            <div className="space-y-3">
+              <Field label="Google Drive Folder ID (optional)"><Input value={remGdriveFolder} onChange={(e) => setRemGdriveFolder(e.target.value)} placeholder="1A2B3C..." className="font-mono text-xs" /></Field>
+              <Field label="rclone OAuth Token JSON" hint='Paste output of `rclone authorize "drive"` (stored with chmod 0600 on server).'>
+                <textarea
+                  aria-label="Google Drive OAuth Token JSON"
+                  rows={3}
+                  value={remGdriveToken}
+                  onChange={(e) => setRemGdriveToken(e.target.value)}
+                  placeholder='{"access_token":"...","token_type":"Bearer","refresh_token":"...","expiry":"..."}'
+                  className="w-full rounded-xl border border-line bg-field p-3 text-xs font-mono outline-none focus:border-accent/60"
+                />
+              </Field>
+            </div>
+          )}
         </div>
       </Modal>
     </div>

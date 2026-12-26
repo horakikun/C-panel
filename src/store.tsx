@@ -31,7 +31,15 @@ export interface LiveSystemStats {
   ips: { publicIpv4: string; localIpv4: string };
   cpu: { model: string; cores: number; usagePercent: number | null; loadAvg: number[]; perCore?: (number | null)[] };
   memory: { totalBytes: number; usedBytes: number; freeBytes: number; percent: number | null };
-  disk: { totalBytes: number; usedBytes: number; freeBytes: number; percent: number };
+  disk: {
+    totalBytes: number;
+    usedBytes: number;
+    freeBytes: number;
+    percent: number;
+    mount?: string;
+    inodes?: { used: number; limit: number; percent: number; warning: boolean };
+  };
+  cgroup?: { cpuPct: number; ramMB: number; tasksMax: number };
   network: { rxBytes: number; txBytes: number; rxBps?: number | null; txBps?: number | null };
 }
 
@@ -336,6 +344,7 @@ export function PanelProvider({ children }: { children: ReactNode }) {
   }, [customization]);
   const setPrefs = useCallback((patch: Partial<Prefs>) => setPrefsState((p) => ({ ...p, ...patch })), []);
 
+  const inodeAlertRef = useRef<boolean>(false);
   useEffect(() => {
     if (!loggedIn || !prefs.refresh) return;
     let active = true;
@@ -345,6 +354,25 @@ export function PanelProvider({ children }: { children: ReactNode }) {
         const s = await apiFetch<LiveSystemStats>("/api/stats");
         if (!active) return;
         setLiveStats(s);
+        const inodesWarn = Boolean(s.disk?.inodes?.warning || (s.disk?.inodes && s.disk.inodes.percent >= 90));
+        if (inodesWarn && !inodeAlertRef.current) {
+          inodeAlertRef.current = true;
+          const pct = s.disk.inodes!.percent;
+          toast("Inode Quota Warning (≥ 90%)", `${s.disk.inodes!.used.toLocaleString()} / ${s.disk.inodes!.limit.toLocaleString()} files used (${pct}%)`, "warn");
+          setNotifications((n) => [
+            {
+              id: `inode-${Date.now()}`,
+              title: "High Inode Usage",
+              desc: `${pct}% of allocated file inode limit used (${s.disk.inodes!.used} / ${s.disk.inodes!.limit})`,
+              time: M.nowIso(),
+              tone: "warn" as const,
+              read: false,
+            },
+            ...n,
+          ].slice(0, 20));
+        } else if (!inodesWarn) {
+          inodeAlertRef.current = false;
+        }
         setMetrics((m) => ({
           ...m,
           cpu: [...m.cpu.slice(-39), s.cpu.usagePercent ?? null],

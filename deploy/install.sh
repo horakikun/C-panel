@@ -137,10 +137,11 @@ confirm() {
 }
 install_packages() {
   info "Installing system packages"
-  step "apt: nginx git curl ca-certificates"
+  step "apt: nginx git curl ca-certificates rclone"
   export DEBIAN_FRONTEND=noninteractive
   apt-get update -qq >/dev/null
   apt-get install -y -qq nginx git curl ca-certificates >/dev/null
+  apt-get install -y -qq rclone >/dev/null 2>&1 || true
 }
 install_node() {
   if node_ok; then step "Node.js $(node -v) already installed"; return; fi

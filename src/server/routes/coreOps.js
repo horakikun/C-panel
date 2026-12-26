@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
+import { applySubUserCgroupQuotas } from '../lib/cgroups.js';
 
 export function registerCoreOpsRoutes(app, { requireAuth, loadState, saveState, resolveSafePath, resolveUserSafePath }) {
   const safePathForReq = (raw, fallback, user) =>
@@ -665,6 +666,8 @@ export function registerCoreOpsRoutes(app, { requireAuth, loadState, saveState, 
         cpuPct: Math.max(5, Math.min(100, Number(q.cpuPct) || 25)),
         ramMB: Math.max(128, Math.min(65536, Number(q.ramMB) || 512)),
         diskMB: Math.max(256, Math.min(1048576, Number(q.diskMB) || 5120)),
+        inodeLimit: Math.max(1000, Math.min(5000000, Number(q.inodeLimit) || 50000)),
+        tasksMax: Math.max(32, Math.min(4096, Number(q.tasksMax) || 256)),
         maxSites: Math.max(1, Math.min(100, Number(q.maxSites) || 3)),
         maxDbs: Math.max(0, Math.min(100, Number(q.maxDbs) || 3)),
       },
@@ -704,6 +707,8 @@ export function registerCoreOpsRoutes(app, { requireAuth, loadState, saveState, 
         cpuPct: Math.max(5, Math.min(100, Number(q.cpuPct) || 25)),
         ramMB: Math.max(128, Math.min(65536, Number(q.ramMB) || 512)),
         diskMB: Math.max(256, Math.min(1048576, Number(q.diskMB) || 5120)),
+        inodeLimit: Math.max(1000, Math.min(5000000, Number(q.inodeLimit) || 50000)),
+        tasksMax: Math.max(32, Math.min(4096, Number(q.tasksMax) || 256)),
         maxSites: Math.max(1, Math.min(100, Number(q.maxSites) || 3)),
         maxDbs: Math.max(0, Math.min(100, Number(q.maxDbs) || 3)),
       },
@@ -740,7 +745,8 @@ export function registerCoreOpsRoutes(app, { requireAuth, loadState, saveState, 
       }
     }
     saveState(state);
-    res.json({ ok: true, subUser: sanitizeSubUserOut(updated) });
+    const cgroup = updated.linuxProvisioned ? applySubUserCgroupQuotas(updated) : null;
+    res.json({ ok: true, subUser: sanitizeSubUserOut(updated), cgroup });
   });
 
   app.delete('/api/subusers/:id', requireAuth, (req, res) => {
@@ -783,10 +789,20 @@ export function registerCoreOpsRoutes(app, { requireAuth, loadState, saveState, 
       list[idx] = u;
       state.subUsers = list;
       saveState(state);
-      res.json({ ok: true, linuxUser, workspaceDir: u.workspaceDir, shell, subUser: sanitizeSubUserOut(u) });
+      const cgroup = applySubUserCgroupQuotas(u);
+      res.json({ ok: true, linuxUser, workspaceDir: u.workspaceDir, shell, cgroup, subUser: sanitizeSubUserOut(u) });
     } catch (err) {
       res.status(500).json({ error: err.message || 'OS sandbox provisioning failed' });
     }
+  });
+
+  app.post('/api/subusers/:id/apply-cgroups', requireAuth, (req, res) => {
+    if (req.user?.role === 'subuser') return res.status(403).json({ error: 'Admin access required' });
+    const state = loadState();
+    const u = (state.subUsers || []).find((x) => x.id === req.params.id);
+    if (!u) return res.status(404).json({ error: 'Sub-user not found' });
+    const cgroup = applySubUserCgroupQuotas(u);
+    res.json({ ok: true, cgroup });
   });
 
 
