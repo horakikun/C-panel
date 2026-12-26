@@ -135,12 +135,6 @@ export function registerCoreOpsRoutes(app, { requireAuth, loadState, saveState, 
     const state = loadState();
     const m = (state.emails || []).find((e) => e.id === req.params.id);
     if (!m) return res.status(404).json({ error: 'Mailbox not found' });
-    if (req.user?.role === 'subuser') {
-      const domain = String(m.domain || '').toLowerCase();
-      if (!Array.isArray(req.user.scopedDomains) || !req.user.scopedDomains.includes(domain)) {
-        return res.status(403).json({ error: 'Access denied: mailbox belongs to another tenant' });
-      }
-    }
     const b = req.body || {};
     if (b.status === 'active' || b.status === 'suspended') m.status = b.status;
     if (b.quota !== undefined) m.quota = Number(b.quota) || 0;

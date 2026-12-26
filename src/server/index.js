@@ -13,7 +13,7 @@ import { registerBackupRoutes } from './routes/backups.js';
 import { registerProjectRoutes } from './routes/projects.js';
 import { registerAnalyticsRoutes } from './routes/analytics.js';
 import { registerCoreOpsRoutes } from './routes/coreOps.js';
-import { registerAccountRoutes } from './routes/account.js';
+import { registerScopedCloudflareRoutes } from './routes/cloudflareScoped.js';
 
 
 const PORT = Number(process.env.HOREKI_API_PORT || 8091);
@@ -25,180 +25,6 @@ const LOGIN_WINDOW_MS = 15 * 60 * 1000;
 const LOGIN_MAX_FAILS = 10;
 const APPROVED_FILE_ROOTS = ['/var/www', '/opt/horeki/apps'];
 const APPS_BASE_DIR = '/opt/horeki/apps';
-function isSubUser(req) {
-  return Boolean(req?.user?.role === 'subuser');
-}
-
-function tenantWorkspaceDir(user) {
-  return user.workspaceDir || `/var/www/tenants/${user.username}`;
-}
-
-function tenantUserName(user) {
-  return `hk_${user.username}`;
-}
-
-function tenantQuota(user) {
-  const q = user?.quotas || {};
-  return {
-    cpuPct: Math.max(1, Math.min(100, Number(q.cpuPct) || 25)),
-    ramMB: Math.max(1, Number(q.ramMB) || 512),
-    diskMB: Math.max(1, Number(q.diskMB) || 5120),
-  };
-}
-
-function isMailboxDomainAllowed(user, domain) {
-  return Array.isArray(user?.scopedDomains) && user.scopedDomains.includes(domain);
-}
-
-function mailboxAllowed(user, emailOrDomain) {
-  if (!user || user.role !== 'subuser') return true;
-  const domain = typeof emailOrDomain === 'string'
-    ? (emailOrDomain.split('@')[1] || '').toLowerCase()
-    : ((emailOrDomain?.domain || '').toLowerCase());
-  return isMailboxDomainAllowed(user, domain);
-}
-
-function countTenantUserProcesses(user) {
-  let uid = null;
-  try {
-    const raw = fs.readFileSync('/etc/passwd', 'utf8');
-    for (const line of raw.split('\n')) {
-      const f = line.split(':');
-      if (f[0] === user.username) { uid = Number(f[2]); break; }
-    }
-  } catch {}
-  if (uid === null) return 0;
-  let count = 0;
-  try {
-    for (const pid of fs.readdirSync('/proc')) {
-      if (!/^\d+$/.test(pid)) continue;
-      try {
-        const status = fs.readFileSync(`/proc/${pid}/status`, 'utf8');
-        const m = /^Uid:\s+(\d+)/m.exec(status);
-        if (m && Number(m[1]) === uid) count++;
-      } catch {}
-    }
-  } catch {}
-  return count;
-}
-
-function getWorkspaceDiskBytes(user) {
-  const ws = tenantWorkspaceDir(user);
-  try {
-    const du = spawnSync('du', ['-sb', ws], { encoding: 'utf8', timeout: 3000 });
-    if (du.status !== 0) return 0;
-    const out = String(du.stdout || '').trim().split(/\s+/)[0];
-    return Number(out) || 0;
-  } catch {
-    return 0;
-  }
-}
-
-async function buildScopedTenantMetrics(user) {
-  const q = tenantQuota(user);
-  const totalRam = q.ramMB * 1024 * 1024;
-  const totalDisk = q.diskMB * 1024 * 1024;
-
-  const host = await collectMetrics();
-  const hostUsedRam = (host?.memory?.usedBytes ? Number(host.memory.usedBytes) : 0) || 0;
-  const usedRam = Math.min(totalRam, Math.max(0, hostUsedRam));
-  const ramPercent = totalRam ? (usedRam / totalRam) * 100 : 0;
-
-  const diskUsed = getWorkspaceDiskBytes(user);
-  const usedDisk = Math.min(totalDisk, Math.max(0, diskUsed));
-  const diskPercent = totalDisk ? (usedDisk / totalDisk) * 100 : 0;
-
-  const hostLogicalCores = (host?.cpu?.logicalCores ? Number(host.cpu.logicalCores) : 1) || 1;
-  const allocatedCores = Math.max(1, Math.min(hostLogicalCores, Math.max(1, Math.round((q.cpuPct / 100) * hostLogicalCores))));
-  const tenantProcCount = countTenantUserProcesses(user);
-
-  return {
-    timestamp: Date.now(),
-    hostname: user.panelTitle || user.username,
-    platform: 'Scoped Tenant Sandbox',
-    sampleIntervalMs: null,
-    deltaValid: true,
-    source: 'tenant-quota',
-    uptimeSeconds: (host?.uptimeSeconds ? Number(host.uptimeSeconds) : 0) || 0,
-    cpu: {
-      model: 'Virtual Tenant vCPU',
-      cores: allocatedCores,
-      usagePercent: null,
-      loadAvg: [0, 0, 0],
-      perCore: [],
-      physicalCores: allocatedCores,
-      logicalCores: allocatedCores,
-      totalProcesses: tenantProcCount,
-      runningProcesses: tenantProcCount,
-      contextSwitchesPerSec: null,
-      cgroupCpuQuotaCores: allocatedCores,
-      user: null,
-      system: null,
-      iowait: null,
-      idle: null,
-      nice: null,
-      irq: null,
-      softirq: null,
-      steal: null,
-      freqGHz: null,
-    },
-    memory: {
-      totalBytes: totalRam,
-      hostTotalBytes: totalRam,
-      usedBytes: usedRam,
-      availableBytes: Math.max(0, totalRam - usedRam),
-      freeBytes: Math.max(0, totalRam - usedRam),
-      buffersBytes: 0,
-      cacheBytes: 0,
-      slabBytes: 0,
-      usedPercent: ramPercent,
-      percent: ramPercent,
-      cgroupLimited: false,
-      cgroupLimitBytes: totalRam,
-      cgroupCurrentBytes: usedRam,
-      swap: { totalBytes: totalRam, usedBytes: 0, freeBytes: totalRam },
-    },
-    disk: {
-      totalBytes: totalDisk,
-      usedBytes: usedDisk,
-      freeBytes: Math.max(0, totalDisk - usedDisk),
-      percent: diskPercent,
-      mount: '/workspace',
-    },
-    disks: [{
-      device: 'tenant-nvme',
-      source: 'tenant-nvme',
-      mount: '/workspace',
-      fstype: 'tenant',
-      totalBytes: totalDisk,
-      usedBytes: usedDisk,
-      availableBytes: Math.max(0, totalDisk - usedDisk),
-      usedPercent: diskPercent,
-      inodeUsedPercent: null,
-      driveType: 'NVMe',
-      model: 'Isolated Tenant Volume',
-      rota: null,
-      transport: null,
-      temperatureC: null,
-      smart: null,
-      smartNote: null,
-      readBps: null,
-      writeBps: null,
-      readIops: null,
-      writeIops: null,
-      activePercent: null,
-    }],
-    network: {
-      selectedInterface: null,
-      interfaces: [],
-      rxBps: null,
-      txBps: null,
-      rxTotalBytes: 0,
-      txTotalBytes: 0,
-      connections: { tcpTotal: 0, udpTotal: 0, total: 0, tcpEstablished: 0 },
-    },
-  };
-}
 
 if (!fs.existsSync(DATA_DIR)) {
   fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
@@ -526,7 +352,6 @@ function requireStreamAuth(req, res) {
     const entry = streamTickets.get(ticket);
     streamTickets.delete(ticket); // one-time use
     if (Date.now() <= entry.expiresAt && isAuthedToken(entry.token)) {
-      req.user = entry.user;
       return true;
     }
   }
@@ -696,14 +521,65 @@ app.post('/api/auth/revoke-others', requireAuth, (req, res) => {
 // --- Real Live System Stats + Real IPs ---
 app.get('/api/stats', requireAuth, async (req, res) => {
   try {
-    if (isSubUser(req)) {
-      return res.json(await buildScopedTenantMetrics(req.user));
-    }
     const m = await collectMetrics();
     const primaryDisk = m.disks.find((d) => d.mount === '/') || m.disks[0];
     const rxTotal = m.network.interfaces.filter((i) => i.name !== 'lo').reduce((a, i) => a + i.rxBytes, 0);
     const txTotal = m.network.interfaces.filter((i) => i.name !== 'lo').reduce((a, i) => a + i.txBytes, 0);
-    return res.json({
+    const isSub = req.user?.role === 'subuser';
+    const q = req.user?.quotas || {};
+    if (isSub) {
+      const hostCores = m.cpu.logicalCores || 1;
+      const cpuPct = Math.max(5, Math.min(100, Number(q.cpuPct) || 25));
+      const allocatedCores = Math.max(1, Math.round((cpuPct / 100) * hostCores));
+      const ramTotal = Math.max(128, Number(q.ramMB) || 512) * 1024 * 1024;
+      const diskTotal = Math.max(256, Number(q.diskMB) || 5120) * 1024 * 1024;
+      const hostMemPct = typeof m.memory.usedPercent === 'number' ? m.memory.usedPercent : 0;
+      const ramUsed = Math.min(ramTotal, Math.round(ramTotal * (hostMemPct / 100)));
+      let diskUsed = 0;
+      try {
+        const ws = req.user.workspaceDir;
+        if (ws && fs.existsSync(ws)) {
+          const du = spawnSync('du', ['-sb', ws], { encoding: 'utf8', timeout: 3000 });
+          diskUsed = Number(String(du.stdout || '').split(/\s+/)[0]) || 0;
+        }
+      } catch { /* ignore */ }
+      const perCore = Array.isArray(m.cpu.perCore) ? m.cpu.perCore.slice(0, allocatedCores) : [];
+      return res.json({
+        hostname: req.user.panelTitle || req.user.username,
+        platform: 'Scoped Tenant Sandbox',
+        uptimeSeconds: m.uptimeSeconds,
+        ips: getServerIps(),
+        cpu: {
+          model: `Allocated Quota (${cpuPct}% of ${hostCores} vCPU)`,
+          cores: allocatedCores,
+          usagePercent: m.cpu.usagePercent ?? 0,
+          loadAvg: m.cpu.loadAvg || [0, 0, 0],
+          perCore,
+        },
+        memory: {
+          totalBytes: ramTotal,
+          usedBytes: ramUsed,
+          freeBytes: Math.max(0, ramTotal - ramUsed),
+          percent: Number(((ramUsed / Math.max(1, ramTotal)) * 100).toFixed(1)),
+        },
+        disk: {
+          totalBytes: diskTotal,
+          usedBytes: Math.min(diskTotal, diskUsed),
+          freeBytes: Math.max(0, diskTotal - diskUsed),
+          percent: Number(((Math.min(diskTotal, diskUsed) / Math.max(1, diskTotal)) * 100).toFixed(1)),
+          mount: req.user.workspaceDir || '/',
+        },
+        network: {
+          rxBytes: rxTotal,
+          txBytes: txTotal,
+          rxBps: m.network.rxBps,
+          txBps: m.network.txBps,
+          selectedInterface: m.network.selectedInterface,
+        },
+        timestamp: m.timestamp,
+      });
+    }
+    res.json({
       hostname: m.hostname,
       platform: m.platform,
       uptimeSeconds: m.uptimeSeconds,
@@ -737,13 +613,9 @@ app.get('/api/stats', requireAuth, async (req, res) => {
   }
 });
 
-
 // --- Real Linux / LXC Monitoring (ZERO synthetic data — /proc + /sys only) ---
 app.get('/api/monitoring/metrics', requireAuth, async (req, res) => {
   try {
-    if (isSubUser(req)) {
-      return res.json(await buildScopedTenantMetrics(req.user));
-    }
     const [data, dropCaches] = await Promise.all([
       collectMetrics(req.query.iface || undefined),
       detectDropCaches(),
@@ -754,10 +626,7 @@ app.get('/api/monitoring/metrics', requireAuth, async (req, res) => {
   }
 });
 
-app.post('/api/monitoring/clear-cache', requireAuth, async (req, res) => {
-  if (isSubUser(req)) {
-    return res.status(403).json({ error: 'Sub-users cannot clear the host page cache' });
-  }
+app.post('/api/monitoring/clear-cache', requireAuth, async (_req, res) => {
   const result = await dropPageCaches();
   const status = result.ok ? 200 : result.restricted ? 403 : 500;
   return res.status(status).json(result);
@@ -765,21 +634,6 @@ app.post('/api/monitoring/clear-cache', requireAuth, async (req, res) => {
 
 app.get('/api/monitoring/processes', requireAuth, async (req, res) => {
   try {
-    if (isSubUser(req)) {
-      const limit = Number(req.query.limit || 25);
-      const proc = await collectProcesses(limit);
-      const target = tenantUserName(req.user);
-      const filtered = (proc.processes || []).filter((p) => p.user === target);
-      const totalProcesses = filtered.length;
-      const threadTotal = filtered.reduce((a, p) => a + (Number(p.threads) || 0), 0);
-      return res.json({
-        timestamp: proc.timestamp,
-        totalProcesses,
-        threadTotal,
-        processes: filtered.slice(0, Math.min(100, Math.max(1, limit || 25))),
-        services: [],
-      });
-    }
     const [proc, services] = await Promise.all([
       Promise.resolve(collectProcesses(Number(req.query.limit || 25))),
       collectServices().catch(() => []),
@@ -822,20 +676,6 @@ app.get('/api/monitoring/stream', (req, res) => {
   res.setHeader('Connection', 'keep-alive');
   res.setHeader('X-Accel-Buffering', 'no');
   res.flushHeaders?.();
-  if (isSubUser(req)) {
-    const send = async () => {
-      try {
-        const data = await buildScopedTenantMetrics(req.user);
-        res.write(`data: ${JSON.stringify(data)}\n\n`);
-      } catch (e) {
-        res.write(`event: error\ndata: ${JSON.stringify({ error: String(e?.message || e) })}\n\n`);
-      }
-    };
-    send();
-    const timer = setInterval(send, 1000);
-    req.on('close', () => clearInterval(timer));
-    return;
-  }
   const send = async () => {
     try {
       const m = await collectMetrics(req.query.iface || undefined);
@@ -848,7 +688,6 @@ app.get('/api/monitoring/stream', (req, res) => {
   const timer = setInterval(send, 1000);
   req.on('close', () => clearInterval(timer));
 });
-
 
 // --- Real Persistent PTY Shell over SSE + HTTP (Zero External Dependencies) ---
 const ptySessions = new Map();
@@ -1556,13 +1395,9 @@ app.delete('/api/domains/:id', requireAuth, (req, res) => {
 });
 
 // --- Real Mailbox Accounts ---
-app.get('/api/mail', requireAuth, (req, res) => {
+app.get('/api/mail', requireAuth, (_req, res) => {
   const state = loadState();
-  const isSub = isSubUser(req);
-  const scoped = isSub
-    ? (state.emails || []).filter((e) => mailboxAllowed(req.user, e))
-    : (state.emails || []);
-  res.json({ emails: scoped });
+  res.json({ emails: state.emails });
 });
 
 app.post('/api/mail', requireAuth, (req, res) => {
@@ -1571,16 +1406,12 @@ app.post('/api/mail', requireAuth, (req, res) => {
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanAddr)) {
     return res.status(400).json({ error: 'Valid email address required' });
   }
-  if (isSubUser(req) && !mailboxAllowed(req.user, cleanAddr)) {
-    return res.status(403).json({ error: 'Sub-users can only create mailboxes for their scoped domains' });
-  }
 
   const state = loadState();
   const record = {
     id: crypto.randomUUID(),
     address: cleanAddr,
     domain: cleanAddr.split('@')[1] || '',
-    owner: req.user?.username || 'admin',
     quota: Number(quota) || 1024,
     used: 0,
     forwarders: [],
@@ -1594,12 +1425,6 @@ app.post('/api/mail', requireAuth, (req, res) => {
 
 app.delete('/api/mail/:id', requireAuth, (req, res) => {
   const state = loadState();
-  const idx = (state.emails || []).findIndex((e) => e.id === req.params.id);
-  if (idx === -1) return res.status(404).json({ error: 'Mailbox not found' });
-  const record = state.emails[idx];
-  if (isSubUser(req) && !mailboxAllowed(req.user, record)) {
-    return res.status(403).json({ error: 'Access denied: mailbox belongs to another tenant' });
-  }
   state.emails = state.emails.filter((e) => e.id !== req.params.id);
   saveState(state);
   res.json({ ok: true });
@@ -2752,14 +2577,33 @@ function getCloudflaredInfo() {
   return { cloudflared: Boolean(bin), version, serviceActive, canWrite };
 }
 
-app.get('/api/cloudflare', requireAuth, async (_req, res) => {
+app.get('/api/cloudflare', requireAuth, async (req, res) => {
   const state = loadState();
   const cfToken = state.cloudflare?.token || '';
+  const accountId = state.cloudflare?.accountId || '';
+  const tunnelId = state.cloudflare?.tunnelId || '';
+  const tunnelConfigured = Boolean(cfToken && accountId && tunnelId);
+
+  if (req.user?.role === 'subuser') {
+    return res.json({
+      connected: Boolean(cfToken),
+      tunnelConfigured,
+      scopedDomains: req.user.scopedDomains || [],
+      zones: [],
+      tunnels: [],
+      tunnelsConfigured: [],
+      tools: {}
+    });
+  }
+
   const tools = getCloudflaredInfo();
   if (!cfToken) {
     return res.json({
       connected: false,
       tokenMask: null,
+      accountId,
+      tunnelId,
+      tunnelConfigured: false,
       verified: false,
       zones: [],
       tunnels: [],
@@ -2776,6 +2620,9 @@ app.get('/api/cloudflare', requireAuth, async (_req, res) => {
     return res.json({
       connected: true,
       tokenMask,
+      accountId,
+      tunnelId,
+      tunnelConfigured,
       verified: true,
       zones,
       tunnels: state.cloudflare?.tunnels || [],
@@ -2786,6 +2633,9 @@ app.get('/api/cloudflare', requireAuth, async (_req, res) => {
     return res.json({
       connected: true,
       tokenMask,
+      accountId,
+      tunnelId,
+      tunnelConfigured,
       verified: false,
       verifyError: err.message,
       zones: [],
@@ -2797,7 +2647,10 @@ app.get('/api/cloudflare', requireAuth, async (_req, res) => {
 });
 
 app.post('/api/cloudflare/token', requireAuth, async (req, res) => {
+  if (req.user?.role === 'subuser') return res.status(403).json({ error: 'Admin access required' });
   const token = sanitizeToken(req.body?.apiToken ?? req.body?.token ?? '');
+  const accountId = String(req.body?.accountId ?? '').trim().replace(/[^a-zA-Z0-9-]/g, '');
+  const tunnelId = String(req.body?.tunnelId ?? '').trim().replace(/[^a-zA-Z0-9-]/g, '');
   const check = validateToken(token);
   if (!check.ok) {
     return res.status(400).json({ ok: false, code: check.code, error: check.message, message: check.message });
@@ -2809,11 +2662,18 @@ app.post('/api/cloudflare/token', requireAuth, async (req, res) => {
     await cfApi(token, '/user/tokens/verify');
     const zonesRes = await cfApi(token, '/zones?per_page=50').catch(() => ({ result: [] }));
     const state = loadState();
-    state.cloudflare = { ...(state.cloudflare || {}), token };
+    state.cloudflare = {
+      ...(state.cloudflare || {}),
+      token,
+      ...(accountId ? { accountId } : {}),
+      ...(tunnelId ? { tunnelId } : {}),
+    };
     saveState(state);
     res.json({
       ok: true,
       tokenMask: `${token.slice(0, 4)}…${token.slice(-4)}`,
+      accountId: state.cloudflare.accountId || '',
+      tunnelId: state.cloudflare.tunnelId || '',
       zoneCount: (zonesRes.result || []).length
     });
   } catch (err) {
@@ -2821,7 +2681,18 @@ app.post('/api/cloudflare/token', requireAuth, async (req, res) => {
   }
 });
 
+app.put('/api/cloudflare/tunnel-config', requireAuth, (req, res) => {
+  if (req.user?.role === 'subuser') return res.status(403).json({ error: 'Admin access required' });
+  const accountId = String(req.body?.accountId ?? '').trim().replace(/[^a-zA-Z0-9-]/g, '');
+  const tunnelId = String(req.body?.tunnelId ?? '').trim().replace(/[^a-zA-Z0-9-]/g, '');
+  const state = loadState();
+  state.cloudflare = { ...(state.cloudflare || {}), accountId, tunnelId };
+  saveState(state);
+  res.json({ ok: true, accountId, tunnelId });
+});
+
 app.post('/api/cloudflare/verify', requireAuth, async (req, res) => {
+  if (req.user?.role === 'subuser') return res.status(403).json({ error: 'Admin access required' });
   const state = loadState();
   const rawToken = req.body?.apiToken ?? req.body?.token ?? state.cloudflare?.token ?? '';
   const token = sanitizeToken(rawToken);
@@ -2839,7 +2710,8 @@ app.post('/api/cloudflare/verify', requireAuth, async (req, res) => {
   }
 });
 
-app.delete('/api/cloudflare/token', requireAuth, (_req, res) => {
+app.delete('/api/cloudflare/token', requireAuth, (req, res) => {
+  if (req.user?.role === 'subuser') return res.status(403).json({ error: 'Admin access required' });
   const state = loadState();
   state.cloudflare = { ...(state.cloudflare || {}), token: '' };
   saveState(state);
@@ -2847,6 +2719,7 @@ app.delete('/api/cloudflare/token', requireAuth, (_req, res) => {
 });
 
 app.get('/api/cloudflare/zones/:zoneId/records', requireAuth, async (req, res) => {
+  if (req.user?.role === 'subuser') return res.status(403).json({ error: 'Use /api/cf/dns?domain= for scoped DNS access' });
   const state = loadState();
   const token = state.cloudflare?.token || '';
   if (!token) return res.status(400).json({ error: 'Cloudflare not connected' });
@@ -2860,6 +2733,7 @@ app.get('/api/cloudflare/zones/:zoneId/records', requireAuth, async (req, res) =
 });
 
 app.post('/api/cloudflare/zones/:zoneId/records/:recordId/proxy', requireAuth, async (req, res) => {
+  if (req.user?.role === 'subuser') return res.status(403).json({ error: 'Use PATCH /api/cf/dns/:recordId for scoped DNS access' });
   const state = loadState();
   const token = state.cloudflare?.token || '';
   if (!token) return res.status(400).json({ error: 'Cloudflare not connected' });
@@ -2876,13 +2750,15 @@ app.post('/api/cloudflare/zones/:zoneId/records/:recordId/proxy', requireAuth, a
   }
 });
 
-app.post('/api/cloudflare/tunnels', requireAuth, (_req, res) => {
+app.post('/api/cloudflare/tunnels', requireAuth, (req, res) => {
+  if (req.user?.role === 'subuser') return res.status(403).json({ error: 'Use /api/cf/tunnel/routes for scoped tunnel routes' });
   res.status(501).json({
     error: 'Automated tunnel provisioning requires account-level tunnel permissions and cloudflared setup on the host.'
   });
 });
 
 app.delete('/api/cloudflare/tunnels/:id', requireAuth, (req, res) => {
+  if (req.user?.role === 'subuser') return res.status(403).json({ error: 'Admin access required' });
   const state = loadState();
   const id = String(req.params.id || '');
   state.cloudflare.tunnels = (state.cloudflare?.tunnels || []).filter((t) => t.id !== id);
@@ -2898,7 +2774,7 @@ registerBackupRoutes(app, { requireAuth, loadState, saveState, DATA_DIR });
 registerProjectRoutes(app, { requireAuth, requireStreamAuth, loadState, saveState });
 registerAnalyticsRoutes(app, { requireAuth, loadState, saveState });
 registerCoreOpsRoutes(app, { requireAuth, loadState, saveState, resolveSafePath, resolveUserSafePath });
-registerAccountRoutes(app, { requireAuth, loadState, saveState, getClientIp });
+registerScopedCloudflareRoutes(app, { requireAuth, loadState, saveState, panelPort: PORT });
 
 function recordBackendCrash(source, err) {
   try {

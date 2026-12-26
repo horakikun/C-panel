@@ -242,7 +242,7 @@ function AttachWizard({ open, provider: preset, edit, onClose }: { open: boolean
     const prov = providerOf(provider);
     // eslint-disable-next-line react-hooks/set-state-in-effect
     setBaseUrl(prov.baseUrl);
-     
+    // eslint-disable-next-line react-hooks/set-state-in-effect
     setModel(prov.models[0]);
   }, [provider, open, edit]);
 

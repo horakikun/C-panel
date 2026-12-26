@@ -3,6 +3,7 @@ import { apiFetch, copyText, errorHints, errorMessage } from "../utils/api";
 import { sanitizeToken, validateToken } from "../lib/cfToken";
 import { usePanel } from "../store";
 import { Badge, Button, Card, EmptyState, Input, Modal, SectionHeader, Table } from "../components/ui";
+import { CloudflareScopedPanel } from "../components/CloudflareScopedPanel";
 
 interface CfZone {
   id: string;
@@ -31,6 +32,10 @@ interface CfTunnel {
 interface CfStatusResponse {
   connected: boolean;
   tokenMask?: string | null;
+  accountId?: string;
+  tunnelId?: string;
+  tunnelConfigured?: boolean;
+  scopedDomains?: string[];
   verified?: boolean;
   verifyError?: string | null;
   account?: { id: string; name: string } | null;
@@ -47,7 +52,8 @@ interface CfStatusResponse {
 }
 
 export function CloudflarePage() {
-  const { toast, addActivity } = usePanel();
+  const { user, toast, addActivity } = usePanel();
+  const isSubuser = user.role === "subuser";
 
   const [loading, setLoading] = useState(true);
   const [pageError, setPageError] = useState<string | null>(null);
@@ -55,6 +61,9 @@ export function CloudflarePage() {
 
   const [connectOpen, setConnectOpen] = useState(false);
   const [tokenInput, setTokenInput] = useState("");
+  const [accountIdInput, setAccountIdInput] = useState("");
+  const [tunnelIdInput, setTunnelIdInput] = useState("");
+  const [savingTunnelCfg, setSavingTunnelCfg] = useState(false);
   const [submittingToken, setSubmittingToken] = useState(false);
   const [tokenError, setTokenError] = useState<string | null>(null);
   const [tokenHints, setTokenHints] = useState<string[]>([]);
@@ -102,6 +111,10 @@ export function CloudflarePage() {
         const safeData: CfStatusResponse = {
           connected: Boolean(data?.connected),
           tokenMask: data?.tokenMask ?? null,
+          accountId: data?.accountId || "",
+          tunnelId: data?.tunnelId || "",
+          tunnelConfigured: Boolean(data?.tunnelConfigured),
+          scopedDomains: Array.isArray(data?.scopedDomains) ? data.scopedDomains : [],
           verified: data?.verified,
           verifyError: data?.verifyError ?? null,
           account: data?.account ?? null,
@@ -111,11 +124,13 @@ export function CloudflarePage() {
           tools: data?.tools ?? {},
         };
         setStatus(safeData);
+        if (safeData.accountId) setAccountIdInput(safeData.accountId);
+        if (safeData.tunnelId) setTunnelIdInput(safeData.tunnelId);
 
         const zoneList = safeData.zones ?? [];
         const activeZone = zoneList.find((z) => z.id === selectedZoneId)?.id || zoneList[0]?.id || "";
         setSelectedZoneId(activeZone);
-        if (safeData.connected && activeZone) {
+        if (!isSubuser && safeData.connected && activeZone) {
           void loadRecords(activeZone);
         } else {
           setRecords([]);
@@ -156,7 +171,11 @@ export function CloudflarePage() {
         "/api/cloudflare/token",
         {
           method: "POST",
-          body: JSON.stringify({ token: cleanToken }),
+          body: JSON.stringify({
+            token: cleanToken,
+            accountId: accountIdInput.trim() || undefined,
+            tunnelId: tunnelIdInput.trim() || undefined,
+          }),
         }
       );
       setConnectOpen(false);
@@ -267,6 +286,22 @@ export function CloudflarePage() {
     }
   };
 
+  const handleSaveTunnelConfig = async () => {
+    setSavingTunnelCfg(true);
+    try {
+      await apiFetch("/api/cloudflare/tunnel-config", {
+        method: "PUT",
+        body: JSON.stringify({ accountId: accountIdInput.trim(), tunnelId: tunnelIdInput.trim() }),
+      });
+      toast("Tunnel IDs saved", "Shared Cloudflare Tunnel ingress management updated", "ok");
+      await loadStatus(true);
+    } catch (err) {
+      toast("Save failed", errorMessage(err), "bad");
+    } finally {
+      setSavingTunnelCfg(false);
+    }
+  };
+
   const zones = status?.zones ?? [];
   const configuredTunnels = status?.tunnelsConfigured?.length ? status.tunnelsConfigured : status?.tunnels ?? [];
   const cloudflaredInstalled = Boolean(status?.tools?.cloudflared);
@@ -276,6 +311,33 @@ export function CloudflarePage() {
       "sudo dpkg -i /tmp/cloudflared.deb",
       "cloudflared --version",
     ];
+
+  if (isSubuser) {
+    const scopedDomains = status?.scopedDomains?.length ? status.scopedDomains : [];
+    return (
+      <div className="space-y-6">
+        <SectionHeader
+          title="Cloudflare DNS & Tunnel"
+          subtitle="Manage DNS records and Cloudflare Tunnel subdomain routes for your assigned domains."
+          actions={
+            <Button variant="ghost" onClick={() => void loadStatus(false)} disabled={loading}>
+              {loading ? "Refreshing..." : "Refresh"}
+            </Button>
+          }
+        />
+        {!loading && !status?.connected ? (
+          <Card className="p-6">
+            <EmptyState
+              title="Cloudflare not configured"
+              description="Ask the server administrator to connect a Cloudflare API token in the root panel."
+            />
+          </Card>
+        ) : (
+          <CloudflareScopedPanel domains={scopedDomains} showDomainSelector />
+        )}
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-6">
@@ -472,6 +534,31 @@ export function CloudflarePage() {
             </div>
           )}
 
+          {status?.connected && (
+            <div className="space-y-3 pt-2 border-t border-border/50">
+              <p className="text-xs font-semibold text-fg">Shared Tunnel Configuration (for Admin &amp; Scoped Sub-Users)</p>
+              <div className="grid gap-2 sm:grid-cols-[1fr_1fr_auto] items-end">
+                <Input
+                  label="Cloudflare Account ID"
+                  placeholder="32-char Account ID"
+                  value={accountIdInput}
+                  onChange={(e) => setAccountIdInput(e.target.value)}
+                  className="font-mono text-xs"
+                />
+                <Input
+                  label="Cloudflare Tunnel ID"
+                  placeholder="UUID Tunnel ID"
+                  value={tunnelIdInput}
+                  onChange={(e) => setTunnelIdInput(e.target.value)}
+                  className="font-mono text-xs"
+                />
+                <Button size="sm" variant="outline" loading={savingTunnelCfg} onClick={() => void handleSaveTunnelConfig()} className="h-10">
+                  Save Tunnel IDs
+                </Button>
+              </div>
+            </div>
+          )}
+
           {configuredTunnels.length > 0 && (
             <div className="space-y-2 pt-2 border-t border-border/50">
               <p className="text-xs font-semibold text-fg">Configured Tunnels</p>
@@ -492,6 +579,14 @@ export function CloudflarePage() {
           )}
         </Card>
       </div>
+
+      {status?.connected && zones.length > 0 && (
+        <CloudflareScopedPanel
+          domain={zones.find((z) => z.id === selectedZoneId)?.name || zones[0]?.name}
+          domains={zones.map((z) => z.name)}
+          showDomainSelector
+        />
+      )}
 
       <Modal
         open={connectOpen}
@@ -514,6 +609,20 @@ export function CloudflarePage() {
             value={tokenInput}
             onChange={(e) => setTokenInput(e.target.value)}
             required
+          />
+          <Input
+            label="Account ID (optional — needed for Tunnel routes)"
+            placeholder="e.g. 9f1a2b3c4d..."
+            value={accountIdInput}
+            onChange={(e) => setAccountIdInput(e.target.value)}
+            className="font-mono text-xs"
+          />
+          <Input
+            label="Tunnel ID (optional — needed for Tunnel routes)"
+            placeholder="e.g. xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+            value={tunnelIdInput}
+            onChange={(e) => setTunnelIdInput(e.target.value)}
+            className="font-mono text-xs"
           />
 
           {tokenError && (

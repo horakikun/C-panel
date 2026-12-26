@@ -460,7 +460,7 @@ function ManageModal({ service, onClose, onChanged }: { service: Service; onClos
   useEffect(() => {
     // eslint-disable-next-line react-hooks/set-state-in-effect
     if (tab === "config") loadCfg();
-     
+    // eslint-disable-next-line react-hooks/set-state-in-effect
     if (tab === "logs") tailLog();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tab]);

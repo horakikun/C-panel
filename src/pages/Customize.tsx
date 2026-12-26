@@ -793,7 +793,7 @@ export function CustomizePage() {
             <div>
               <p className="text-xs font-medium text-fg mb-2">Allowed Panel Modules</p>
               <div className="flex flex-wrap gap-1.5">
-                {(["overview", "domains", "databases", "files", "ssl", "backups", "projects", "analytics", "email", "cron", "logs"] as Page[]).map((mod) => {
+                {(["overview", "domains", "databases", "files", "ssl", "backups", "projects", "analytics", "email", "cron", "logs", "cloudflare"] as Page[]).map((mod) => {
                   const on = suModules.includes(mod);
                   return (
                     <button

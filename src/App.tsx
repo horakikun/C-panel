@@ -1,4 +1,4 @@
-import { Component, useEffect, useMemo, useState, type ReactNode } from "react";
+import { Component, useEffect, type ReactNode } from "react";
 import { PanelProvider, usePanel } from "./store";
 import { Login } from "./pages/Login";
 import { Shell } from "./pages/Shell";
@@ -86,77 +86,6 @@ function Toasts() {
           </button>
         </div>
       ))}
-    </div>
-  );
-}
-
-function ResourceLimitAlert() {
-  const p = usePanel();
-  const [dismissed, setDismissed] = useState<Set<string>>(() => {
-    const s = new Set<string>();
-    for (const k of ["disk", "ram", "cpu"]) {
-      if (sessionStorage.getItem(`horeki:resource-alert:${k}`)) s.add(k);
-    }
-    return s;
-  });
-
-  useEffect(() => {
-    if (!p.loggedIn || p.user.role !== "subuser") return;
-    const over: string[] = [];
-    if ((p.liveStats?.disk?.percent ?? 0) >= 90) over.push("disk");
-    if ((p.liveStats?.memory?.percent ?? 0) >= 90) over.push("ram");
-    const cpuPct = p.liveStats?.cpu?.usagePercent;
-    if (cpuPct !== null && cpuPct !== undefined && cpuPct >= 90) over.push("cpu");
-    setDismissed((prev) => {
-      const next = new Set(prev);
-      for (const k of ["disk", "ram", "cpu"]) {
-        if (!over.includes(k)) next.delete(k);
-      }
-      return next;
-    });
-  }, [p.liveStats, p.user.role]);
-
-  const overNow = useMemo(() => {
-    if (!p.loggedIn || p.user.role !== "subuser") return [];
-    const res: Array<{ key: string; label: string; value: number }> = [];
-    const diskPct = p.liveStats?.disk?.percent;
-    if (typeof diskPct === "number" && diskPct >= 90) {
-      res.push({ key: "disk", label: "Disk", value: diskPct });
-    }
-    const memPct = p.liveStats?.memory?.percent;
-    if (typeof memPct === "number" && memPct >= 90) {
-      res.push({ key: "ram", label: "RAM", value: memPct });
-    }
-    const cpuPct = p.liveStats?.cpu?.usagePercent;
-    if (typeof cpuPct === "number" && cpuPct >= 90) {
-      res.push({ key: "cpu", label: "CPU", value: cpuPct });
-    }
-    return res.filter((r) => !dismissed.has(r.key));
-  }, [p.liveStats, p.user, dismissed]);
-
-  if (overNow.length === 0) return null;
-
-  const handleDismiss = () => {
-    setDismissed((prev) => {
-      const next = new Set(prev);
-      for (const r of overNow) next.add(r.key);
-      return next;
-    });
-    for (const r of overNow) {
-      try { sessionStorage.setItem(`horeki:resource-alert:${r.key}`, "1"); } catch { /* ignore */ }
-    }
-  };
-
-  return (
-    <div className="fixed inset-0 z-[200] flex items-center justify-center bg-black/50 p-4">
-      <div className="glass-2 rounded-2xl p-6 max-w-md w-full text-center">
-        <h2 className="text-lg font-semibold text-fg">Resource Limit Alert</h2>
-        <p className="text-sm text-fg-3 mt-2">
-          ⚠️ Your {overNow.map((r) => r.label.toLowerCase()).join("/")} usage has reached{" "}
-          {Math.max(...overNow.map((r) => r.value))}% of your allotted quota. Please clean up files or upgrade your plan.
-        </p>
-        <Button onClick={handleDismiss}>Dismiss</Button>
-      </div>
     </div>
   );
 }
@@ -257,12 +186,9 @@ function Root() {
     }
   }
   return (
-    <>
-      <Shell>
-        <ErrorBoundary key={p.page}>{page}</ErrorBoundary>
-      </Shell>
-      <ResourceLimitAlert />
-    </>
+    <Shell>
+      <ErrorBoundary key={p.page}>{page}</ErrorBoundary>
+    </Shell>
   );
 }
 

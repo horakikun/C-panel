@@ -5,6 +5,7 @@ import { apiFetch } from "../utils/api";
 import { fmtDate, fmtMB, uid } from "../data/mock";
 import type { Domain, DnsRecord } from "../types";
 import { Badge, Button, Card, ConfirmModal, CopyButton, Drawer, Dropdown, EmptyState, Field, IconBtn, Input, KV, Modal, PageHeader, Progress, RadioCard, Select, Stat, Stepper, Tabs, Td, Th, TaskList, Toggle, Checkbox, type Tone } from "../components/ui";
+import { CloudflareScopedPanel } from "../components/CloudflareScopedPanel";
 
 const DOMAIN_RE = /^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}$/i;
 const APPS = ["Empty site", "WordPress", "Laravel", "Node.js app", "Python app", "Static site", "Docker container"];
@@ -520,8 +521,9 @@ function DomainDrawer({ domainId, onClose }: { domainId: string | null; onClose:
         )}
 
         {tab === "dns" && (
-          <div className="space-y-4 anim-fade-in">
-            <p className="text-xs text-fg-3">Point these records at your registrar to <span className="font-mono text-fg">{serverIp}</span>.</p>
+          <div className="space-y-5 anim-fade-in">
+            <CloudflareScopedPanel domain={d.name} showDomainSelector={false} />
+            <p className="text-xs text-fg-3">Local DNS reference records (point at your registrar to <span className="font-mono text-fg">{serverIp}</span>):</p>
             <div className="rounded-xl border border-line overflow-hidden">
               <table className="w-full">
                 <thead>
