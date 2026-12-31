@@ -70,7 +70,7 @@ export function CustomizePage() {
   const [suMaxSites, setSuMaxSites] = useState("3");
   const [suMaxDbs, setSuMaxDbs] = useState("3");
   const [suTerminal, setSuTerminal] = useState<"disabled" | "jailed">("disabled");
-  const [suModules, setSuModules] = useState<Page[]>(["overview", "domains", "databases", "files", "ssl", "backups"]);
+  const [suModules, setSuModules] = useState<Page[]>(["overview", "domains", "databases", "files", "ssl", "backups", "cloudflare"]);
   const [creatingSu, setCreatingSu] = useState(false);
   const [editingSuId, setEditingSuId] = useState<string | null>(null);
   const [provisioningId, setProvisioningId] = useState<string | null>(null);

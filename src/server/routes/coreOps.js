@@ -146,31 +146,35 @@ export function registerCoreOpsRoutes(app, { requireAuth, loadState, saveState, 
     res.json({ ok: true, email: m });
   });
 
-  // ── 4. Real Cron Jobs CRUD + Execute Now + /etc/cron.d sync ──
+  // ── 4. Real Cron Jobs CRUD + Execute Now + /etc/cron.d sync (Tenant Scoped) ──
   function syncCronFile(crons) {
     try {
       if (!fs.existsSync('/etc/cron.d')) return;
       const lines = ['# Managed by Horeki c-Panel'];
       for (const c of crons) {
         if (c.status === 'active' && c.expr && c.command) {
-          lines.push(`${c.expr} root ${c.command}`);
+          const runUser = c.owner && c.owner !== 'admin' ? `hk_${c.owner}` : 'root';
+          const userOk = runUser === 'root' || spawnSync('id', ['-u', runUser]).status === 0;
+          lines.push(`${c.expr} ${userOk ? runUser : 'root'} ${c.command}`);
         }
       }
       fs.writeFileSync('/etc/cron.d/horeki-jobs', lines.join('\n') + '\n', { mode: 0o644 });
     } catch { /* ignore outside root */ }
   }
 
-  app.get('/api/crons', requireAuth, (_req, res) => {
+  app.get('/api/crons', requireAuth, (req, res) => {
     const state = loadState();
-    res.json({ crons: state.crons || [] });
+    const list = Array.isArray(state.crons) ? state.crons : [];
+    const crons = req.user?.role === 'subuser' ? list.filter((c) => c.owner === req.user.username) : list;
+    res.json({ crons, cronSynced: fs.existsSync('/etc/cron.d') });
   });
 
   app.post('/api/crons', requireAuth, (req, res) => {
     const b = req.body || {};
     const expr = String(b.expr || '').trim();
     const command = String(b.command || '').trim();
-    if (expr.split(/\s+/).length !== 5 || !command) {
-      return res.status(400).json({ error: 'Valid 5-part cron expression and command are required' });
+    if (expr.split(/\s+/).length !== 5 || !command || /[\r\n\0]/.test(expr) || /[\r\n\0]/.test(command)) {
+      return res.status(400).json({ error: 'Valid 5-part single-line cron expression and command are required' });
     }
     const state = loadState();
     if (!Array.isArray(state.crons)) state.crons = [];
@@ -179,7 +183,10 @@ export function registerCoreOpsRoutes(app, { requireAuth, loadState, saveState, 
       expr,
       schedule: String(b.schedule || expr),
       command,
+      owner: req.user?.role === 'subuser' ? req.user.username : 'admin',
       lastRun: 'never',
+      lastExitCode: null,
+      lastOutput: '',
       nextRun: new Date(Date.now() + 300000).toISOString(),
       status: 'active',
       notify: Boolean(b.notify),
@@ -194,6 +201,9 @@ export function registerCoreOpsRoutes(app, { requireAuth, loadState, saveState, 
     const state = loadState();
     const job = (state.crons || []).find((c) => c.id === req.params.id);
     if (!job) return res.status(404).json({ error: 'Cron job not found' });
+    if (req.user?.role === 'subuser' && job.owner !== req.user.username) {
+      return res.status(403).json({ error: 'Forbidden' });
+    }
     const b = req.body || {};
     if (b.status === 'active' || b.status === 'paused') job.status = b.status;
     if (typeof b.notify === 'boolean') job.notify = b.notify;
@@ -206,12 +216,20 @@ export function registerCoreOpsRoutes(app, { requireAuth, loadState, saveState, 
     const state = loadState();
     const job = (state.crons || []).find((c) => c.id === req.params.id);
     if (!job) return res.status(404).json({ error: 'Cron job not found' });
-    const r = spawnSync('/bin/bash', ['-lc', job.command], { encoding: 'utf8', timeout: 30000 });
+    if (req.user?.role === 'subuser' && job.owner !== req.user.username) {
+      return res.status(403).json({ error: 'Forbidden' });
+    }
+    const cwd = req.user?.role === 'subuser' && req.user.workspaceDir && fs.existsSync(req.user.workspaceDir)
+      ? req.user.workspaceDir
+      : undefined;
+    const r = spawnSync('/bin/bash', ['-lc', job.command], { cwd, encoding: 'utf8', timeout: 30000 });
     job.lastRun = new Date().toISOString();
+    job.lastExitCode = typeof r.status === 'number' ? r.status : 1;
+    job.lastOutput = `${r.stdout || ''}${r.stderr ? `\n${r.stderr}` : ''}`.trim().slice(0, 4000);
     saveState(state);
     res.json({
       ok: r.status === 0,
-      exitCode: r.status,
+      exitCode: job.lastExitCode,
       stdout: (r.stdout || '').slice(0, 4000),
       stderr: (r.stderr || '').slice(0, 4000),
       cron: job,
@@ -220,6 +238,11 @@ export function registerCoreOpsRoutes(app, { requireAuth, loadState, saveState, 
 
   app.delete('/api/crons/:id', requireAuth, (req, res) => {
     const state = loadState();
+    const job = (state.crons || []).find((c) => c.id === req.params.id);
+    if (!job) return res.status(404).json({ error: 'Cron job not found' });
+    if (req.user?.role === 'subuser' && job.owner !== req.user.username) {
+      return res.status(403).json({ error: 'Forbidden' });
+    }
     state.crons = (state.crons || []).filter((c) => c.id !== req.params.id);
     saveState(state);
     syncCronFile(state.crons);
@@ -847,6 +870,8 @@ export function registerCoreOpsRoutes(app, { requireAuth, loadState, saveState, 
     const image = String(req.body?.image || '').trim();
     const name = String(req.body?.name || '').trim();
     const ports = String(req.body?.ports || '').trim();
+    const envRaw = String(req.body?.env || '').trim();
+    const volumesRaw = String(req.body?.volumes || '').trim();
     const restartPolicy = ['no', 'always', 'on-failure', 'unless-stopped'].includes(req.body?.restartPolicy) ? req.body.restartPolicy : 'unless-stopped';
     if (!image || !/^[a-zA-Z0-9._/:@-]{2,120}$/.test(image)) {
       return res.status(400).json({ error: 'Valid Docker image name required' });
@@ -859,10 +884,28 @@ export function registerCoreOpsRoutes(app, { requireAuth, loadState, saveState, 
       args.push('--name', name);
     }
     if (ports) {
-      if (!/^\d{1,5}:\d{1,5}$/.test(ports)) {
-        return res.status(400).json({ error: 'Ports must use hostPort:containerPort format (e.g. 8080:80)' });
+      for (const pMap of ports.split(/[\s,]+/).filter(Boolean)) {
+        if (!/^\d{1,5}:\d{1,5}$/.test(pMap)) {
+          return res.status(400).json({ error: 'Ports must use hostPort:containerPort format (e.g. 8080:80)' });
+        }
+        args.push('-p', pMap);
       }
-      args.push('-p', ports);
+    }
+    if (envRaw) {
+      for (const line of envRaw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)) {
+        if (!/^[A-Za-z_][A-Za-z0-9_]*=[^\0\r\n]*$/.test(line)) {
+          return res.status(400).json({ error: `Invalid env var line: ${line}` });
+        }
+        args.push('-e', line);
+      }
+    }
+    if (volumesRaw) {
+      for (const vLine of volumesRaw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)) {
+        if (!/^[a-zA-Z0-9/_.-]+:[a-zA-Z0-9/_.-]+(:ro|:rw)?$/.test(vLine)) {
+          return res.status(400).json({ error: `Invalid volume mapping: ${vLine}` });
+        }
+        args.push('-v', vLine);
+      }
     }
     args.push(image);
     const r = spawnSync('docker', args, { encoding: 'utf8', timeout: 120000 });
@@ -870,6 +913,49 @@ export function registerCoreOpsRoutes(app, { requireAuth, loadState, saveState, 
       return res.status(500).json({ error: (r.stderr || r.stdout || r.error?.message || 'Docker run failed').trim() });
     }
     res.status(201).json({ ok: true, id: String(r.stdout || '').trim() });
+  });
+
+  app.get('/api/docker/stats', requireAuth, (req, res) => {
+    if (req.user?.role === 'subuser') return res.status(403).json({ error: 'Admin access required' });
+    const r = spawnSync('docker', ['stats', '--no-stream', '--format', '{{json .}}'], { encoding: 'utf8', timeout: 10000 });
+    if (r.error || r.status !== 0) return res.json({ stats: [] });
+    const stats = String(r.stdout || '').split('\n').map((l) => l.trim()).filter(Boolean).map((l) => {
+      try { return JSON.parse(l); } catch { return null; }
+    }).filter(Boolean);
+    res.json({ stats });
+  });
+
+  app.post('/api/docker/containers/:id/exec', requireAuth, (req, res) => {
+    if (req.user?.role === 'subuser') return res.status(403).json({ error: 'Admin access required' });
+    const id = String(req.params.id || '').replace(/[^a-zA-Z0-9_.-]/g, '');
+    const cmd = String(req.body?.command || '').trim();
+    if (!id || !cmd) return res.status(400).json({ error: 'Container ID and command required' });
+    const r = spawnSync('docker', ['exec', id, 'sh', '-c', cmd], { encoding: 'utf8', timeout: 15000 });
+    res.json({
+      ok: r.status === 0,
+      exitCode: typeof r.status === 'number' ? r.status : 1,
+      output: `${r.stdout || ''}${r.stderr ? `\n${r.stderr}` : ''}`.trim() || '(no output)',
+    });
+  });
+
+  app.post('/api/docker/compose', requireAuth, (req, res) => {
+    if (req.user?.role === 'subuser') return res.status(403).json({ error: 'Admin access required' });
+    const stackName = String(req.body?.name || '').trim().toLowerCase().replace(/[^a-z0-9_-]/g, '');
+    const yaml = String(req.body?.yaml || '');
+    if (!stackName || !yaml.trim()) return res.status(400).json({ error: 'Stack name and docker-compose.yml content required' });
+    const stackDir = path.join('/opt/horeki/docker', stackName);
+    try {
+      fs.mkdirSync(stackDir, { recursive: true, mode: 0o750 });
+      const composePath = path.join(stackDir, 'docker-compose.yml');
+      fs.writeFileSync(composePath, yaml, 'utf8');
+      const r = spawnSync('docker', ['compose', '-f', composePath, 'up', '-d'], { encoding: 'utf8', timeout: 120000 });
+      if (r.error || r.status !== 0) {
+        return res.status(500).json({ error: (r.stderr || r.stdout || r.error?.message || 'docker compose up failed').trim() });
+      }
+      res.status(201).json({ ok: true, stackDir, output: `${r.stdout || ''}${r.stderr || ''}`.trim() });
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
   });
 
   app.get('/api/docker/containers/:id/logs', requireAuth, (req, res) => {

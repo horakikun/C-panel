@@ -446,6 +446,10 @@ export function PanelProvider({ children }: { children: ReactNode }) {
     apiFetch<{ emails: EmailAccount[] }>("/api/mail")
       .then((res) => setEmails(res.emails || []))
       .catch(() => {});
+
+    apiFetch<{ crons: CronJob[] }>("/api/crons")
+      .then((res) => setCrons(res.crons || []))
+      .catch(() => {});
   }, [loggedIn, liveStats?.ips?.publicIpv4, liveStats?.ips?.localIpv4]);
 
   const addDomain = useCallback(

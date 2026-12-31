@@ -5,6 +5,7 @@ import { apiFetch } from "../utils/api";
 import { fmtBytes } from "../lib/monitoring";
 import { Badge, Button, Card, CardHeader, CopyButton, PageHeader, Progress, Stat, Td, Th, Toggle } from "../components/ui";
 import { BarChart } from "../components/charts";
+import { CloudflareTrafficCard } from "../components/CloudflareTrafficCard";
 
 interface AnalyticsSummary {
   traffic: {
@@ -209,6 +210,9 @@ export function AnalyticsPage() {
           </div>
         </Card>
       </div>
+
+      {/* Live Cloudflare GraphQL Traffic Monitoring */}
+      <CloudflareTrafficCard domains={p.user.role === "subuser" ? (p.user.scopedDomains || []) : p.domains.map((d) => d.name)} />
     </div>
   );
 }

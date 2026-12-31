@@ -2,8 +2,9 @@ import { useCallback, useEffect, useState } from "react";
 import { apiFetch, copyText, errorHints, errorMessage } from "../utils/api";
 import { sanitizeToken, validateToken } from "../lib/cfToken";
 import { usePanel } from "../store";
-import { Badge, Button, Card, EmptyState, Input, Modal, SectionHeader, Table } from "../components/ui";
+import { Badge, Button, Card, EmptyState, Input, Modal, SectionHeader } from "../components/ui";
 import { CloudflareScopedPanel } from "../components/CloudflareScopedPanel";
+import { CloudflareTrafficCard } from "../components/CloudflareTrafficCard";
 
 interface CfZone {
   id: string;
@@ -313,12 +314,12 @@ export function CloudflarePage() {
     ];
 
   if (isSubuser) {
-    const scopedDomains = status?.scopedDomains?.length ? status.scopedDomains : [];
+    const scopedDomains = status?.scopedDomains?.length ? status.scopedDomains : (user.scopedDomains || []);
     return (
       <div className="space-y-6">
         <SectionHeader
-          title="Cloudflare DNS & Tunnel"
-          subtitle="Manage DNS records and Cloudflare Tunnel subdomain routes for your assigned domains."
+          title="Cloudflare DNS, Tunnel & Traffic"
+          subtitle="Manage DNS records, Cloudflare Tunnel subdomain routes, and edge traffic monitoring for your assigned domains."
           actions={
             <Button variant="ghost" onClick={() => void loadStatus(false)} disabled={loading}>
               {loading ? "Refreshing..." : "Refresh"}
@@ -333,7 +334,10 @@ export function CloudflarePage() {
             />
           </Card>
         ) : (
-          <CloudflareScopedPanel domains={scopedDomains} showDomainSelector />
+          <>
+            <CloudflareScopedPanel domains={scopedDomains} showDomainSelector />
+            <CloudflareTrafficCard domains={scopedDomains} />
+          </>
         )}
       </div>
     );
@@ -420,7 +424,7 @@ export function CloudflarePage() {
             <div className="space-y-4 pt-2 border-t border-border/50">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="flex flex-wrap items-center gap-2">
-                  <span className="text-xs font-medium text-fg-3">Zone:</span>
+                  <span className="text-xs font-medium text-fg-3">Active Zone:</span>
                   <select
                     aria-label="Cloudflare zone"
                     className="rounded-lg px-3 py-1.5 text-xs bg-surface-2 text-fg border border-border"
@@ -428,7 +432,6 @@ export function CloudflarePage() {
                     onChange={(e) => {
                       const nextId = e.target.value;
                       setSelectedZoneId(nextId);
-                      void loadRecords(nextId);
                     }}
                   >
                     {zones.length === 0 && <option value="">No zones found</option>}
@@ -447,46 +450,12 @@ export function CloudflarePage() {
                     setTunnelOpen(true);
                   }}
                 >
-                  + Create Tunnel
+                  + Create / Route Tunnel
                 </Button>
               </div>
-
-              {recordsError && <p className="text-xs text-red-400">{recordsError}</p>}
-
-              {loadingRecords ? (
-                <p className="text-xs text-fg-3 py-4">Loading DNS records...</p>
-              ) : records.length === 0 ? (
-                <EmptyState
-                  title="No DNS records shown"
-                  description={zones.length ? "Select a zone above or add records in Cloudflare." : "Connect a token with Zone:Read to list zones and DNS records."}
-                />
-              ) : (
-                <Table
-                  headers={["Name", "Type", "Content", "Proxy", "Action"]}
-                  rows={records.map((r) => [
-                    <span key={`${r.id}-n`} className="font-mono text-xs text-fg">
-                      {r.name}
-                    </span>,
-                    <Badge key={`${r.id}-t`} tone="neutral">
-                      {r.type}
-                    </Badge>,
-                    <span key={`${r.id}-c`} className="font-mono text-xs text-fg-3 break-all">
-                      {r.content}
-                    </span>,
-                    <Badge key={`${r.id}-p`} tone={r.proxied ? "ok" : "neutral"}>
-                      {r.proxied ? "Proxied" : "DNS only"}
-                    </Badge>,
-                    <Button
-                      key={`${r.id}-a`}
-                      variant="ghost"
-                      disabled={!r.proxiable || r.locked || togglingId === r.id}
-                      onClick={() => void handleToggleProxy(r)}
-                    >
-                      {togglingId === r.id ? "Updating..." : r.proxiable ? (r.proxied ? "DNS only" : "Proxy") : "N/A"}
-                    </Button>,
-                  ])}
-                />
-              )}
+              <p className="text-xs text-fg-3">
+                Account ID and Tunnel ID auto-detect on connect. Manage full DNS records, tunnel subdomain mappings, and live Cloudflare GraphQL traffic below.
+              </p>
             </div>
           )}
         </Card>
@@ -581,11 +550,17 @@ export function CloudflarePage() {
       </div>
 
       {status?.connected && zones.length > 0 && (
-        <CloudflareScopedPanel
-          domain={zones.find((z) => z.id === selectedZoneId)?.name || zones[0]?.name}
-          domains={zones.map((z) => z.name)}
-          showDomainSelector
-        />
+        <>
+          <CloudflareScopedPanel
+            domain={zones.find((z) => z.id === selectedZoneId)?.name || zones[0]?.name}
+            domains={zones.map((z) => z.name)}
+            showDomainSelector
+          />
+          <CloudflareTrafficCard
+            domain={zones.find((z) => z.id === selectedZoneId)?.name || zones[0]?.name}
+            domains={zones.map((z) => z.name)}
+          />
+        </>
       )}
 
       <Modal

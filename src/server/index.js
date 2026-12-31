@@ -2612,16 +2612,38 @@ app.get('/api/cloudflare', requireAuth, async (req, res) => {
     await cfApi(cfToken, '/user/tokens/verify');
     const zonesRes = await cfApi(cfToken, '/zones?per_page=50');
     const zones = (zonesRes.result || []).map((z) => ({ id: z.id, name: z.name, status: z.status }));
+
+    // Auto-discover Account ID and existing Cloudflare Tunnels when missing
+    let resolvedAccountId = accountId;
+    let resolvedTunnelId = tunnelId;
+    let cfTunnels = [];
+    if (!resolvedAccountId) {
+      const accRes = await cfApi(cfToken, '/accounts?per_page=10').catch(() => ({ result: [] }));
+      resolvedAccountId = accRes.result?.[0]?.id || '';
+    }
+    if (resolvedAccountId) {
+      const tunRes = await cfApi(cfToken, `/accounts/${encodeURIComponent(resolvedAccountId)}/cfd_tunnel?is_deleted=false&per_page=20`).catch(() => ({ result: [] }));
+      cfTunnels = (tunRes.result || []).map((t) => ({ id: t.id, name: t.name, status: t.status || 'active' }));
+      if (!resolvedTunnelId && cfTunnels.length > 0) {
+        resolvedTunnelId = cfTunnels[0].id;
+      }
+      if (resolvedAccountId !== accountId || resolvedTunnelId !== tunnelId) {
+        state.cloudflare = { ...(state.cloudflare || {}), accountId: resolvedAccountId, tunnelId: resolvedTunnelId };
+        saveState(state);
+      }
+    }
+
+    const mergedTunnels = cfTunnels.length ? cfTunnels : (state.cloudflare?.tunnels || []);
     return res.json({
       connected: true,
       tokenMask,
-      accountId,
-      tunnelId,
-      tunnelConfigured,
+      accountId: resolvedAccountId,
+      tunnelId: resolvedTunnelId,
+      tunnelConfigured: Boolean(cfToken && resolvedAccountId && resolvedTunnelId),
       verified: true,
       zones,
-      tunnels: state.cloudflare?.tunnels || [],
-      tunnelsConfigured: state.cloudflare?.tunnels || [],
+      tunnels: mergedTunnels,
+      tunnelsConfigured: mergedTunnels,
       tools
     });
   } catch (err) {
@@ -2656,12 +2678,22 @@ app.post('/api/cloudflare/token', requireAuth, async (req, res) => {
   try {
     await cfApi(token, '/user/tokens/verify');
     const zonesRes = await cfApi(token, '/zones?per_page=50').catch(() => ({ result: [] }));
+    let resolvedAccountId = accountId;
+    let resolvedTunnelId = tunnelId;
+    if (!resolvedAccountId) {
+      const accRes = await cfApi(token, '/accounts?per_page=10').catch(() => ({ result: [] }));
+      resolvedAccountId = accRes.result?.[0]?.id || '';
+    }
+    if (resolvedAccountId && !resolvedTunnelId) {
+      const tunRes = await cfApi(token, `/accounts/${encodeURIComponent(resolvedAccountId)}/cfd_tunnel?is_deleted=false&per_page=20`).catch(() => ({ result: [] }));
+      resolvedTunnelId = tunRes.result?.[0]?.id || '';
+    }
     const state = loadState();
     state.cloudflare = {
       ...(state.cloudflare || {}),
       token,
-      ...(accountId ? { accountId } : {}),
-      ...(tunnelId ? { tunnelId } : {}),
+      ...(resolvedAccountId ? { accountId: resolvedAccountId } : {}),
+      ...(resolvedTunnelId ? { tunnelId: resolvedTunnelId } : {}),
     };
     saveState(state);
     res.json({
@@ -2745,18 +2777,105 @@ app.post('/api/cloudflare/zones/:zoneId/records/:recordId/proxy', requireAuth, a
   }
 });
 
-app.post('/api/cloudflare/tunnels', requireAuth, (req, res) => {
+app.post('/api/cloudflare/tunnels', requireAuth, async (req, res) => {
   if (req.user?.role === 'subuser') return res.status(403).json({ error: 'Use /api/cf/tunnel/routes for scoped tunnel routes' });
-  res.status(501).json({
-    error: 'Automated tunnel provisioning requires account-level tunnel permissions and cloudflared setup on the host.'
-  });
+  const state = loadState();
+  const token = String(state.cloudflare?.token || '').trim();
+  if (!token) return res.status(400).json({ error: 'Cloudflare API token not connected' });
+
+  const hostname = String(req.body?.hostname || '').trim().toLowerCase().replace(/\.+$/, '');
+  const service = String(req.body?.service || 'http://127.0.0.1:8091').trim();
+  const name = String(req.body?.name || `horeki-${Date.now()}`).trim().slice(0, 48);
+
+  if (!hostname || !hostname.includes('.')) return res.status(400).json({ error: 'Valid public hostname required' });
+  if (!/^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?/.test(service)) {
+    return res.status(400).json({ error: 'Local service must be http://127.0.0.1:<port> or http://localhost:<port>' });
+  }
+
+  try {
+    let accountId = state.cloudflare?.accountId || '';
+    if (!accountId) {
+      const accRes = await cfApi(token, '/accounts?per_page=10');
+      accountId = accRes.result?.[0]?.id || '';
+      if (!accountId) return res.status(400).json({ error: 'Could not auto-detect Cloudflare Account ID — enter it manually in Tunnel Configuration' });
+    }
+
+    let tunnelId = state.cloudflare?.tunnelId || '';
+    let tunnelCreated = false;
+    if (!tunnelId || req.body?.createNew) {
+      const created = await cfApi(token, `/accounts/${encodeURIComponent(accountId)}/cfd_tunnel`, {
+        method: 'POST',
+        body: JSON.stringify({ name, config_src: 'cloudflare' }),
+      });
+      tunnelId = created.result?.id || '';
+      tunnelCreated = true;
+    }
+
+    const cfgRes = await cfApi(token, `/accounts/${encodeURIComponent(accountId)}/cfd_tunnel/${encodeURIComponent(tunnelId)}/configurations`).catch(() => ({ result: { config: {} } }));
+    const existingCfg = cfgRes.result?.config || {};
+    const existingIngress = Array.isArray(existingCfg.ingress) ? existingCfg.ingress : [];
+    const catchAll = existingIngress.find((r) => !r?.hostname) || { service: 'http_status:404' };
+    const others = existingIngress.filter((r) => r?.hostname && r.hostname.toLowerCase() !== hostname);
+    const mergedIngress = [{ hostname, service }, ...others, catchAll];
+
+    await cfApi(token, `/accounts/${encodeURIComponent(accountId)}/cfd_tunnel/${encodeURIComponent(tunnelId)}/configurations`, {
+      method: 'PUT',
+      body: JSON.stringify({ config: { ...existingCfg, ingress: mergedIngress } }),
+    });
+
+    // Upsert CNAME in matching Cloudflare zone
+    const zonesRes = await cfApi(token, '/zones?per_page=50').catch(() => ({ result: [] }));
+    const zone = (zonesRes.result || [])
+      .filter((z) => hostname === z.name || hostname.endsWith(`.${z.name}`))
+      .sort((a, b) => b.name.length - a.name.length)[0];
+    let dnsMsg = '';
+    if (zone) {
+      const targetCname = `${tunnelId}.cfargotunnel.com`;
+      const listRes = await cfApi(token, `/zones/${zone.id}/dns_records?name=${encodeURIComponent(hostname)}`).catch(() => ({ result: [] }));
+      const existingRec = listRes.result?.[0];
+      if (existingRec?.id) {
+        await cfApi(token, `/zones/${zone.id}/dns_records/${existingRec.id}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ type: 'CNAME', name: hostname, content: targetCname, proxied: true, ttl: 1 }),
+        });
+      } else {
+        await cfApi(token, `/zones/${zone.id}/dns_records`, {
+          method: 'POST',
+          body: JSON.stringify({ type: 'CNAME', name: hostname, content: targetCname, proxied: true, ttl: 1 }),
+        });
+      }
+      dnsMsg = `CNAME ${hostname} -> ${targetCname} synced`;
+    }
+
+    state.cloudflare = { ...(state.cloudflare || {}), accountId, tunnelId };
+    saveState(state);
+
+    res.status(201).json({
+      ok: true,
+      tunnelId,
+      accountId,
+      note: tunnelCreated ? `Created Cloudflare Tunnel ${name} (${tunnelId}) and routed ${hostname}` : `Routed ${hostname} -> ${service} on tunnel ${tunnelId}`,
+      steps: [
+        `Ingress updated on tunnel ${tunnelId}`,
+        ...(dnsMsg ? [dnsMsg] : ['Create CNAME manually if zone is external']),
+      ],
+    });
+  } catch (err) {
+    res.status(err.status || 400).json({ error: err.message });
+  }
 });
 
-app.delete('/api/cloudflare/tunnels/:id', requireAuth, (req, res) => {
+app.delete('/api/cloudflare/tunnels/:id', requireAuth, async (req, res) => {
   if (req.user?.role === 'subuser') return res.status(403).json({ error: 'Admin access required' });
   const state = loadState();
-  const id = String(req.params.id || '');
+  const id = String(req.params.id || '').replace(/[^a-zA-Z0-9-]/g, '');
+  const token = state.cloudflare?.token || '';
+  const accountId = state.cloudflare?.accountId || '';
+  if (token && accountId && id) {
+    await cfApi(token, `/accounts/${encodeURIComponent(accountId)}/cfd_tunnel/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => {});
+  }
   state.cloudflare.tunnels = (state.cloudflare?.tunnels || []).filter((t) => t.id !== id);
+  if (state.cloudflare.tunnelId === id) state.cloudflare.tunnelId = '';
   saveState(state);
   res.json({ ok: true });
 });

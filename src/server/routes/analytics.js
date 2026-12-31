@@ -1,6 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { cfFetch } from '../lib/cloudflare.js';
+import { isAllowedDomainForUser, normalizeHost } from './cloudflareScoped.js';
 
 const NGINX_LOG_DIR = '/var/log/nginx';
 
@@ -240,5 +242,153 @@ export function registerAnalyticsRoutes(app, { requireAuth, loadState, saveState
       }
     } catch { /* ignore */ }
     res.json({ ok: true, purgedAt: nowIso });
+  });
+
+  // ── Cloudflare Edge Traffic Monitoring (GraphQL Analytics API — Tenant Scoped) ──
+  app.get('/api/analytics/cloudflare', requireAuth, async (req, res) => {
+    const state = loadState();
+    const cfToken = String(state.cloudflare?.token || '').trim();
+    if (!cfToken) {
+      return res.json({ ok: true, connected: false, reason: 'Cloudflare API token not configured', series: [], summary: null });
+    }
+
+    const reqDomain = normalizeHost(req.query.domain || '');
+    const reqZoneId = String(req.query.zoneId || '').trim().replace(/[^a-zA-Z0-9]/g, '');
+
+    if (req.user?.role === 'subuser') {
+      const target = reqDomain || normalizeHost((req.user.scopedDomains || [])[0] || '');
+      if (!target || !isAllowedDomainForUser(req.user, target)) {
+        return res.status(403).json({ error: 'Forbidden: domain is outside your scopedDomains' });
+      }
+    }
+
+    const zonesRes = await cfFetch('/zones?per_page=50', { token: cfToken });
+    if (!zonesRes.ok) {
+      return res.status(zonesRes.status || 502).json({ error: zonesRes.message });
+    }
+    const zones = Array.isArray(zonesRes.result) ? zonesRes.result : [];
+    let zone = null;
+    if (reqZoneId && req.user?.role !== 'subuser') {
+      zone = zones.find((z) => z.id === reqZoneId) || null;
+    } else if (reqDomain) {
+      zone = zones
+        .filter((z) => {
+          const zn = normalizeHost(z.name);
+          return reqDomain === zn || reqDomain.endsWith(`.${zn}`);
+        })
+        .sort((a, b) => b.name.length - a.name.length)[0] || null;
+    } else if (req.user?.role === 'subuser') {
+      const firstDom = normalizeHost((req.user.scopedDomains || [])[0] || '');
+      zone = zones.find((z) => firstDom === normalizeHost(z.name) || firstDom.endsWith(`.${normalizeHost(z.name)}`)) || null;
+    } else {
+      zone = zones[0] || null;
+    }
+
+    if (!zone) {
+      return res.status(404).json({ error: 'No matching Cloudflare zone found' });
+    }
+
+    const sinceDate = new Date(Date.now() - 7 * 86400000).toISOString().slice(0, 10);
+    const untilDate = new Date().toISOString().slice(0, 10);
+    const gqlQuery = `query($zoneTag: String!, $since: Date!, $until: Date!) {
+      viewer {
+        zones(filter: { zoneTag: $zoneTag }) {
+          httpRequests1dGroups(limit: 14, filter: { date_geq: $since, date_leq: $until }, orderBy: [date_ASC]) {
+            dimensions { date }
+            sum {
+              requests
+              cachedRequests
+              bytes
+              cachedBytes
+              threats
+              pageViews
+              countryMap { clientCountryName requests threats }
+              responseStatusMap { edgeResponseStatus requests }
+            }
+            uniq { uniques }
+          }
+        }
+      }
+    }`;
+
+    const gqlRes = await cfFetch('/graphql', {
+      token: cfToken,
+      method: 'POST',
+      body: { query: gqlQuery, variables: { zoneTag: zone.id, since: sinceDate, until: untilDate } },
+    });
+
+    if (!gqlRes.ok) {
+      return res.status(gqlRes.status || 502).json({ error: gqlRes.message });
+    }
+
+    const groups = gqlRes.payload?.data?.viewer?.zones?.[0]?.httpRequests1dGroups || [];
+    let requests = 0;
+    let cachedRequests = 0;
+    let bytes = 0;
+    let cachedBytes = 0;
+    let threats = 0;
+    let pageViews = 0;
+    let uniques = 0;
+    const countriesMap = new Map();
+    const statusBuckets = { s2xx: 0, s3xx: 0, s4xx: 0, s5xx: 0 };
+
+    const series = groups.map((g) => {
+      const sum = g.sum || {};
+      const reqCount = Number(sum.requests) || 0;
+      const cached = Number(sum.cachedRequests) || 0;
+      const thr = Number(sum.threats) || 0;
+      requests += reqCount;
+      cachedRequests += cached;
+      bytes += Number(sum.bytes) || 0;
+      cachedBytes += Number(sum.cachedBytes) || 0;
+      threats += thr;
+      pageViews += Number(sum.pageViews) || 0;
+      uniques += Number(g.uniq?.uniques) || 0;
+
+      for (const c of sum.countryMap || []) {
+        const cn = c.clientCountryName || 'Unknown';
+        countriesMap.set(cn, (countriesMap.get(cn) || 0) + (Number(c.requests) || 0));
+      }
+      for (const st of sum.responseStatusMap || []) {
+        const code = Number(st.edgeResponseStatus) || 0;
+        const cnt = Number(st.requests) || 0;
+        if (code >= 200 && code < 300) statusBuckets.s2xx += cnt;
+        else if (code >= 300 && code < 400) statusBuckets.s3xx += cnt;
+        else if (code >= 400 && code < 500) statusBuckets.s4xx += cnt;
+        else if (code >= 500) statusBuckets.s5xx += cnt;
+      }
+
+      return {
+        date: g.dimensions?.date || '',
+        requests: reqCount,
+        cachedRequests: cached,
+        bytes: Number(sum.bytes) || 0,
+        threats: thr,
+      };
+    });
+
+    const countries = Array.from(countriesMap.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 8)
+      .map(([name, count]) => ({ name, count }));
+
+    res.json({
+      ok: true,
+      connected: true,
+      zone: { id: zone.id, name: zone.name },
+      summary: {
+        requests,
+        cachedRequests,
+        cacheHitRatio: requests ? Number(((cachedRequests / requests) * 100).toFixed(1)) : 0,
+        bytes,
+        cachedBytes,
+        threats,
+        pageViews,
+        uniques,
+        status: statusBuckets,
+      },
+      countries,
+      series,
+    });
   });
 }

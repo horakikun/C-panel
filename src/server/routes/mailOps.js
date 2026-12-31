@@ -345,6 +345,113 @@ export function registerMailRoutes(app, { requireAuth, loadState, saveState, get
     res.json({ ok: true, syncNotes });
   });
 
+  // ── 2b. Built-In Webmail Inbox Reader & Outbound Mail Sender ──
+  function parseMaildirFile(raw, filename) {
+    const splitIdx = raw.search(/\r?\n\r?\n/);
+    const headerBlock = splitIdx >= 0 ? raw.slice(0, splitIdx) : raw;
+    const body = splitIdx >= 0 ? raw.slice(splitIdx).replace(/^\r?\n\r?\n/, '') : '';
+    const getHeader = (name) => {
+      const m = new RegExp(`^${name}:\\s*(.+)$`, 'im').exec(headerBlock);
+      return m ? m[1].trim() : '';
+    };
+    return {
+      id: filename,
+      from: getHeader('From') || 'unknown',
+      to: getHeader('To') || '',
+      subject: getHeader('Subject') || '(no subject)',
+      date: getHeader('Date') || '',
+      body: body.slice(0, 16000),
+      snippet: body.replace(/\s+/g, ' ').trim().slice(0, 140),
+    };
+  }
+
+  app.get('/api/mail/:id/messages', requireAuth, (req, res) => {
+    const state = loadState();
+    const acc = (state.emails || []).find((e) => e.id === req.params.id);
+    if (!acc) return res.status(404).json({ error: 'Mailbox not found' });
+    if (!isAllowedDomainForUser(req.user, acc.domain)) {
+      return res.status(403).json({ error: 'Forbidden: mailbox belongs to another domain' });
+    }
+
+    const [local, dom] = acc.address.split('@');
+    const messages = [];
+    for (const baseRoot of [VMAIL_ROOT, '/var/vmail']) {
+      for (const box of ['new', 'cur', 'sent']) {
+        const dir = path.join(baseRoot, dom, local, box);
+        if (!fs.existsSync(dir)) continue;
+        try {
+          const files = fs.readdirSync(dir)
+            .map((name) => ({ name, full: path.join(dir, name), mtime: fs.statSync(path.join(dir, name)).mtimeMs }))
+            .sort((a, b) => b.mtime - a.mtime)
+            .slice(0, 30);
+          for (const f of files) {
+            try {
+              const raw = fs.readFileSync(f.full, 'utf8');
+              messages.push({ ...parseMaildirFile(raw, f.name), folder: box === 'sent' ? 'Sent' : 'Inbox' });
+            } catch { /* skip unreadable */ }
+          }
+        } catch { /* skip */ }
+      }
+    }
+    res.json({ ok: true, address: acc.address, messages: messages.slice(0, 50) });
+  });
+
+  app.post('/api/mail/:id/send', requireAuth, (req, res) => {
+    const state = loadState();
+    const acc = (state.emails || []).find((e) => e.id === req.params.id);
+    if (!acc) return res.status(404).json({ error: 'Mailbox not found' });
+    if (!isAllowedDomainForUser(req.user, acc.domain)) {
+      return res.status(403).json({ error: 'Forbidden: mailbox belongs to another domain' });
+    }
+    if (acc.status === 'suspended') {
+      return res.status(403).json({ error: 'Mailbox is suspended' });
+    }
+
+    const to = String(req.body?.to || '').trim();
+    const subject = String(req.body?.subject || '(no subject)').replace(/[\r\n]/g, ' ').trim();
+    const textBody = String(req.body?.body || '').trim();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(to)) {
+      return res.status(400).json({ error: 'Valid recipient email address required' });
+    }
+    if (!textBody) return res.status(400).json({ error: 'Message body required' });
+
+    const rfcMsg = [
+      `From: <${acc.address}>`,
+      `To: <${to}>`,
+      `Subject: ${subject}`,
+      `Date: ${new Date().toUTCString()}`,
+      `Message-ID: <${crypto.randomUUID()}@${acc.domain}>`,
+      'MIME-Version: 1.0',
+      'Content-Type: text/plain; charset=UTF-8',
+      '',
+      textBody,
+      '',
+    ].join('\r\n');
+
+    let method = 'local-sent-copy';
+    let delivered = false;
+    const sendmailBin = hasBin('sendmail') ? 'sendmail' : (fs.existsSync('/usr/sbin/sendmail') ? '/usr/sbin/sendmail' : null);
+    if (sendmailBin) {
+      const r = spawnSync(sendmailBin, ['-t', '-i', '-f', acc.address], { input: rfcMsg, encoding: 'utf8', timeout: 10000 });
+      if (r.status === 0) {
+        delivered = true;
+        method = 'postfix-sendmail';
+      } else {
+        return res.status(502).json({ error: (r.stderr || r.stdout || 'sendmail failed').trim() });
+      }
+    }
+
+    // Store sent copy in Maildir/sent so Webmail UI displays Sent history
+    try {
+      const [local, dom] = acc.address.split('@');
+      const sentDir = path.join(VMAIL_ROOT, dom, local, 'sent');
+      fs.mkdirSync(sentDir, { recursive: true, mode: 0o700 });
+      fs.writeFileSync(path.join(sentDir, `${Date.now()}.${crypto.randomBytes(4).toString('hex')}.eml`), rfcMsg, { mode: 0o600 });
+    } catch { /* non-root */ }
+
+    res.json({ ok: true, delivered, method, to, subject });
+  });
+
   // ── 3. Install SnappyMail + Configure Nginx /webmail/ + Dovecot/Postfix/Rspamd ──
   app.post('/api/mail/setup-webmail', requireAuth, (req, res) => {
     if (req.user?.role === 'subuser') return res.status(403).json({ error: 'Admin access required' });

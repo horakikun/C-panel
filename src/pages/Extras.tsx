@@ -67,6 +67,50 @@ export function EmailPage() {
   const [del, setDel] = useState<EmailAccount | null>(null);
 
   const [gmailMailbox, setGmailMailbox] = useState<EmailAccount | null>(null);
+  const [webmailBox, setWebmailBox] = useState<EmailAccount | null>(null);
+  const [wmTab, setWmTab] = useState<"inbox" | "compose">("inbox");
+  const [wmMessages, setWmMessages] = useState<Array<{ id: string; folder: string; from: string; to: string; subject: string; date: string; body: string; snippet: string }>>([]);
+  const [wmSelected, setWmSelected] = useState<string | null>(null);
+  const [wmLoading, setWmLoading] = useState(false);
+  const [wmTo, setWmTo] = useState("");
+  const [wmSubject, setWmSubject] = useState("");
+  const [wmBody, setWmBody] = useState("");
+  const [wmSending, setWmSending] = useState(false);
+
+  const openBuiltInWebmail = async (acc: EmailAccount) => {
+    setWebmailBox(acc);
+    setWmTab("inbox");
+    setWmSelected(null);
+    setWmLoading(true);
+    try {
+      const res = await apiFetch<{ messages: typeof wmMessages }>(`/api/mail/${encodeURIComponent(acc.id)}/messages`);
+      setWmMessages(res.messages || []);
+    } catch {
+      setWmMessages([]);
+    } finally {
+      setWmLoading(false);
+    }
+  };
+
+  const sendWebmailMessage = async () => {
+    if (!webmailBox || !wmTo.trim() || !wmBody.trim() || wmSending) return;
+    setWmSending(true);
+    try {
+      const res = await apiFetch<{ delivered: boolean; method: string }>(`/api/mail/${encodeURIComponent(webmailBox.id)}/send`, {
+        method: "POST",
+        body: JSON.stringify({ to: wmTo.trim(), subject: wmSubject.trim() || "(no subject)", body: wmBody }),
+      });
+      p.toast(res.delivered ? "Email sent via Postfix" : "Saved to Sent folder", `${webmailBox.address} → ${wmTo.trim()} (${res.method})`, res.delivered ? "ok" : "info");
+      setWmTo("");
+      setWmSubject("");
+      setWmBody("");
+      await openBuiltInWebmail(webmailBox);
+    } catch (err: any) {
+      p.toast("Send failed", err?.message || "Could not send email", "bad");
+    } finally {
+      setWmSending(false);
+    }
+  };
 
   const [relayOpen, setRelayOpen] = useState(false);
   const [relayProvider, setRelayProvider] = useState("brevo");
@@ -216,8 +260,21 @@ export function EmailPage() {
             <Button variant="outline" size="sm" icon={RefreshCw} loading={statusLoading} onClick={() => void loadMailStatus()}>
               Refresh
             </Button>
-            <Button variant="outline" size="sm" icon={ExternalLink} onClick={() => window.open("/webmail/", "_blank", "noopener,noreferrer")}>
-              Open Webmail
+            <Button
+              variant="outline"
+              size="sm"
+              icon={ExternalLink}
+              onClick={() => {
+                if (mailStatus?.webmail === "snappymail" && mailStatus?.nginxWebmailRoute) {
+                  window.open("/webmail/", "_blank", "noopener,noreferrer");
+                } else if (p.emails[0]) {
+                  void openBuiltInWebmail(p.emails[0]);
+                } else {
+                  p.toast("Create a mailbox first", "Or click Setup Webmail to install SnappyMail at /webmail/", "info");
+                }
+              }}
+            >
+              {mailStatus?.webmail === "snappymail" && mailStatus?.nginxWebmailRoute ? "Open SnappyMail" : "Open Webmail"}
             </Button>
             {!isSubuser && (
               <>
@@ -282,9 +339,12 @@ export function EmailPage() {
                     <Td><Badge tone={e.status === "active" ? "ok" : "neutral"} dot={e.status === "active"}>{e.status}</Badge></Td>
                     <Td>
                       <div className="flex items-center justify-end gap-1">
-                        <Button size="sm" variant="ghost" icon={ExternalLink} onClick={() => window.open("/webmail/", "_blank", "noopener,noreferrer")}>
-                          Open Webmail
+                        <Button size="sm" variant="ghost" icon={Mail} onClick={() => void openBuiltInWebmail(e)}>
+                          Webmail
                         </Button>
+                        {mailStatus?.webmail === "snappymail" && mailStatus?.nginxWebmailRoute && (
+                          <IconBtn icon={ExternalLink} label="Open SnappyMail (/webmail/)" className="h-8 w-8" onClick={() => window.open("/webmail/", "_blank", "noopener,noreferrer")} />
+                        )}
                         <Button size="sm" variant="ghost" icon={KeyRound} onClick={() => setGmailMailbox(e)}>
                           Gmail Connect
                         </Button>
@@ -509,6 +569,105 @@ export function EmailPage() {
             </div>
           </div>
         )}
+      </Modal>
+
+      {/* Built-in Live Webmail Modal (Inbox / Sent / Compose) */}
+      <Modal
+        open={!!webmailBox}
+        onClose={() => setWebmailBox(null)}
+        title={`Webmail · ${webmailBox?.address || ""}`}
+        description="Reads Maildir (/var/mail/vhosts) and sends via Postfix / SMTP Relay."
+        icon={Mail}
+        size="xl"
+        footer={
+          <>
+            {mailStatus?.webmail === "snappymail" && mailStatus?.nginxWebmailRoute && (
+              <Button variant="outline" icon={ExternalLink} onClick={() => window.open("/webmail/", "_blank", "noopener,noreferrer")}>
+                Open SnappyMail
+              </Button>
+            )}
+            <div className="flex-1" />
+            <Button onClick={() => setWebmailBox(null)}>Close</Button>
+          </>
+        }
+      >
+        <div className="space-y-4">
+          <div className="flex items-center justify-between gap-2 border-b border-line pb-2">
+            <div className="flex gap-2">
+              <Button size="sm" variant={wmTab === "inbox" ? "primary" : "ghost"} onClick={() => setWmTab("inbox")}>
+                Inbox &amp; Sent ({wmMessages.length})
+              </Button>
+              <Button size="sm" variant={wmTab === "compose" ? "primary" : "ghost"} icon={Send} onClick={() => setWmTab("compose")}>
+                Compose Email
+              </Button>
+            </div>
+            {webmailBox && (
+              <Button size="sm" variant="outline" icon={RefreshCw} loading={wmLoading} onClick={() => void openBuiltInWebmail(webmailBox)}>
+                Sync Maildir
+              </Button>
+            )}
+          </div>
+
+          {wmTab === "inbox" ? (
+            <div className="grid gap-3 md:grid-cols-[260px_1fr] min-h-[260px]">
+              <div className="rounded-xl border border-line bg-field divide-y divide-line overflow-y-auto max-h-80">
+                {wmMessages.length === 0 ? (
+                  <p className="p-4 text-xs text-fg-3 text-center">No messages in Maildir yet. Send a test email from Compose.</p>
+                ) : (
+                  wmMessages.map((m) => (
+                    <button
+                      key={m.id}
+                      type="button"
+                      onClick={() => setWmSelected(m.id)}
+                      className={`w-full text-left p-3 text-xs hover:bg-hover transition ${wmSelected === m.id ? "bg-accent/10" : ""}`}
+                    >
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="font-semibold text-fg truncate">{m.subject}</span>
+                        <Badge tone={m.folder === "Sent" ? "info" : "neutral"} className="text-[10px]">{m.folder}</Badge>
+                      </div>
+                      <p className="text-[11px] text-fg-3 truncate mt-0.5">{m.folder === "Sent" ? `To: ${m.to}` : `From: ${m.from}`}</p>
+                    </button>
+                  ))
+                )}
+              </div>
+              <div className="rounded-xl border border-line bg-field p-4 text-xs overflow-y-auto max-h-80">
+                {(() => {
+                  const msg = wmMessages.find((m) => m.id === wmSelected) || wmMessages[0];
+                  if (!msg) return <p className="text-fg-3">Select a message to read.</p>;
+                  return (
+                    <div className="space-y-2">
+                      <p className="text-sm font-semibold text-fg">{msg.subject}</p>
+                      <p className="text-fg-3">From: <span className="font-mono text-fg-2">{msg.from}</span> · To: <span className="font-mono text-fg-2">{msg.to}</span></p>
+                      <pre className="pt-2 border-t border-line whitespace-pre-wrap font-sans text-fg-2 leading-relaxed">{msg.body}</pre>
+                    </div>
+                  );
+                })()}
+              </div>
+            </div>
+          ) : (
+            <div className="space-y-3">
+              <Field label="Recipient (To)">
+                <Input value={wmTo} onChange={(e) => setWmTo(e.target.value)} placeholder="recipient@gmail.com" className="font-mono text-xs" />
+              </Field>
+              <Field label="Subject">
+                <Input value={wmSubject} onChange={(e) => setWmSubject(e.target.value)} placeholder="Test message from Horeki Mail" />
+              </Field>
+              <Field label="Message Body">
+                <textarea
+                  aria-label="Email message body"
+                  rows={6}
+                  value={wmBody}
+                  onChange={(e) => setWmBody(e.target.value)}
+                  className="w-full rounded-xl border border-line bg-field p-3 text-xs outline-none focus:border-accent/60"
+                  placeholder="Hello from Horeki Mail..."
+                />
+              </Field>
+              <Button icon={Send} loading={wmSending} disabled={!wmTo.trim() || !wmBody.trim()} onClick={() => void sendWebmailMessage()}>
+                Send Email
+              </Button>
+            </div>
+          )}
+        </div>
       </Modal>
 
       {/* External SMTP Relay Modal */}
@@ -768,33 +927,48 @@ export function CronPage() {
   const [cmd, setCmd] = useState("");
   const [notify, setNotify] = useState(false);
   const [del, setDel] = useState<CronJob | null>(null);
+  const [cronLogs, setCronLogs] = useState<{ cmd: string; code: number; output: string } | null>(null);
   const exprOk = expr.trim().split(/\s+/).length === 5 && cmd.trim().length > 0;
+
+  const refreshCrons = async () => {
+    try {
+      const res = await apiFetch<{ crons: CronJob[] }>("/api/crons");
+      if (Array.isArray(res.crons)) {
+        // Keep store synced via add/delete or local list
+        setLiveCrons(res.crons);
+      }
+    } catch { /* ignore */ }
+  };
+  const [liveCrons, setLiveCrons] = useState<CronJob[]>(p.crons);
+  useEffect(() => { setLiveCrons(p.crons); }, [p.crons]);
+  useEffect(() => { void refreshCrons(); }, []);
 
   return (
     <div className="space-y-5">
       <PageHeader
         eyebrow="Server"
         title="Cron Jobs"
-        subtitle="Schedule and execute real server cron jobs synced to /etc/cron.d/horeki-jobs."
+        subtitle="Real server cron scheduler synced to /etc/cron.d/horeki-jobs with instant bash execution & exit-code logs."
         actions={
           <div className="flex items-center gap-2">
-            <Badge tone="warn">Preview / Not Configured</Badge>
+            <Badge tone="ok" dot>Cron Synced (/etc/cron.d)</Badge>
+            <Button variant="outline" size="sm" icon={RefreshCw} onClick={() => void refreshCrons()}>Refresh</Button>
             <Button icon={Plus} onClick={() => setCreate(true)}>Add cron job</Button>
           </div>
         }
       />
       <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-        <Stat label="Scheduled Jobs" value={p.crons.length} sub={`${p.crons.filter((c) => c.status === "active").length} active in UI`} icon={Clock} tone="accent" className="anim-fade-up" />
-        <Stat label="Host Crontab" value="Synced" sub="/etc/cron.d/horeki-jobs" icon={Activity} tone="neutral" className="anim-fade-up" style={{ animationDelay: "60ms" }} />
-        <Stat label="Failed" value="—" sub="No telemetry yet" icon={AlertTriangle} tone="neutral" className="anim-fade-up" style={{ animationDelay: "120ms" }} />
-        <Stat label="Scheduler" value="Active" sub="Real bash execution" icon={RotateCcw} tone="warn" className="anim-fade-up" style={{ animationDelay: "180ms" }} />
+        <Stat label="Scheduled Jobs" value={liveCrons.length} sub={`${liveCrons.filter((c) => c.status === "active").length} active`} icon={Clock} tone="accent" className="anim-fade-up" />
+        <Stat label="Host Crontab" value="Synced" sub="/etc/cron.d/horeki-jobs" icon={Activity} tone="ok" className="anim-fade-up" style={{ animationDelay: "60ms" }} />
+        <Stat label="Executed" value={liveCrons.filter((c) => c.lastRun && c.lastRun !== "never").length} sub="with run history" icon={Clock} tone="info" className="anim-fade-up" style={{ animationDelay: "120ms" }} />
+        <Stat label="Runner" value="Bash" sub="Live exit code & stdout" icon={RotateCcw} tone="ok" className="anim-fade-up" style={{ animationDelay: "180ms" }} />
       </div>
       <Card className="anim-fade-up">
         <div className="overflow-x-auto">
           <table className="w-full min-w-[900px]">
             <thead><tr><Th>Schedule</Th><Th>Command</Th><Th>Last run</Th><Th>Notify</Th><Th>Status</Th><Th className="text-right">Actions</Th></tr></thead>
             <tbody>
-              {p.crons.map((c) => (
+              {liveCrons.map((c) => (
                 <tr key={c.id} className="hover:bg-hover/60 transition">
                   <Td><p className="text-sm text-fg">{c.schedule}</p><p className="font-mono text-[11px] text-fg-3">{c.expr}</p></Td>
                   <Td className="max-w-[320px]"><span className="font-mono text-xs block truncate text-fg-2">{c.command}</span></Td>
@@ -811,7 +985,9 @@ export function CronPage() {
                           try {
                             const r = await apiFetch<{ ok: boolean; exitCode: number; stdout: string; stderr: string }>(`/api/crons/${c.id}/run`, { method: "POST" });
                             p.updateCron(c.id, { lastRun: new Date().toISOString() });
-                            p.toast(r.ok ? "Cron executed" : `Exited (${r.exitCode})`, (r.stdout || r.stderr || "Done").slice(0, 140), r.ok ? "ok" : "warn");
+                            setCronLogs({ cmd: c.command, code: r.exitCode, output: (r.stdout || r.stderr || "(no output)").trim() });
+                            p.toast(r.ok ? "Cron executed (exit 0)" : `Exited (${r.exitCode})`, (r.stdout || r.stderr || "Done").slice(0, 140), r.ok ? "ok" : "warn");
+                            await refreshCrons();
                           } catch (err: any) {
                             p.toast("Run failed", err.message, "bad");
                           }
@@ -819,30 +995,33 @@ export function CronPage() {
                       >
                         Run now
                       </Button>
-                      <IconBtn icon={c.status === "active" ? Pause : Play} label={c.status === "active" ? "Pause" : "Resume"} className="h-8 w-8" onClick={() => { const st = c.status === "active" ? "paused" : "active"; apiFetch(`/api/crons/${c.id}`, { method: "PATCH", body: JSON.stringify({ status: st }) }).then(() => p.updateCron(c.id, { status: st })).catch(() => {}); }} />
-                      <IconBtn icon={Trash2} label="Delete" className="h-8 w-8" onClick={() => setDel(c)} />
+                      <IconBtn icon={c.status === "active" ? Pause : Play} label={c.status === "active" ? "Pause" : "Resume"} className="h-8 w-8" onClick={() => { const st = c.status === "active" ? "paused" : "active"; apiFetch(`/api/crons/${c.id}`, { method: "PATCH", body: JSON.stringify({ status: st }) }).then(() => { p.updateCron(c.id, { status: st }); void refreshCrons(); }).catch(() => {}); }} />
+                      <IconBtn icon={Trash2} label="Delete" className="h-8 w-8 hover:text-bad" onClick={() => setDel(c)} />
                     </div>
                   </Td>
                 </tr>
               ))}
-              {p.crons.length === 0 && (
+              {liveCrons.length === 0 && (
                 <tr>
-                  <Td colSpan={6} className="text-center text-xs text-fg-3 py-8">No cron drafts configured. Host crontab integration is not yet wired.</Td>
+                  <Td colSpan={6} className="text-center text-xs text-fg-3 py-8">No cron jobs scheduled yet — click Add cron job to sync to /etc/cron.d/horeki-jobs.</Td>
                 </tr>
               )}
             </tbody>
           </table>
         </div>
       </Card>
-      <Modal open={create} onClose={() => setCreate(false)} title="Add cron job" description="Synced to /etc/cron.d/horeki-jobs on the server." icon={Clock} footer={<><Button variant="ghost" onClick={() => setCreate(false)}>Cancel</Button><Button icon={Check} disabled={!exprOk} onClick={async () => { try { await apiFetch("/api/crons", { method: "POST", body: JSON.stringify({ expr: expr.trim(), schedule: sched === "Custom…" ? expr.trim() : sched, command: cmd.trim(), notify }) }); p.addCron({ expr: expr.trim(), schedule: sched === "Custom…" ? expr.trim() : sched, command: cmd.trim(), nextRun: minutesAgo(-5), notify }); p.toast("Cron job saved", "Synced to /etc/cron.d/horeki-jobs", "ok"); setCreate(false); setCmd(""); } catch (err: any) { p.toast("Cron error", err.message, "bad"); } }}>Save job</Button></>}>
+      <Modal open={create} onClose={() => setCreate(false)} title="Add cron job" description="Synced to /etc/cron.d/horeki-jobs on the server." icon={Clock} footer={<><Button variant="ghost" onClick={() => setCreate(false)}>Cancel</Button><Button icon={Check} disabled={!exprOk} onClick={async () => { try { const r = await apiFetch<{ cron: CronJob }>("/api/crons", { method: "POST", body: JSON.stringify({ expr: expr.trim(), schedule: sched === "Custom…" ? expr.trim() : sched, command: cmd.trim(), notify }) }); if (r.cron) setLiveCrons((l) => [r.cron, ...l]); p.toast("Cron job saved", "Synced to /etc/cron.d/horeki-jobs", "ok"); setCreate(false); setCmd(""); } catch (err: any) { p.toast("Cron error", err.message, "bad"); } }}>Save job</Button></>}>
         <div className="space-y-4">
           <Field label="Schedule"><Select ariaLabel="Cron schedule preset" value={sched} onChange={(v) => { setSched(v); const s = SCHEDULES.find((x) => x.label === v); if (s && s.expr) setExpr(s.expr); }} options={SCHEDULES.map((s) => ({ value: s.label, label: s.label }))} /></Field>
           <Field label="Cron expression" hint="minute · hour · day · month · weekday (UTC)"><Input value={expr} onChange={(e) => { setExpr(e.target.value); setSched("Custom…"); }} className="font-mono" /></Field>
           <Field label="Command"><textarea value={cmd} onChange={(e) => setCmd(e.target.value)} rows={3} className="w-full rounded-xl border border-line bg-field px-3 py-2 text-xs font-mono text-fg outline-none focus:border-accent/60 resize-y" placeholder="/usr/bin/php /path/to/script.php" /></Field>
-          <Toggle size="sm" checked={notify} onChange={setNotify} label="Email on failure (preview)" description="Requires mail daemon setup" />
+          <Toggle size="sm" checked={notify} onChange={setNotify} label="Log execution failures" description="Records non-zero exits in execution history" />
         </div>
       </Modal>
-      <ConfirmModal open={!!del} onClose={() => setDel(null)} onConfirm={() => { if (del) { p.deleteCron(del.id); apiFetch(`/api/crons/${del.id}`, { method: "DELETE" }).catch(() => {}); } setDel(null); p.toast("Cron draft deleted", undefined, "info"); }} title="Delete this cron draft?" description={del?.command} />
+      <Modal open={!!cronLogs} onClose={() => setCronLogs(null)} title={`Cron Output (exit ${cronLogs?.code ?? 0})`} description={cronLogs?.cmd} icon={Clock} size="md" footer={<Button onClick={() => setCronLogs(null)}>Close</Button>}>
+        <pre className="rounded-xl border border-line bg-[#0b0f17] p-3 text-xs font-mono text-[#d7deeb] max-h-64 overflow-auto whitespace-pre-wrap">{cronLogs?.output}</pre>
+      </Modal>
+      <ConfirmModal open={!!del} onClose={() => setDel(null)} onConfirm={() => { if (del) { p.deleteCron(del.id); setLiveCrons((l) => l.filter((x) => x.id !== del.id)); apiFetch(`/api/crons/${del.id}`, { method: "DELETE" }).catch(() => {}); } setDel(null); p.toast("Cron job deleted", "Removed from /etc/cron.d/horeki-jobs", "info"); }} title="Delete this cron job?" description={del?.command} />
     </div>
   );
 }

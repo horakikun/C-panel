@@ -309,6 +309,17 @@ function Topbar() {
             Add domain
           </Button>
         )}
+        <Button
+          variant="ghost"
+          size="sm"
+          icon={LogOut}
+          onClick={p.logout}
+          aria-label="Sign out"
+          title="Sign out"
+          className="text-fg-2 hover:text-bad"
+        >
+          <span className="hidden sm:inline">Logout</span>
+        </Button>
       </div>
     </header>
   );

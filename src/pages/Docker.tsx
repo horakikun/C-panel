@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { AlertTriangle, Boxes, Download, FileText, Play, Plus, RefreshCw, RotateCw, Square, Terminal, Trash2 } from "lucide-react";
+import { AlertTriangle, Boxes, Download, FileText, Layers, Play, Plus, RefreshCw, RotateCw, Square, Terminal, Trash2 } from "lucide-react";
 import { usePanel } from "../store";
 import { apiFetch } from "../utils/api";
 import { Badge, Button, Card, CardHeader, EmptyState, Field, Input, Modal, PageHeader, Select } from "../components/ui";
@@ -20,6 +20,16 @@ interface DockerImage {
   Size: string;
 }
 
+interface DockerStat {
+  ID: string;
+  Name: string;
+  CPUPerc: string;
+  MemUsage: string;
+  MemPerc: string;
+  NetIO: string;
+  PIDs: string;
+}
+
 export function DockerPage() {
   const p = usePanel();
   const [loading, setLoading] = useState(true);
@@ -30,6 +40,7 @@ export function DockerPage() {
   const [composeVersion, setComposeVersion] = useState("");
   const [containers, setContainers] = useState<DockerContainer[]>([]);
   const [images, setImages] = useState<DockerImage[]>([]);
+  const [statsMap, setStatsMap] = useState<Record<string, DockerStat>>({});
   const [pullName, setPullName] = useState("");
   const [pulling, setPulling] = useState(false);
   const [startingDaemon, setStartingDaemon] = useState(false);
@@ -39,10 +50,22 @@ export function DockerPage() {
   const [runImage, setRunImage] = useState("nginx:alpine");
   const [runName, setRunName] = useState("");
   const [runPorts, setRunPorts] = useState("");
+  const [runEnv, setRunEnv] = useState("");
+  const [runVolumes, setRunVolumes] = useState("");
   const [runRestart, setRunRestart] = useState("unless-stopped");
   const [runningNew, setRunningNew] = useState(false);
 
   const [logsModal, setLogsModal] = useState<{ name: string; logs: string } | null>(null);
+
+  const [execModal, setExecModal] = useState<{ id: string; name: string } | null>(null);
+  const [execCmd, setExecCmd] = useState("ls -la");
+  const [execOut, setExecOut] = useState("");
+  const [execBusy, setExecBusy] = useState(false);
+
+  const [composeOpen, setComposeOpen] = useState(false);
+  const [stackName, setStackName] = useState("my-stack");
+  const [composeYaml, setComposeYaml] = useState("services:\n  web:\n    image: nginx:alpine\n    ports:\n      - \"8088:80\"\n");
+  const [deployingCompose, setDeployingCompose] = useState(false);
 
   const load = async () => {
     setLoading(true);
@@ -63,6 +86,19 @@ export function DockerPage() {
       setComposeVersion(res.composeVersion || "");
       setContainers(res.containers || []);
       setImages(res.images || []);
+
+      if (res.installed && res.daemonRunning !== false && (res.containers || []).some((c) => String(c.State || "").toLowerCase() === "running")) {
+        apiFetch<{ stats: DockerStat[] }>("/api/docker/stats")
+          .then((st) => {
+            const map: Record<string, DockerStat> = {};
+            for (const s of st.stats || []) {
+              map[s.ID] = s;
+              map[s.Name] = s;
+            }
+            setStatsMap(map);
+          })
+          .catch(() => {});
+      }
     } catch (err: unknown) {
       p.toast("Docker error", err instanceof Error ? err.message : "Failed to query Docker", "bad");
     } finally {
@@ -113,6 +149,22 @@ export function DockerPage() {
     }
   };
 
+  const runExec = async () => {
+    if (!execModal || !execCmd.trim() || execBusy) return;
+    setExecBusy(true);
+    try {
+      const res = await apiFetch<{ exitCode: number; output: string }>(`/api/docker/containers/${encodeURIComponent(execModal.id)}/exec`, {
+        method: "POST",
+        body: JSON.stringify({ command: execCmd.trim() }),
+      });
+      setExecOut(`$ ${execCmd.trim()}  [exit ${res.exitCode}]\n${res.output}`);
+    } catch (err: unknown) {
+      setExecOut(err instanceof Error ? err.message : "Exec failed");
+    } finally {
+      setExecBusy(false);
+    }
+  };
+
   const pullImage = async () => {
     if (!pullName.trim()) return;
     setPulling(true);
@@ -154,6 +206,8 @@ export function DockerPage() {
           image: runImage.trim(),
           name: runName.trim() || undefined,
           ports: runPorts.trim() || undefined,
+          env: runEnv.trim() || undefined,
+          volumes: runVolumes.trim() || undefined,
           restartPolicy: runRestart,
         }),
       });
@@ -161,6 +215,8 @@ export function DockerPage() {
       setRunOpen(false);
       setRunName("");
       setRunPorts("");
+      setRunEnv("");
+      setRunVolumes("");
       await load();
     } catch (err: unknown) {
       p.toast("Run failed", err instanceof Error ? err.message : "Docker run error", "bad");
@@ -169,14 +225,32 @@ export function DockerPage() {
     }
   };
 
+  const deployCompose = async () => {
+    if (!stackName.trim() || !composeYaml.trim()) return;
+    setDeployingCompose(true);
+    try {
+      await apiFetch("/api/docker/compose", {
+        method: "POST",
+        body: JSON.stringify({ name: stackName.trim(), yaml: composeYaml }),
+      });
+      p.toast("Compose stack deployed", stackName.trim(), "ok");
+      setComposeOpen(false);
+      await load();
+    } catch (err: unknown) {
+      p.toast("Compose failed", err instanceof Error ? err.message : "docker compose error", "bad");
+    } finally {
+      setDeployingCompose(false);
+    }
+  };
+
   return (
     <div className="space-y-5">
       <PageHeader
         eyebrow="Server"
-        title="Docker Containers & Images"
-        subtitle={installed ? `${version}${composeVersion ? ` · ${composeVersion}` : ""}` : "Run isolated apps, databases, and microservices in lightweight containers."}
+        title="Docker Containers, Compose & Images"
+        subtitle={installed ? `${version}${composeVersion ? ` · ${composeVersion}` : ""}` : "Run isolated apps, databases, and Compose stacks in containers."}
         actions={
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             {installed && (
               <Badge tone={daemonRunning ? "ok" : "bad"} dot>
                 {daemonRunning ? "Daemon Running" : "Daemon Stopped"}
@@ -186,9 +260,14 @@ export function DockerPage() {
               Refresh
             </Button>
             {installed && daemonRunning && (
-              <Button size="sm" icon={Plus} onClick={() => setRunOpen(true)}>
-                Run Container
-              </Button>
+              <>
+                <Button variant="outline" size="sm" icon={Layers} onClick={() => setComposeOpen(true)}>
+                  Compose Stack
+                </Button>
+                <Button size="sm" icon={Plus} onClick={() => setRunOpen(true)}>
+                  Run Container
+                </Button>
+              </>
             )}
           </div>
         }
@@ -233,15 +312,21 @@ export function DockerPage() {
               <div className="space-y-2">
                 {containers.map((c) => {
                   const running = String(c.State || "").toLowerCase() === "running";
+                  const stat = statsMap[c.ID] || statsMap[c.Names];
                   return (
                     <div
                       key={c.ID}
                       className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-line bg-field px-4 py-3 text-xs"
                     >
                       <div className="min-w-0">
-                        <div className="flex items-center gap-2">
+                        <div className="flex items-center gap-2 flex-wrap">
                           <span className="font-semibold text-fg">{c.Names}</span>
                           <Badge tone={running ? "ok" : "neutral"} dot={running}>{c.State || "stopped"}</Badge>
+                          {running && stat && (
+                            <span className="font-mono text-[10px] px-2 py-0.5 rounded bg-hover text-fg-2">
+                              CPU {stat.CPUPerc} · RAM {stat.MemUsage}
+                            </span>
+                          )}
                         </div>
                         <p className="font-mono text-[11px] text-fg-3 mt-0.5 truncate">
                           {c.Image} • {c.Status} {c.Ports ? `• ${c.Ports}` : ""}
@@ -253,9 +338,14 @@ export function DockerPage() {
                             Start
                           </Button>
                         ) : (
-                          <Button size="sm" variant="outline" icon={Square} loading={busyId === c.ID} onClick={() => void act(c.ID, "stop")}>
-                            Stop
-                          </Button>
+                          <>
+                            <Button size="sm" variant="outline" icon={Square} loading={busyId === c.ID} onClick={() => void act(c.ID, "stop")}>
+                              Stop
+                            </Button>
+                            <Button size="sm" variant="outline" icon={Terminal} onClick={() => { setExecModal({ id: c.ID, name: c.Names }); setExecOut(""); }}>
+                              Exec
+                            </Button>
+                          </>
                         )}
                         <Button size="sm" variant="outline" icon={RotateCw} loading={busyId === c.ID} onClick={() => void act(c.ID, "restart")}>
                           Restart
@@ -304,13 +394,14 @@ export function DockerPage() {
         </>
       )}
 
+      {/* Run Container Modal */}
       <Modal
         open={runOpen}
         onClose={() => setRunOpen(false)}
         title="Run Docker Container"
-        description="Starts a detached container via docker run -d."
+        description="Starts a detached container with ports, environment variables, and volumes."
         icon={Boxes}
-        size="sm"
+        size="md"
         footer={
           <>
             <Button variant="ghost" onClick={() => setRunOpen(false)}>Cancel</Button>
@@ -320,28 +411,76 @@ export function DockerPage() {
           </>
         }
       >
-        <div className="space-y-4">
-          <Field label="Image">
-            <Input value={runImage} onChange={(e) => setRunImage(e.target.value)} placeholder="nginx:alpine" className="font-mono text-xs" autoFocus />
+        <div className="space-y-3">
+          <div className="grid gap-3 sm:grid-cols-2">
+            <Field label="Image"><Input value={runImage} onChange={(e) => setRunImage(e.target.value)} placeholder="nginx:alpine" className="font-mono text-xs" autoFocus /></Field>
+            <Field label="Container Name (optional)"><Input value={runName} onChange={(e) => setRunName(e.target.value)} placeholder="web-proxy" className="font-mono text-xs" /></Field>
+          </div>
+          <div className="grid gap-3 sm:grid-cols-2">
+            <Field label="Ports (e.g. 8080:80, 8443:443)"><Input value={runPorts} onChange={(e) => setRunPorts(e.target.value)} placeholder="8080:80" className="font-mono text-xs" /></Field>
+            <Field label="Restart Policy">
+              <Select
+                ariaLabel="Restart policy"
+                value={runRestart}
+                onChange={setRunRestart}
+                options={[
+                  { value: "unless-stopped", label: "unless-stopped" },
+                  { value: "always", label: "always" },
+                  { value: "on-failure", label: "on-failure" },
+                  { value: "no", label: "no" },
+                ]}
+              />
+            </Field>
+          </div>
+          <Field label="Environment Variables (one KEY=VALUE per line)">
+            <textarea aria-label="Container env vars" rows={2} value={runEnv} onChange={(e) => setRunEnv(e.target.value)} placeholder={"NODE_ENV=production\nPORT=3000"} className="w-full rounded-xl border border-line bg-field p-2.5 font-mono text-xs" />
           </Field>
-          <Field label="Container Name (optional)">
-            <Input value={runName} onChange={(e) => setRunName(e.target.value)} placeholder="web-proxy" className="font-mono text-xs" />
+          <Field label="Volumes (one /host/path:/container/path per line)">
+            <textarea aria-label="Container volumes" rows={2} value={runVolumes} onChange={(e) => setRunVolumes(e.target.value)} placeholder="/var/www/site:/usr/share/nginx/html:ro" className="w-full rounded-xl border border-line bg-field p-2.5 font-mono text-xs" />
           </Field>
-          <Field label="Port Mapping (optional)" hint="Format: hostPort:containerPort (e.g. 8080:80)">
-            <Input value={runPorts} onChange={(e) => setRunPorts(e.target.value)} placeholder="8080:80" className="font-mono text-xs" />
-          </Field>
-          <Field label="Restart Policy">
-            <Select
-              ariaLabel="Restart policy"
-              value={runRestart}
-              onChange={setRunRestart}
-              options={[
-                { value: "unless-stopped", label: "unless-stopped" },
-                { value: "always", label: "always" },
-                { value: "on-failure", label: "on-failure" },
-                { value: "no", label: "no" },
-              ]}
-            />
+        </div>
+      </Modal>
+
+      {/* Container Exec Modal */}
+      <Modal
+        open={!!execModal}
+        onClose={() => setExecModal(null)}
+        title={`Exec · ${execModal?.name || ""}`}
+        description="Run a shell command inside the running container."
+        icon={Terminal}
+        size="lg"
+        footer={<Button onClick={() => setExecModal(null)}>Close</Button>}
+      >
+        <div className="space-y-3">
+          <div className="flex gap-2">
+            <Input value={execCmd} onChange={(e) => setExecCmd(e.target.value)} onKeyDown={(e) => e.key === "Enter" && void runExec()} placeholder="ls -la /app" className="font-mono text-xs flex-1" />
+            <Button size="sm" icon={Play} loading={execBusy} onClick={() => void runExec()}>Run</Button>
+          </div>
+          <pre className="rounded-xl border border-line bg-[#0b0f17] p-3 text-xs font-mono text-[#d7deeb] overflow-auto max-h-64 whitespace-pre-wrap">
+            {execOut || "Enter a command above and click Run."}
+          </pre>
+        </div>
+      </Modal>
+
+      {/* Docker Compose Stack Modal */}
+      <Modal
+        open={composeOpen}
+        onClose={() => !deployingCompose && setComposeOpen(false)}
+        title="Deploy Docker Compose Stack"
+        description="Saves docker-compose.yml under /opt/horeki/docker/<stack> and runs docker compose up -d."
+        icon={Layers}
+        size="lg"
+        footer={
+          <>
+            <Button variant="ghost" disabled={deployingCompose} onClick={() => setComposeOpen(false)}>Cancel</Button>
+            <Button icon={Play} loading={deployingCompose} onClick={() => void deployCompose()}>Deploy Stack</Button>
+          </>
+        }
+      >
+        <div className="space-y-3">
+          <Field label="Stack Name"><Input value={stackName} onChange={(e) => setStackName(e.target.value)} className="font-mono text-xs" /></Field>
+          <Field label="docker-compose.yml">
+            <textarea aria-label="docker-compose.yml content" rows={10} value={composeYaml} onChange={(e) => setComposeYaml(e.target.value)} className="w-full rounded-xl border border-line bg-[#0b0f17] p-3 font-mono text-xs text-[#d7deeb]" />
           </Field>
         </div>
       </Modal>
