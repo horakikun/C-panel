@@ -27,6 +27,19 @@ fi
 PHP_SOCK="/run/php/php${PHP_VER}-fpm.sock"
 systemctl enable --now "php${PHP_VER}-fpm" >/dev/null 2>&1 || true
 
+# Mail stack itself: Postfix (SMTP submission) + Dovecot (IMAP/LMTP + auth).
+# Previously this script only *configured* them if already installed, so a
+# fresh host ended up with a dummy webmail and no working mail delivery.
+MAILNAME="$(hostname -f 2>/dev/null || echo mail.local)"
+debconf-set-selections <<DEBCONF
+postfix postfix/main_mailer_type select Internet Site
+postfix postfix/mailname string ${MAILNAME}
+postfix postfix/destinations string localhost.localdomain, localhost, ${MAILNAME}
+DEBCONF
+apt-get install -y -qq postfix dovecot-core dovecot-imapd dovecot-lmtpd dovecot-sieve >/dev/null
+systemctl enable --now postfix >/dev/null 2>&1 || service postfix restart >/dev/null 2>&1 || true
+systemctl enable --now dovecot >/dev/null 2>&1 || service dovecot restart >/dev/null 2>&1 || true
+
 apt-get install -y -qq rspamd opendkim opendkim-tools curl tar >/dev/null 2>&1 || true
 
 # 2. Virtual mail user & directories
@@ -101,7 +114,11 @@ fi
 if [[ ! -f "$WEBMAIL_DIR/index.php" ]]; then
   mkdir -p "$WEBMAIL_DIR"
   TMP_TGZ="$(mktemp /tmp/snappymail-XXXXXX.tar.gz)"
-  curl -fsSL -o "$TMP_TGZ" "https://snappymail.eu/repository/latest.tar.gz"
+  if ! curl -fsSL -o "$TMP_TGZ" "https://snappymail.eu/repository/latest.tar.gz"; then
+    echo "ERROR: SnappyMail download failed (check outbound internet / DNS). Webmail was NOT installed." >&2
+    rm -f "$TMP_TGZ"
+    exit 1
+  fi
   tar -xzf "$TMP_TGZ" -C "$WEBMAIL_DIR"
   rm -f "$TMP_TGZ"
 fi
@@ -131,6 +148,15 @@ EOF
 chown -R www-data:www-data "$WEBMAIL_DIR"
 find "$WEBMAIL_DIR" -type d -exec chmod 755 {} \;
 find "$WEBMAIL_DIR" -type f -exec chmod 644 {} \;
+
+# Fix the php-fpm socket in an existing /webmail/ block first (install.sh
+# hardcodes php8.3-fpm.sock; a different PHP version would 502).
+if [[ -f "$NGINX_SNIPPET" ]] && grep -q "location \^~ /webmail/" "$NGINX_SNIPPET"; then
+  if ! grep -q "unix:${PHP_SOCK}" "$NGINX_SNIPPET"; then
+    sed -i -E "s#unix:/run/php/php[0-9]+\.[0-9]+-fpm\.sock#unix:${PHP_SOCK}#g" "$NGINX_SNIPPET"
+    echo "Updated /webmail/ PHP-FPM socket to ${PHP_SOCK}"
+  fi
+fi
 
 # 6. Inject /webmail/ FastCGI location into Nginx panel snippet (backup .bak first)
 if [[ -f "$NGINX_SNIPPET" ]]; then
@@ -171,7 +197,7 @@ with open(snippet_path, "w", encoding="utf-8") as f:
     f.write(src)
 PY
   fi
-  nginx -t && systemctl reload nginx
+  nginx -t && (systemctl reload nginx 2>/dev/null || nginx -s reload 2>/dev/null || service nginx restart 2>/dev/null || true)
 fi
 
 echo "SnappyMail + Dovecot/Postfix/Rspamd setup complete."

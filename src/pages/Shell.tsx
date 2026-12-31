@@ -231,9 +231,10 @@ function SidebarContent({ collapsed }: { collapsed: boolean }) {
         </button>
       )}
 
-      <div className="p-2 border-t border-line">
+      <div className="p-2 border-t border-line space-y-1">
         <Dropdown
           align="left"
+          placement="top"
           width="w-[220px]"
           trigger={
             <button className={cn("flex w-full items-center gap-3 rounded-xl p-2 hover:bg-hover transition", collapsed && "justify-center")}>
@@ -257,6 +258,21 @@ function SidebarContent({ collapsed }: { collapsed: boolean }) {
             { label: "Sign out", icon: LogOut, danger: true, onClick: p.logout },
           ]}
         />
+        {/* Always-visible sign-out — the dropdown menu alone was clipped by the
+            sidebar's overflow-hidden card, so logout looked "missing". */}
+        <button
+          type="button"
+          onClick={p.logout}
+          title="Sign out"
+          aria-label="Sign out"
+          className={cn(
+            "flex w-full items-center rounded-xl text-sm font-medium text-bad hover:bg-bad/10 transition h-9",
+            collapsed ? "justify-center px-0" : "gap-3 px-3"
+          )}
+        >
+          <LogOut className="h-4 w-4 shrink-0" />
+          {!collapsed && <span>Sign out</span>}
+        </button>
       </div>
     </div>
   );

@@ -577,7 +577,7 @@ export function EmptyState({ icon: Icon, title, description, action, className, 
 }
 
 /* ───────── Dropdown ───────── */
-export function Dropdown({ trigger, items, align = "right", width = "min-w-[190px]" }: { trigger: ReactNode; items: { label: string; icon?: IconType; danger?: boolean; onClick: () => void }[]; align?: "left" | "right"; width?: string }) {
+export function Dropdown({ trigger, items, align = "right", width = "min-w-[190px]", placement = "bottom" }: { trigger: ReactNode; items: { label: string; icon?: IconType; danger?: boolean; onClick: () => void }[]; align?: "left" | "right"; width?: string; placement?: "bottom" | "top" }) {
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -592,7 +592,7 @@ export function Dropdown({ trigger, items, align = "right", width = "min-w-[190p
     <div ref={ref} className="relative inline-flex">
       <span onClick={() => setOpen((o) => !o)} className="inline-flex">{trigger}</span>
       {open && (
-        <div className={cn("absolute top-full mt-1.5 z-50 glass-2 rounded-xl p-1 anim-scale-in origin-top shadow-xl", width, align === "right" ? "right-0" : "left-0")}>
+        <div className={cn("absolute z-50 glass-2 rounded-xl p-1 anim-scale-in shadow-xl", placement === "top" ? "bottom-full mb-1.5 origin-bottom" : "top-full mt-1.5 origin-top", width, align === "right" ? "right-0" : "left-0")}>
           {items.map((it) => (
             <button
               key={it.label}

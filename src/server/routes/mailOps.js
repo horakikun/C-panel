@@ -114,6 +114,8 @@ function syncDovecotAndPostfix(emails) {
 
       fs.writeFileSync(DOVECOT_USERS, dovecotRows.length ? `${dovecotRows.join('\n')}\n` : '', { mode: 0o640 });
       notes.push(`Dovecot users synced (${dovecotRows.length})`);
+    } else {
+      notes.push('Dovecot not installed on this host — click "Setup Webmail" (or run sudo bash deploy/setup-mail.sh) so real mailbox login works');
     }
   } catch (err) {
     notes.push(`Dovecot sync skipped: ${err.message}`);
@@ -146,6 +148,8 @@ function syncDovecotAndPostfix(emails) {
       }
       spawnSync('systemctl', ['reload', 'postfix'], { timeout: 5000 });
       spawnSync('systemctl', ['reload', 'dovecot'], { timeout: 5000 });
+    } else {
+      notes.push('Postfix not installed on this host — run Setup Webmail to install the full mail stack');
     }
   } catch (err) {
     notes.push(`Postfix sync skipped: ${err.message}`);
@@ -455,17 +459,31 @@ export function registerMailRoutes(app, { requireAuth, loadState, saveState, get
   // ── 3. Install SnappyMail + Configure Nginx /webmail/ + Dovecot/Postfix/Rspamd ──
   app.post('/api/mail/setup-webmail', requireAuth, (req, res) => {
     if (req.user?.role === 'subuser') return res.status(403).json({ error: 'Admin access required' });
-    const scriptPath = path.resolve(process.cwd(), 'deploy/setup-mail.sh');
-    const altScript = '/opt/horeki/app/deploy/setup-mail.sh';
-    const target = fs.existsSync(scriptPath) ? scriptPath : (fs.existsSync(altScript) ? altScript : '');
+    // Resolve relative to THIS file (src/server/routes/mailOps.js ->
+    // repo-root/deploy/setup-mail.sh). The old process.cwd() lookup broke
+    // because the systemd unit runs the api with WorkingDirectory=src/server,
+    // so cwd/deploy/setup-mail.sh never existed outside /opt/horeki/app.
+    const here = path.dirname(new URL(import.meta.url).pathname);
+    const candidates = [
+      path.resolve(here, '../../../deploy/setup-mail.sh'),
+      path.resolve(process.cwd(), 'deploy/setup-mail.sh'),
+      '/opt/horeki/app/deploy/setup-mail.sh',
+      '/var/www/horeki/deploy/setup-mail.sh',
+    ];
+    const target = candidates.find((c) => fs.existsSync(c)) || '';
     if (!target) {
-      return res.status(404).json({ error: 'deploy/setup-mail.sh not found' });
+      return res.status(404).json({
+        error: `deploy/setup-mail.sh not found (looked in: ${candidates.join(', ')}). Run it manually on the server: sudo bash deploy/setup-mail.sh`,
+      });
     }
-    const r = spawnSync('bash', [target], { encoding: 'utf8', timeout: 120000 });
+    // apt installs (postfix/dovecot/rspamd) + SnappyMail download routinely
+    // exceed the old 120s cap — allow 10 minutes and return the tail output.
+    const r = spawnSync('bash', [target], { encoding: 'utf8', timeout: 600000, maxBuffer: 8 * 1024 * 1024 });
     if (r.error || r.status !== 0) {
-      return res.status(500).json({ error: (r.stderr || r.stdout || r.error?.message || 'Setup failed').trim() });
+      const detail = (r.stderr || r.stdout || r.error?.message || 'Setup failed').trim();
+      return res.status(500).json({ error: detail.slice(-3000) });
     }
-    res.json({ ok: true, output: String(r.stdout || '').trim() });
+    res.json({ ok: true, output: String(r.stdout || '').trim().slice(-3000) });
   });
 
   // ── 4. External SMTP Relay (Brevo / Amazon SES / Mailgun / Custom) ──

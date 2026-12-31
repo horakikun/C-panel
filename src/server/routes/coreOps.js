@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { applySubUserCgroupQuotas } from '../lib/cgroups.js';
 
 export function registerCoreOpsRoutes(app, { requireAuth, loadState, saveState, resolveSafePath, resolveUserSafePath }) {
@@ -159,14 +159,51 @@ export function registerCoreOpsRoutes(app, { requireAuth, loadState, saveState, 
         }
       }
       fs.writeFileSync('/etc/cron.d/horeki-jobs', lines.join('\n') + '\n', { mode: 0o644 });
+      // Writing the file is not enough — the cron daemon must actually be
+      // running or scheduled jobs silently never fire. Best-effort enable.
+      try {
+        const st = spawnSync('systemctl', ['is-active', '--quiet', 'cron'], { timeout: 4000 });
+        if (st.status !== 0) {
+          const en = spawnSync('systemctl', ['enable', '--now', 'cron'], { timeout: 10000 });
+          if (en.status !== 0) spawnSync('service', ['cron', 'start'], { timeout: 8000 });
+        }
+      } catch { /* ignore — status is reported via cronServiceState() */ }
     } catch { /* ignore outside root */ }
+  }
+
+  // Real host cron state so the panel can stop pretending jobs are "synced"
+  // when the daemon is missing/stopped (common in minimal LXC containers).
+  function cronServiceState() {
+    const cronInstalled =
+      spawnSync('which', ['cron']).status === 0 ||
+      spawnSync('which', ['crond']).status === 0 ||
+      fs.existsSync('/etc/init.d/cron');
+    let cronRunning = false;
+    for (const unit of ['cron', 'crond']) {
+      try {
+        if (spawnSync('systemctl', ['is-active', '--quiet', unit], { timeout: 4000 }).status === 0) {
+          cronRunning = true;
+          break;
+        }
+      } catch { /* try next */ }
+    }
+    if (!cronRunning) {
+      cronRunning =
+        spawnSync('pgrep', ['-x', 'cron']).status === 0 ||
+        spawnSync('pgrep', ['-x', 'crond']).status === 0;
+    }
+    return {
+      cronInstalled,
+      cronRunning,
+      cronSynced: fs.existsSync('/etc/cron.d/horeki-jobs'),
+    };
   }
 
   app.get('/api/crons', requireAuth, (req, res) => {
     const state = loadState();
     const list = Array.isArray(state.crons) ? state.crons : [];
     const crons = req.user?.role === 'subuser' ? list.filter((c) => c.owner === req.user.username) : list;
-    res.json({ crons, cronSynced: fs.existsSync('/etc/cron.d') });
+    res.json({ crons, ...cronServiceState() });
   });
 
   app.post('/api/crons', requireAuth, (req, res) => {
@@ -207,9 +244,19 @@ export function registerCoreOpsRoutes(app, { requireAuth, loadState, saveState, 
     const b = req.body || {};
     if (b.status === 'active' || b.status === 'paused') job.status = b.status;
     if (typeof b.notify === 'boolean') job.notify = b.notify;
+    if (b.expr !== undefined || b.command !== undefined) {
+      const nextExpr = b.expr !== undefined ? String(b.expr).trim() : job.expr;
+      const nextCommand = b.command !== undefined ? String(b.command).trim() : job.command;
+      if (nextExpr.split(/\s+/).length !== 5 || !nextCommand || /[\r\n\0]/.test(nextExpr) || /[\r\n\0]/.test(nextCommand)) {
+        return res.status(400).json({ error: 'Valid 5-part single-line cron expression and command are required' });
+      }
+      job.expr = nextExpr;
+      job.command = nextCommand;
+    }
+    if (b.schedule !== undefined) job.schedule = String(b.schedule).trim() || job.expr;
     saveState(state);
     syncCronFile(state.crons);
-    res.json({ ok: true, cron: job });
+    res.json({ ok: true, cron: job, ...cronServiceState() });
   });
 
   app.post('/api/crons/:id/run', requireAuth, (req, res) => {
@@ -830,11 +877,44 @@ export function registerCoreOpsRoutes(app, { requireAuth, loadState, saveState, 
 
 
   // ── 10. Docker Container & Image Manager (v4.3 — Admin Only) ──
+  // Detect container virtualization so the panel can explain the classic LXC
+  // failure instead of just "daemon unreachable": Docker-in-LXC needs
+  // `security.nesting=true` (+ keyctl) on the Proxmox host, which cannot be
+  // fixed from inside the container.
+  function dockerHostInfo() {
+    let virtualization = '';
+    try {
+      const vt = spawnSync('systemd-detect-virt', ['-c'], { encoding: 'utf8', timeout: 3000 });
+      virtualization = String(vt.stdout || '').trim();
+    } catch { /* ignore */ }
+    if (!virtualization || virtualization === 'none') {
+      try {
+        const env1 = fs.readFileSync('/proc/1/environ', 'utf8');
+        const m = /(?:^|\0)container=([^\0]+)/.exec(env1);
+        if (m) virtualization = m[1].trim();
+      } catch { /* ignore */ }
+    }
+    const isLxc = virtualization === 'lxc' || virtualization.startsWith('lxc');
+    const nestingHint = isLxc
+      ? 'LXC detected: Docker needs nesting enabled on the Proxmox host — run `pct set <VMID> -features nesting=1,keyctl=1` (host shell), then restart this container. Unprivileged LXC may also need the vfs/fuse-overlayfs storage driver.'
+      : '';
+    return { virtualization: virtualization || 'bare-metal/unknown', isLxc, nestingHint };
+  }
+
   app.get('/api/docker/overview', requireAuth, (req, res) => {
     if (req.user?.role === 'subuser') return res.status(403).json({ error: 'Admin access required' });
+    const hostInfo = dockerHostInfo();
     const ver = spawnSync('docker', ['--version'], { encoding: 'utf8', timeout: 5000 });
     if (ver.error || ver.status !== 0) {
-      return res.json({ installed: false, daemonRunning: false, version: '', containers: [], images: [] });
+      return res.json({
+        installed: false,
+        daemonRunning: false,
+        version: '',
+        containers: [],
+        images: [],
+        virtualization: hostInfo.virtualization,
+        nestingHint: hostInfo.nestingHint,
+      });
     }
     const composeVer = spawnSync('docker', ['compose', 'version', '--short'], { encoding: 'utf8', timeout: 4000 });
     const info = spawnSync('docker', ['info', '--format', '{{.ServerVersion}}'], { encoding: 'utf8', timeout: 5000 });
@@ -849,6 +929,8 @@ export function registerCoreOpsRoutes(app, { requireAuth, loadState, saveState, 
       installed: true,
       daemonRunning,
       daemonError,
+      virtualization: hostInfo.virtualization,
+      nestingHint: daemonRunning ? '' : hostInfo.nestingHint,
       version: String(ver.stdout || '').trim(),
       composeVersion: composeVer.status === 0 ? `Compose ${String(composeVer.stdout || '').trim()}` : '',
       containers: parseLines(ps.stdout),
@@ -858,11 +940,70 @@ export function registerCoreOpsRoutes(app, { requireAuth, loadState, saveState, 
 
   app.post('/api/docker/daemon/start', requireAuth, (req, res) => {
     if (req.user?.role === 'subuser') return res.status(403).json({ error: 'Admin access required' });
-    const r = spawnSync('systemctl', ['start', 'docker'], { encoding: 'utf8', timeout: 15000 });
-    if (r.error || r.status !== 0) {
-      return res.status(500).json({ error: (r.stderr || r.stdout || r.error?.message || 'Failed to start docker.service').trim() });
+    const hostInfo = dockerHostInfo();
+    const attempts = [];
+    const tryCmd = (bin, args, label) => {
+      const r = spawnSync(bin, args, { encoding: 'utf8', timeout: 20000 });
+      if (!r.error && r.status === 0) return label;
+      attempts.push(`${bin} ${args.join(' ')}: ${String(r.stderr || r.stdout || r.error?.message || `exit ${r.status}`).trim()}`);
+      return null;
+    };
+    // 1) systemd (normal VPS / privileged LXC with systemd PID 1)
+    let method = tryCmd('systemctl', ['start', 'docker'], 'systemctl');
+    // 2) sysvinit `service` (LXC without systemd)
+    if (!method) method = tryCmd('service', ['docker', 'start'], 'service');
+    // 3) Last resort: detached dockerd (no init system at all)
+    if (!method) {
+      const which = spawnSync('which', ['dockerd'], { encoding: 'utf8', timeout: 5000 });
+      if (which.status === 0) {
+        try {
+          const child = spawn('dockerd', [], { detached: true, stdio: 'ignore' });
+          child.unref();
+          spawnSync('sleep', ['3'], { timeout: 5000 });
+          const info = spawnSync('docker', ['info', '--format', '{{.ServerVersion}}'], { encoding: 'utf8', timeout: 8000 });
+          if (!info.error && info.status === 0) method = 'dockerd (direct)';
+          else attempts.push(`dockerd (direct): ${String(info.stderr || info.error?.message || 'daemon still unreachable').trim()}`);
+        } catch (err) {
+          attempts.push(`dockerd (direct): ${err.message}`);
+        }
+      } else {
+        attempts.push('dockerd binary not found');
+      }
     }
-    res.json({ ok: true });
+    if (!method) {
+      return res.status(500).json({
+        error: `Could not start the Docker daemon. ${attempts.join(' · ')}${hostInfo.nestingHint ? ` ${hostInfo.nestingHint}` : ''}`,
+        nestingHint: hostInfo.nestingHint,
+        virtualization: hostInfo.virtualization,
+      });
+    }
+    res.json({ ok: true, method });
+  });
+
+  // One-click Docker install + nesting diagnosis (deploy/setup-docker.sh).
+  // Needed because in LXC the daemon failing to start is usually a host-side
+  // nesting setting, not something the panel UI can toggle.
+  app.post('/api/docker/setup', requireAuth, (req, res) => {
+    if (req.user?.role === 'subuser') return res.status(403).json({ error: 'Admin access required' });
+    const here = path.dirname(new URL(import.meta.url).pathname);
+    const candidates = [
+      path.resolve(here, '../../../deploy/setup-docker.sh'),
+      path.resolve(process.cwd(), 'deploy/setup-docker.sh'),
+      '/opt/horeki/app/deploy/setup-docker.sh',
+      '/var/www/horeki/deploy/setup-docker.sh',
+    ];
+    const target = candidates.find((c) => fs.existsSync(c)) || '';
+    if (!target) {
+      return res.status(404).json({
+        error: `deploy/setup-docker.sh not found (looked in: ${candidates.join(', ')}). Run it manually: sudo bash deploy/setup-docker.sh`,
+      });
+    }
+    const r = spawnSync('bash', [target], { encoding: 'utf8', timeout: 600000, maxBuffer: 8 * 1024 * 1024 });
+    const output = `${r.stdout || ''}${r.stderr ? `\n${r.stderr}` : ''}`.trim();
+    if (r.error || r.status !== 0) {
+      return res.status(500).json({ error: output.slice(-3000) || r.error?.message || 'Docker setup failed' });
+    }
+    res.json({ ok: true, output: output.slice(-3000) });
   });
 
   app.post('/api/docker/run', requireAuth, (req, res) => {

@@ -56,6 +56,7 @@ export function EmailPage() {
     : [...new Set([...p.domains.map((d) => d.name), ...p.emails.map((e) => e.domain)].filter(Boolean))];
 
   const [mailStatus, setMailStatus] = useState<MailStatusData | null>(null);
+  const [mailStatusError, setMailStatusError] = useState<string | null>(null);
   const [statusLoading, setStatusLoading] = useState(true);
   const [setupBusy, setSetupBusy] = useState(false);
 
@@ -128,6 +129,7 @@ export function EmailPage() {
 
   const loadMailStatus = async () => {
     setStatusLoading(true);
+    setMailStatusError(null);
     try {
       const s = await apiFetch<MailStatusData>("/api/mail/status");
       setMailStatus(s);
@@ -137,14 +139,15 @@ export function EmailPage() {
         setRelayPort(String(s.relay.port || 587));
         setRelayUser(s.relay.username || "");
       }
-    } catch {
-      /* ignore */
+    } catch (err: any) {
+      // Previously swallowed: a dead backend rendered "…" forever and the
+      // built-in webmail silently became a dummy preview.
+      setMailStatus(null);
+      setMailStatusError(err?.message || "Mail status API unreachable");
     } finally {
       setStatusLoading(false);
     }
-  };
-
-  const loadDnsAuth = async (targetDom: string) => {
+  };const loadDnsAuth = async (targetDom: string) => {
     if (!targetDom) {
       setAuthRecords([]);
       return;
@@ -387,6 +390,13 @@ export function EmailPage() {
             actions={<Badge tone={toneForSvc(mailStatus?.postfix)}>{mailStatus?.postfix || "checking"}</Badge>}
           />
           <div className="px-5 pb-5 space-y-3">
+            {mailStatusError && (
+              <div className="rounded-xl border border-bad/40 bg-bad/10 px-3.5 py-3 text-xs text-fg-2 space-y-1.5">
+                <p className="font-semibold text-bad flex items-center gap-1.5"><AlertTriangle className="h-3.5 w-3.5" /> Mail API unreachable</p>
+                <p className="font-mono text-[11px] break-words">{mailStatusError}</p>
+                <p className="text-fg-3">Backend (horeki-api) running hai? Server par check karo: <span className="font-mono text-fg-2">sudo systemctl status horeki-api</span> — jab tak API down hai, mail sirf preview state mein dikhega.</p>
+              </div>
+            )}
             <div className="rounded-xl border border-line bg-field px-4 py-1">
               <KV k="Postfix (SMTP)" v={mailStatus?.postfix || "—"} />
               <KV k="Dovecot (IMAP)" v={mailStatus?.dovecot || "—"} />
@@ -930,18 +940,20 @@ export function CronPage() {
   const [cronLogs, setCronLogs] = useState<{ cmd: string; code: number; output: string } | null>(null);
   const exprOk = expr.trim().split(/\s+/).length === 5 && cmd.trim().length > 0;
 
-  const refreshCrons = async () => {
-    try {
-      const res = await apiFetch<{ crons: CronJob[] }>("/api/crons");
-      if (Array.isArray(res.crons)) {
-        // Keep store synced via add/delete or local list
-        setLiveCrons(res.crons);
-      }
-    } catch { /* ignore */ }
-  };
-  const [liveCrons, setLiveCrons] = useState<CronJob[]>(p.crons);
-  useEffect(() => { setLiveCrons(p.crons); }, [p.crons]);
-  useEffect(() => { void refreshCrons(); }, []);
+  // Single source of truth is the store (GET/POST/PATCH/DELETE /api/crons).
+  // The page previously kept its own mirror + fired requests with swallowed
+  // errors, which made cron look like a frontend-only preview.
+  const liveCrons = p.crons;
+  const refreshCrons = () => p.refreshCrons();
+  useEffect(() => { void refreshCrons(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  const cronMeta = p.cronMeta;
+  const cronBadge = !cronMeta
+    ? { tone: "neutral" as const, label: "Checking cron service…" }
+    : cronMeta.running && cronMeta.synced
+      ? { tone: "ok" as const, label: "Cron daemon running · /etc/cron.d/horeki-jobs" }
+      : cronMeta.installed
+        ? { tone: "warn" as const, label: "Cron installed but daemon not running — jobs won't fire" }
+        : { tone: "bad" as const, label: "Cron service not installed (apt-get install -y cron)" };
 
   return (
     <div className="space-y-5">
@@ -951,7 +963,7 @@ export function CronPage() {
         subtitle="Real server cron scheduler synced to /etc/cron.d/horeki-jobs with instant bash execution & exit-code logs."
         actions={
           <div className="flex items-center gap-2">
-            <Badge tone="ok" dot>Cron Synced (/etc/cron.d)</Badge>
+            <Badge tone={cronBadge.tone} dot>{cronBadge.label}</Badge>
             <Button variant="outline" size="sm" icon={RefreshCw} onClick={() => void refreshCrons()}>Refresh</Button>
             <Button icon={Plus} onClick={() => setCreate(true)}>Add cron job</Button>
           </div>
@@ -959,7 +971,7 @@ export function CronPage() {
       />
       <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
         <Stat label="Scheduled Jobs" value={liveCrons.length} sub={`${liveCrons.filter((c) => c.status === "active").length} active`} icon={Clock} tone="accent" className="anim-fade-up" />
-        <Stat label="Host Crontab" value="Synced" sub="/etc/cron.d/horeki-jobs" icon={Activity} tone="ok" className="anim-fade-up" style={{ animationDelay: "60ms" }} />
+        <Stat label="Host Crontab" value={cronMeta ? (cronMeta.synced ? "Synced" : "Not synced") : "…"} sub={cronMeta?.running ? "/etc/cron.d/horeki-jobs · daemon running" : cronMeta?.installed ? "/etc/cron.d/horeki-jobs · daemon stopped" : "cron package missing on host"} icon={Activity} tone={cronMeta?.running && cronMeta?.synced ? "ok" : "warn"} className="anim-fade-up" style={{ animationDelay: "60ms" }} />
         <Stat label="Executed" value={liveCrons.filter((c) => c.lastRun && c.lastRun !== "never").length} sub="with run history" icon={Clock} tone="info" className="anim-fade-up" style={{ animationDelay: "120ms" }} />
         <Stat label="Runner" value="Bash" sub="Live exit code & stdout" icon={RotateCcw} tone="ok" className="anim-fade-up" style={{ animationDelay: "180ms" }} />
       </div>
@@ -984,7 +996,6 @@ export function CronPage() {
                         onClick={async () => {
                           try {
                             const r = await apiFetch<{ ok: boolean; exitCode: number; stdout: string; stderr: string }>(`/api/crons/${c.id}/run`, { method: "POST" });
-                            p.updateCron(c.id, { lastRun: new Date().toISOString() });
                             setCronLogs({ cmd: c.command, code: r.exitCode, output: (r.stdout || r.stderr || "(no output)").trim() });
                             p.toast(r.ok ? "Cron executed (exit 0)" : `Exited (${r.exitCode})`, (r.stdout || r.stderr || "Done").slice(0, 140), r.ok ? "ok" : "warn");
                             await refreshCrons();
@@ -995,7 +1006,7 @@ export function CronPage() {
                       >
                         Run now
                       </Button>
-                      <IconBtn icon={c.status === "active" ? Pause : Play} label={c.status === "active" ? "Pause" : "Resume"} className="h-8 w-8" onClick={() => { const st = c.status === "active" ? "paused" : "active"; apiFetch(`/api/crons/${c.id}`, { method: "PATCH", body: JSON.stringify({ status: st }) }).then(() => { p.updateCron(c.id, { status: st }); void refreshCrons(); }).catch(() => {}); }} />
+                      <IconBtn icon={c.status === "active" ? Pause : Play} label={c.status === "active" ? "Pause" : "Resume"} className="h-8 w-8" onClick={() => { p.updateCron(c.id, { status: c.status === "active" ? "paused" : "active" }); }} />
                       <IconBtn icon={Trash2} label="Delete" className="h-8 w-8 hover:text-bad" onClick={() => setDel(c)} />
                     </div>
                   </Td>
@@ -1010,7 +1021,7 @@ export function CronPage() {
           </table>
         </div>
       </Card>
-      <Modal open={create} onClose={() => setCreate(false)} title="Add cron job" description="Synced to /etc/cron.d/horeki-jobs on the server." icon={Clock} footer={<><Button variant="ghost" onClick={() => setCreate(false)}>Cancel</Button><Button icon={Check} disabled={!exprOk} onClick={async () => { try { const r = await apiFetch<{ cron: CronJob }>("/api/crons", { method: "POST", body: JSON.stringify({ expr: expr.trim(), schedule: sched === "Custom…" ? expr.trim() : sched, command: cmd.trim(), notify }) }); if (r.cron) setLiveCrons((l) => [r.cron, ...l]); p.toast("Cron job saved", "Synced to /etc/cron.d/horeki-jobs", "ok"); setCreate(false); setCmd(""); } catch (err: any) { p.toast("Cron error", err.message, "bad"); } }}>Save job</Button></>}>
+      <Modal open={create} onClose={() => setCreate(false)} title="Add cron job" description="Synced to /etc/cron.d/horeki-jobs on the server." icon={Clock} footer={<><Button variant="ghost" onClick={() => setCreate(false)}>Cancel</Button><Button icon={Check} disabled={!exprOk} onClick={() => { p.addCron({ expr: expr.trim(), schedule: sched === "Custom…" ? expr.trim() : sched, command: cmd.trim(), notify }); p.toast("Cron job saved", "Synced to /etc/cron.d/horeki-jobs", "ok"); setCreate(false); setCmd(""); }}>Save job</Button></>}>
         <div className="space-y-4">
           <Field label="Schedule"><Select ariaLabel="Cron schedule preset" value={sched} onChange={(v) => { setSched(v); const s = SCHEDULES.find((x) => x.label === v); if (s && s.expr) setExpr(s.expr); }} options={SCHEDULES.map((s) => ({ value: s.label, label: s.label }))} /></Field>
           <Field label="Cron expression" hint="minute · hour · day · month · weekday (UTC)"><Input value={expr} onChange={(e) => { setExpr(e.target.value); setSched("Custom…"); }} className="font-mono" /></Field>
@@ -1021,7 +1032,7 @@ export function CronPage() {
       <Modal open={!!cronLogs} onClose={() => setCronLogs(null)} title={`Cron Output (exit ${cronLogs?.code ?? 0})`} description={cronLogs?.cmd} icon={Clock} size="md" footer={<Button onClick={() => setCronLogs(null)}>Close</Button>}>
         <pre className="rounded-xl border border-line bg-[#0b0f17] p-3 text-xs font-mono text-[#d7deeb] max-h-64 overflow-auto whitespace-pre-wrap">{cronLogs?.output}</pre>
       </Modal>
-      <ConfirmModal open={!!del} onClose={() => setDel(null)} onConfirm={() => { if (del) { p.deleteCron(del.id); setLiveCrons((l) => l.filter((x) => x.id !== del.id)); apiFetch(`/api/crons/${del.id}`, { method: "DELETE" }).catch(() => {}); } setDel(null); p.toast("Cron job deleted", "Removed from /etc/cron.d/horeki-jobs", "info"); }} title="Delete this cron job?" description={del?.command} />
+      <ConfirmModal open={!!del} onClose={() => setDel(null)} onConfirm={() => { if (del) p.deleteCron(del.id); setDel(null); p.toast("Cron job deleted", "Removed from /etc/cron.d/horeki-jobs", "info"); }} title="Delete this cron job?" description={del?.command} />
     </div>
   );
 }

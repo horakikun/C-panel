@@ -215,11 +215,15 @@ export function CloudflareScopedPanel({
     if (!tunnelHost.trim() || !tunnelService.trim() || savingTunnel) return;
     setSavingTunnel(true);
     try {
-      const res = await apiFetch<{ ok: boolean; dnsNote?: string }>("/api/cf/tunnel/routes", {
+      const res = await apiFetch<{ ok: boolean; dnsNote?: string; dnsOk?: boolean; dnsError?: string }>("/api/cf/tunnel/routes", {
         method: "POST",
         body: JSON.stringify({ hostname: tunnelHost.trim(), service: tunnelService.trim() }),
       });
-      toast("Tunnel route mapped", res.dnsNote || `${tunnelHost.trim()} → ${tunnelService.trim()}`, "ok");
+      if (res.dnsOk === false) {
+        toast("Tunnel route mapped, DNS CNAME failed", res.dnsError || res.dnsNote || "Token ko DNS:Edit permission do, ya CNAME manually banao", "warn");
+      } else {
+        toast("Tunnel route mapped", res.dnsNote || `${tunnelHost.trim()} → ${tunnelService.trim()}`, "ok");
+      }
       await Promise.all([loadTunnelRoutes(), loadDns()]);
     } catch (err) {
       toast("Tunnel mapping failed", errorMessage(err), "bad");

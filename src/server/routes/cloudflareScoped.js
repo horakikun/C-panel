@@ -1,4 +1,4 @@
-import { cfFetch } from '../lib/cloudflare.js';
+import { cfFetch, discoverCloudflareIds } from '../lib/cloudflare.js';
 
 const FQDN_RE = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
 const ALLOWED_DNS_TYPES = new Set(['A', 'AAAA', 'CNAME', 'TXT', 'MX']);
@@ -84,6 +84,39 @@ export function registerScopedCloudflareRoutes(app, { requireAuth, loadState, sa
       accountId: String(cf.accountId || '').trim(),
       tunnelId: String(cf.tunnelId || '').trim(),
     };
+  }
+
+  // When the admin never filled the Shared Tunnel Configuration (Account ID /
+  // Tunnel ID blank), scoped routes used to fail hard. Try auto-discovery
+  // from the stored token first and persist whatever was found, so tenant
+  // tunnel mapping works as soon as the token has Account/Tunnel read access.
+  async function ensureCfCreds(state) {
+    const creds = getCfCreds(state);
+    if (creds.token && (!creds.accountId || !creds.tunnelId)) {
+      const discovered = await discoverCloudflareIds(creds.token, creds);
+      if (discovered.accountId !== creds.accountId || discovered.tunnelId !== creds.tunnelId) {
+        state.cloudflare = {
+          ...(state.cloudflare || {}),
+          accountId: discovered.accountId,
+          tunnelId: discovered.tunnelId,
+        };
+        saveState(state);
+      }
+      return {
+        token: creds.token,
+        accountId: discovered.accountId,
+        tunnelId: discovered.tunnelId,
+        discoveryErrors: discovered.errors,
+      };
+    }
+    return { ...creds, discoveryErrors: [] };
+  }
+
+  function tunnelNotConfiguredError(discoveryErrors) {
+    const detail = Array.isArray(discoveryErrors) && discoveryErrors.length
+      ? ` Auto-detect: ${discoveryErrors.join(' · ')}`
+      : ' Enter them under Cloudflare → Shared Tunnel Configuration.';
+    return `Cloudflare Account ID and Tunnel ID are not configured.${detail} The token also needs Account/Tunnel read permission for auto-detection.`;
   }
 
   // ── 1. GET /api/cf/dns?domain=<domain> ──
@@ -312,12 +345,20 @@ export function registerScopedCloudflareRoutes(app, { requireAuth, loadState, sa
   // ── 5. GET /api/cf/tunnel/routes ──
   app.get('/api/cf/tunnel/routes', requireAuth, async (req, res) => {
     const state = loadState();
-    const { token, accountId, tunnelId } = getCfCreds(state);
+    const { token, accountId, tunnelId, discoveryErrors } = await ensureCfCreds(state);
     if (!token) {
       return res.json({ ok: true, configured: false, routes: [], reason: 'Cloudflare token not configured' });
     }
     if (!accountId || !tunnelId) {
-      return res.json({ ok: true, configured: false, routes: [], reason: 'Account ID and Tunnel ID not configured by admin' });
+      return res.json({
+        ok: true,
+        configured: false,
+        routes: [],
+        accountId,
+        tunnelId,
+        discoveryErrors,
+        reason: tunnelNotConfiguredError(discoveryErrors),
+      });
     }
 
     const cfgRes = await cfFetch(
@@ -358,9 +399,12 @@ export function registerScopedCloudflareRoutes(app, { requireAuth, loadState, sa
     }
 
     const state = loadState();
-    const { token, accountId, tunnelId } = getCfCreds(state);
-    if (!token || !accountId || !tunnelId) {
-      return res.status(400).json({ error: 'Cloudflare Token, Account ID, and Tunnel ID must be configured by admin first' });
+    const { token, accountId, tunnelId, discoveryErrors } = await ensureCfCreds(state);
+    if (!token) {
+      return res.status(400).json({ error: 'Cloudflare API token is not connected by the server administrator yet' });
+    }
+    if (!accountId || !tunnelId) {
+      return res.status(400).json({ error: tunnelNotConfiguredError(discoveryErrors) });
     }
 
     const cfgRes = await cfFetch(
@@ -393,8 +437,12 @@ export function registerScopedCloudflareRoutes(app, { requireAuth, loadState, sa
       return res.status(putRes.status || 502).json({ error: putRes.message });
     }
 
-    // Best-effort CNAME upsert (<hostname> -> <tunnelId>.cfargotunnel.com) when matching zone exists
+    // Best-effort CNAME upsert (<hostname> -> <tunnelId>.cfargotunnel.com) when matching zone exists.
+    // The result is checked now: previously a failed upsert (e.g. token without
+    // DNS:Edit) still reported "Created CNAME", hiding the real problem.
     let dnsNote = '';
+    let dnsOk = true;
+    let dnsError = '';
     if (b.createDns !== false) {
       const zRes = await resolveZoneForDomain(token, hostname);
       if (zRes.ok) {
@@ -403,27 +451,32 @@ export function registerScopedCloudflareRoutes(app, { requireAuth, loadState, sa
           `/zones/${encodeURIComponent(zRes.zone.id)}/dns_records?name=${encodeURIComponent(hostname)}`,
           { token }
         );
-        const existingRec = Array.isArray(listRes.result) ? listRes.result[0] : null;
-        if (existingRec?.id) {
-          await cfFetch(`/zones/${encodeURIComponent(zRes.zone.id)}/dns_records/${encodeURIComponent(existingRec.id)}`, {
-            token,
-            method: 'PATCH',
-            body: { type: 'CNAME', name: hostname, content: targetCname, proxied: true, ttl: 1 },
-          });
-          dnsNote = `Updated CNAME → ${targetCname}`;
+        const existingRec = listRes.ok && Array.isArray(listRes.result) ? listRes.result[0] : null;
+        const upsertRes = existingRec?.id
+          ? await cfFetch(`/zones/${encodeURIComponent(zRes.zone.id)}/dns_records/${encodeURIComponent(existingRec.id)}`, {
+              token,
+              method: 'PATCH',
+              body: { type: 'CNAME', name: hostname, content: targetCname, proxied: true, ttl: 1 },
+            })
+          : await cfFetch(`/zones/${encodeURIComponent(zRes.zone.id)}/dns_records`, {
+              token,
+              method: 'POST',
+              body: { type: 'CNAME', name: hostname, content: targetCname, proxied: true, ttl: 1 },
+            });
+        if (upsertRes.ok) {
+          dnsNote = `${existingRec?.id ? 'Updated' : 'Created'} CNAME → ${targetCname}`;
         } else {
-          await cfFetch(`/zones/${encodeURIComponent(zRes.zone.id)}/dns_records`, {
-            token,
-            method: 'POST',
-            body: { type: 'CNAME', name: hostname, content: targetCname, proxied: true, ttl: 1 },
-          });
-          dnsNote = `Created CNAME → ${targetCname}`;
+          dnsOk = false;
+          dnsError = `CNAME ${existingRec?.id ? 'update' : 'create'} failed: ${upsertRes.message} — token needs DNS:Edit permission for this zone`;
+          dnsNote = dnsError;
         }
+      } else {
+        dnsNote = `No matching Cloudflare zone for ${hostname} — create the CNAME → ${tunnelId}.cfargotunnel.com manually`;
       }
     }
 
     saveState(state);
-    res.status(201).json({ ok: true, route: newRule, dnsNote });
+    res.status(201).json({ ok: true, route: newRule, dnsNote, dnsOk, dnsError: dnsError || undefined });
   });
 
   // ── 7. DELETE /api/cf/tunnel/routes?hostname=<host> ──
@@ -437,9 +490,12 @@ export function registerScopedCloudflareRoutes(app, { requireAuth, loadState, sa
     }
 
     const state = loadState();
-    const { token, accountId, tunnelId } = getCfCreds(state);
-    if (!token || !accountId || !tunnelId) {
-      return res.status(400).json({ error: 'Cloudflare Token, Account ID, and Tunnel ID must be configured by admin first' });
+    const { token, accountId, tunnelId, discoveryErrors } = await ensureCfCreds(state);
+    if (!token) {
+      return res.status(400).json({ error: 'Cloudflare API token is not connected by the server administrator yet' });
+    }
+    if (!accountId || !tunnelId) {
+      return res.status(400).json({ error: tunnelNotConfiguredError(discoveryErrors) });
     }
 
     const cfgRes = await cfFetch(

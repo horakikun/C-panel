@@ -47,8 +47,14 @@ export function errorHints(err: unknown): string[] {
   const msg = errorMessage(err, "").toLowerCase();
   const hints: string[] = [];
   if (msg.includes("401") || msg.includes("unauthorized") || msg.includes("invalid credentials") || msg.includes("invalid token")) {
-    hints.push("Check the token is valid and has Zone:Read, DNS:Edit and Cloudflare Tunnel:Edit permissions.");
+    hints.push("Check the token is valid and has Zone:Read, DNS:Edit, Cloudflare Tunnel:Edit and Analytics:Read permissions.");
     hints.push("If you rotated the token in Cloudflare, disconnect and paste the new one.");
+  }
+  if (msg.includes("analytics")) {
+    hints.push("Traffic monitoring GraphQL needs the Analytics:Read permission on the token — DNS reads can work fine without it, which is why the DNS table loads but traffic shows an error.");
+  }
+  if (msg.includes("dns:edit") || msg.includes("dns_records") || msg.includes("dns: edit")) {
+    hints.push("Adding/updating DNS records needs DNS:Edit on this zone — a read-only token loads the table but every write fails with 403.");
   }
   if (msg.includes("403") || msg.includes("forbidden") || msg.includes("permission")) {
     hints.push("The token is authenticated but lacks a required permission for this zone/account.");
