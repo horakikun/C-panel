@@ -5,7 +5,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFileSync, execSync, spawn, spawnSync } from 'node:child_process';
 import { collectMetrics, collectProcesses, collectServices, getLogSources, readLogs } from './monitoring.js';
-import { sanitizeToken, validateToken, cfFetch } from './lib/cloudflare.js';
+import { sanitizeToken, validateToken, cfFetch, discoverCloudflareIds } from './lib/cloudflare.js';
 import { detectDropCaches, dropPageCaches } from './lib/dropCaches.js';
 import { registerAiRoutes } from './routes/ai.js';
 import { registerDatabaseRoutes } from './routes/databases.js';
@@ -18,6 +18,7 @@ import { registerMailRoutes } from './routes/mailOps.js';
 import { registerDevToolsRoutes } from './routes/devTools.js';
 import { registerAppInstallerRoutes } from './routes/appInstaller.js';
 import { registerBillingRoutes } from './routes/billing.js';
+import { registerAccountRoutes } from './routes/account.js';
 import { getWorkspaceInodeStats } from './lib/cgroups.js';
 
 
@@ -231,6 +232,22 @@ let lastIpCheck = 0;
 function getServerIps() {
   const now = Date.now();
   if (cachedIps && now - lastIpCheck < 300_000) return cachedIps;
+
+  // Explicit override wins: behind NAT/LXC the container IP is not the
+  // public one, and a wrong IP silently breaks MX/SPF for mail.
+  const envIp = String(process.env.HOREKI_PUBLIC_IP || '').trim();
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(envIp)) {
+    let envLocal = '127.0.0.1';
+    const nets0 = os.networkInterfaces();
+    outer0: for (const name of Object.keys(nets0)) {
+      for (const net of nets0[name] || []) {
+        if (net.family === 'IPv4' && !net.internal) { envLocal = net.address; break outer0; }
+      }
+    }
+    cachedIps = { publicIpv4: envIp, localIpv4: envLocal };
+    lastIpCheck = now;
+    return cachedIps;
+  }
 
   let localIpv4 = '127.0.0.1';
   const nets = os.networkInterfaces();
@@ -2613,33 +2630,26 @@ app.get('/api/cloudflare', requireAuth, async (req, res) => {
     const zonesRes = await cfApi(cfToken, '/zones?per_page=50');
     const zones = (zonesRes.result || []).map((z) => ({ id: z.id, name: z.name, status: z.status }));
 
-    // Auto-discover Account ID and existing Cloudflare Tunnels when missing
-    let resolvedAccountId = accountId;
-    let resolvedTunnelId = tunnelId;
-    let cfTunnels = [];
-    if (!resolvedAccountId) {
-      const accRes = await cfApi(cfToken, '/accounts?per_page=10').catch(() => ({ result: [] }));
-      resolvedAccountId = accRes.result?.[0]?.id || '';
-    }
-    if (resolvedAccountId) {
-      const tunRes = await cfApi(cfToken, `/accounts/${encodeURIComponent(resolvedAccountId)}/cfd_tunnel?is_deleted=false&per_page=20`).catch(() => ({ result: [] }));
-      cfTunnels = (tunRes.result || []).map((t) => ({ id: t.id, name: t.name, status: t.status || 'active' }));
-      if (!resolvedTunnelId && cfTunnels.length > 0) {
-        resolvedTunnelId = cfTunnels[0].id;
-      }
-      if (resolvedAccountId !== accountId || resolvedTunnelId !== tunnelId) {
-        state.cloudflare = { ...(state.cloudflare || {}), accountId: resolvedAccountId, tunnelId: resolvedTunnelId };
-        saveState(state);
-      }
+    // Auto-discover Account ID + Tunnel ID when missing. Discovery errors are
+    // returned to the panel (discoveryErrors) instead of being swallowed, so
+    // blank Shared Tunnel fields always come with an actionable reason
+    // (usually a missing Account/Tunnel permission on the token).
+    const discovered = await discoverCloudflareIds(cfToken, { accountId, tunnelId });
+    const resolvedAccountId = discovered.accountId;
+    const resolvedTunnelId = discovered.tunnelId;
+    if (resolvedAccountId !== accountId || resolvedTunnelId !== tunnelId) {
+      state.cloudflare = { ...(state.cloudflare || {}), accountId: resolvedAccountId, tunnelId: resolvedTunnelId };
+      saveState(state);
     }
 
-    const mergedTunnels = cfTunnels.length ? cfTunnels : (state.cloudflare?.tunnels || []);
+    const mergedTunnels = discovered.tunnels.length ? discovered.tunnels : (state.cloudflare?.tunnels || []);
     return res.json({
       connected: true,
       tokenMask,
       accountId: resolvedAccountId,
       tunnelId: resolvedTunnelId,
       tunnelConfigured: Boolean(cfToken && resolvedAccountId && resolvedTunnelId),
+      discoveryErrors: discovered.errors,
       verified: true,
       zones,
       tunnels: mergedTunnels,
@@ -2678,16 +2688,24 @@ app.post('/api/cloudflare/token', requireAuth, async (req, res) => {
   try {
     await cfApi(token, '/user/tokens/verify');
     const zonesRes = await cfApi(token, '/zones?per_page=50').catch(() => ({ result: [] }));
-    let resolvedAccountId = accountId;
-    let resolvedTunnelId = tunnelId;
-    if (!resolvedAccountId) {
-      const accRes = await cfApi(token, '/accounts?per_page=10').catch(() => ({ result: [] }));
-      resolvedAccountId = accRes.result?.[0]?.id || '';
+    const discovered = await discoverCloudflareIds(token, { accountId, tunnelId });
+    const resolvedAccountId = discovered.accountId;
+    const resolvedTunnelId = discovered.tunnelId;
+
+    // Permission probes: a token can verify yet lack DNS:Edit / Tunnel edit,
+    // which used to surface only later as silently-failing DNS writes.
+    // Probe read access now and warn upfront (frontend toast shows `warning`).
+    const warnings = [...discovered.errors];
+    const firstZone = (zonesRes.result || [])[0];
+    if (firstZone) {
+      const dnsProbe = await cfFetch(`/zones/${encodeURIComponent(firstZone.id)}/dns_records?per_page=1`, { token });
+      if (!dnsProbe.ok) {
+        warnings.push(`DNS access probe failed (${dnsProbe.message}) — token needs DNS:Edit permission for zone ${firstZone.name}; DNS records will be read-only until then`);
+      }
+    } else if (warnings.length === 0) {
+      warnings.push('Token verified but no zones are accessible — token needs Zone:Read permission');
     }
-    if (resolvedAccountId && !resolvedTunnelId) {
-      const tunRes = await cfApi(token, `/accounts/${encodeURIComponent(resolvedAccountId)}/cfd_tunnel?is_deleted=false&per_page=20`).catch(() => ({ result: [] }));
-      resolvedTunnelId = tunRes.result?.[0]?.id || '';
-    }
+
     const state = loadState();
     state.cloudflare = {
       ...(state.cloudflare || {}),
@@ -2701,6 +2719,10 @@ app.post('/api/cloudflare/token', requireAuth, async (req, res) => {
       tokenMask: `${token.slice(0, 4)}…${token.slice(-4)}`,
       accountId: state.cloudflare.accountId || '',
       tunnelId: state.cloudflare.tunnelId || '',
+      tunnels: discovered.tunnels,
+      discoveryErrors: discovered.errors,
+      warning: warnings.length ? warnings.join(' · ') : undefined,
+      warnings,
       zoneCount: (zonesRes.result || []).length
     });
   } catch (err) {
@@ -2708,14 +2730,33 @@ app.post('/api/cloudflare/token', requireAuth, async (req, res) => {
   }
 });
 
-app.put('/api/cloudflare/tunnel-config', requireAuth, (req, res) => {
+app.put('/api/cloudflare/tunnel-config', requireAuth, async (req, res) => {
   if (req.user?.role === 'subuser') return res.status(403).json({ error: 'Admin access required' });
   const accountId = String(req.body?.accountId ?? '').trim().replace(/[^a-zA-Z0-9-]/g, '');
   const tunnelId = String(req.body?.tunnelId ?? '').trim().replace(/[^a-zA-Z0-9-]/g, '');
   const state = loadState();
-  state.cloudflare = { ...(state.cloudflare || {}), accountId, tunnelId };
+  // Blank fields must never wipe IDs that were auto-discovered/saved earlier
+  // (the panel used to save empty strings over good ones). Blank = keep the
+  // stored value, then try auto-discovery with the stored token.
+  let resolvedAccountId = accountId || String(state.cloudflare?.accountId || '');
+  let resolvedTunnelId = tunnelId || String(state.cloudflare?.tunnelId || '');
+  let discoveryErrors = [];
+  const cfToken = String(state.cloudflare?.token || '').trim();
+  if (cfToken && (!resolvedAccountId || !resolvedTunnelId)) {
+    const discovered = await discoverCloudflareIds(cfToken, { accountId: resolvedAccountId, tunnelId: resolvedTunnelId });
+    resolvedAccountId = discovered.accountId;
+    resolvedTunnelId = discovered.tunnelId;
+    discoveryErrors = discovered.errors;
+  }
+  state.cloudflare = { ...(state.cloudflare || {}), accountId: resolvedAccountId, tunnelId: resolvedTunnelId };
   saveState(state);
-  res.json({ ok: true, accountId, tunnelId });
+  res.json({
+    ok: true,
+    accountId: resolvedAccountId,
+    tunnelId: resolvedTunnelId,
+    tunnelConfigured: Boolean(cfToken && resolvedAccountId && resolvedTunnelId),
+    discoveryErrors,
+  });
 });
 
 app.post('/api/cloudflare/verify', requireAuth, async (req, res) => {
@@ -2893,6 +2934,11 @@ registerMailRoutes(app, { requireAuth, loadState, saveState, getServerIps, DATA_
 registerDevToolsRoutes(app, { requireAuth, loadState, saveState, DATA_DIR });
 registerAppInstallerRoutes(app, { requireAuth, loadState, saveState, DATA_DIR });
 registerBillingRoutes(app, { requireAuth, loadState, saveState, hashPasswordScrypt, DATA_DIR });
+// Account/security routes (SSL audit, 2FA TOTP, IP allow-list, API tokens,
+// /api/panel/info). NOTE: account.js no longer registers /api/mail/* —
+// mailOps (registered above) owns the mail stack, so mail routes exist in
+// exactly one place. This registration was previously missing entirely.
+registerAccountRoutes(app, { requireAuth, loadState, saveState, getClientIp });
 
 function recordBackendCrash(source, err) {
   try {

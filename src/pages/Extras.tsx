@@ -10,6 +10,15 @@ import type { Backup, CronJob, EmailAccount } from "../types";
 import { Badge, Button, Card, CardHeader, ConfirmModal, CopyButton, Field, IconBtn, Input, KV, Modal, PageHeader, PasswordInput, Progress, RadioCard, Select, Stat, Td, Th, Toggle, StrengthMeter } from "../components/ui";
 
 /* ════════════════════════ Email (Commercial Mail + SnappyMail + Relay + DKIM + Gmail Connect) ════════════════════════ */
+interface MailDnsCheck {
+  domain: string;
+  mx: { ok: boolean; records: string[]; detail: string };
+  mailA: { ok: boolean; values: string[] };
+  spf: { ok: boolean; value: string | null };
+  dkim: { ok: boolean };
+  dmarc: { ok: boolean };
+}
+
 interface MailStatusData {
   postfix: string;
   dovecot: string;
@@ -19,6 +28,21 @@ interface MailStatusData {
   webmailUrl: string;
   nginxWebmailRoute: boolean;
   queue: number;
+  queueInfo?: { count: number; entries: Array<{ id: string; sender: string; to: string[]; reasons: string[] }> };
+  listeners?: Record<string, boolean>;
+  outboundPort25?: boolean | null;
+  dns?: MailDnsCheck[];
+  dkimSigning?: boolean;
+  virtualTransport?: string;
+  transportOk?: boolean;
+  virtualDomains?: string;
+  routingOk?: boolean;
+  maildirPermsOk?: boolean;
+  milterChain?: string;
+  vmailUser?: boolean;
+  publicIp?: string;
+  publicIpOverride?: string;
+  ipLooksPrivate?: boolean;
   vmailRoot: string;
   ips?: { publicIpv4?: string; localIpv4?: string };
   relay?: {
@@ -56,6 +80,7 @@ export function EmailPage() {
     : [...new Set([...p.domains.map((d) => d.name), ...p.emails.map((e) => e.domain)].filter(Boolean))];
 
   const [mailStatus, setMailStatus] = useState<MailStatusData | null>(null);
+  const [mailStatusError, setMailStatusError] = useState<string | null>(null);
   const [statusLoading, setStatusLoading] = useState(true);
   const [setupBusy, setSetupBusy] = useState(false);
 
@@ -77,6 +102,17 @@ export function EmailPage() {
   const [wmBody, setWmBody] = useState("");
   const [wmSending, setWmSending] = useState(false);
 
+  // Mail diagnostics (listeners / queue / DNS / test / logs / public IP)
+  const [testOpen, setTestOpen] = useState(false);
+  const [testTo, setTestTo] = useState("");
+  const [testBusy, setTestBusy] = useState(false);
+  const [testResult, setTestResult] = useState<any>(null);
+  const [showLogs, setShowLogs] = useState(false);
+  const [mailLogs, setMailLogs] = useState<string[]>([]);
+  const [logsBusy, setLogsBusy] = useState(false);
+  const [flushBusy, setFlushBusy] = useState(false);
+  const [pubIpInput, setPubIpInput] = useState("");
+
   const openBuiltInWebmail = async (acc: EmailAccount) => {
     setWebmailBox(acc);
     setWmTab("inbox");
@@ -96,11 +132,19 @@ export function EmailPage() {
     if (!webmailBox || !wmTo.trim() || !wmBody.trim() || wmSending) return;
     setWmSending(true);
     try {
-      const res = await apiFetch<{ delivered: boolean; method: string }>(`/api/mail/${encodeURIComponent(webmailBox.id)}/send`, {
+      const res = await apiFetch<{ delivered: boolean; deferred?: boolean; bounced?: boolean; reason?: string; method: string }>(`/api/mail/${encodeURIComponent(webmailBox.id)}/send`, {
         method: "POST",
         body: JSON.stringify({ to: wmTo.trim(), subject: wmSubject.trim() || "(no subject)", body: wmBody }),
       });
-      p.toast(res.delivered ? "Email sent via Postfix" : "Saved to Sent folder", `${webmailBox.address} → ${wmTo.trim()} (${res.method})`, res.delivered ? "ok" : "info");
+      if (res.bounced) {
+        p.toast("Mail bounced by remote server", res.reason || `${webmailBox.address} → ${wmTo.trim()}`, "bad");
+      } else if (res.deferred) {
+        // Accepted into the local queue but NOT delivered — say so plainly
+        // (this used to show a green "sent" while mail sat stuck forever).
+        p.toast("Mail stuck in queue — not delivered yet", res.reason || "Postfix queue me deferred hai — Live Mail Stack dekho", "warn");
+      } else {
+        p.toast(res.delivered ? "Email sent via Postfix" : "Saved to Sent folder", `${webmailBox.address} → ${wmTo.trim()} (${res.method})`, res.delivered ? "ok" : "info");
+      }
       setWmTo("");
       setWmSubject("");
       setWmBody("");
@@ -128,23 +172,26 @@ export function EmailPage() {
 
   const loadMailStatus = async () => {
     setStatusLoading(true);
+    setMailStatusError(null);
     try {
       const s = await apiFetch<MailStatusData>("/api/mail/status");
       setMailStatus(s);
+      setPubIpInput(s.publicIpOverride || s.publicIp || "");
       if (s.relay) {
         setRelayProvider(s.relay.provider || "none");
         setRelayHost(s.relay.host || "");
         setRelayPort(String(s.relay.port || 587));
         setRelayUser(s.relay.username || "");
       }
-    } catch {
-      /* ignore */
+    } catch (err: any) {
+      // Previously swallowed: a dead backend rendered "…" forever and the
+      // built-in webmail silently became a dummy preview.
+      setMailStatus(null);
+      setMailStatusError(err?.message || "Mail status API unreachable");
     } finally {
       setStatusLoading(false);
     }
-  };
-
-  const loadDnsAuth = async (targetDom: string) => {
+  };const loadDnsAuth = async (targetDom: string) => {
     if (!targetDom) {
       setAuthRecords([]);
       return;
@@ -239,11 +286,104 @@ export function EmailPage() {
         { method: "POST", body: JSON.stringify({ domain: dnsDomain }) }
       );
       const okCount = (res.results || []).filter((r) => r.ok).length;
-      p.toast("DNS Auth pushed to Cloudflare", `${okCount}/${res.results?.length || 0} records synced on ${res.zone}`, res.ok ? "ok" : "warn");
+      const firstErr = (res.results || []).find((r) => !r.ok);
+      p.toast(
+        "DNS Auth pushed to Cloudflare",
+        firstErr
+          ? `${okCount}/${res.results?.length || 0} records synced on ${res.zone} — failed: ${firstErr.type} ${firstErr.name}: ${firstErr.error || "unknown error"} (token ko Zone:Read + DNS:Edit hona chahiye)`
+          : `${okCount}/${res.results?.length || 0} records synced on ${res.zone}`,
+        res.ok ? "ok" : "warn"
+      );
+      await loadMailStatus();
+      await loadDnsAuth(dnsDomain);
     } catch (err: any) {
       p.toast("Cloudflare push failed", err?.message || "Could not push DNS records", "bad");
     } finally {
       setPushingDns(false);
+    }
+  };
+
+  const handleTestSend = async () => {
+    setTestBusy(true);
+    try {
+      const res = await apiFetch<any>("/api/mail/test", { method: "POST", body: JSON.stringify({ to: testTo.trim() || undefined }) });
+      setTestResult(res);
+      if (res.localDelivered === true) p.toast("Local delivery works", "Mail Postfix → Dovecot → Maildir tak gaya ✓", "ok");
+      else if (res.localDelivered === false) p.toast("Local delivery FAILED", "Mail mailbox tak nahi pahuncha — Mail Logs dekho", "bad");
+      else if (res.bounced) p.toast("Mail bounced", res.reason || "Remote server ne reject kiya", "bad");
+      else if (res.deferred) p.toast("Mail stuck in queue", res.reason || "Deferred — Live Mail Stack me reason hai", "warn");
+      else if (res.delivered) p.toast("Test mail delivered", `${res.from} → ${res.to} (${res.method})`, "ok");
+      else p.toast("Test mail queued", `${res.from} → ${res.to}`, "info");
+      await loadMailStatus();
+    } catch (err: any) {
+      setTestResult({ error: err?.message || "Test failed" });
+      p.toast("Test failed", err?.message || "Could not send test mail", "bad");
+    } finally {
+      setTestBusy(false);
+    }
+  };
+
+  const handleFlushQueue = async () => {
+    setFlushBusy(true);
+    try {
+      await apiFetch("/api/mail/flush", { method: "POST" });
+      p.toast("Queue flushed", "Deferred mail retry shuru — atki mail ka reason Live Mail Stack me dikhega", "ok");
+      await loadMailStatus();
+    } catch (err: any) {
+      p.toast("Flush failed", err?.message || "postqueue -f failed", "bad");
+    } finally {
+      setFlushBusy(false);
+    }
+  };
+
+  const loadMailLogs = async () => {
+    setLogsBusy(true);
+    try {
+      const res = await apiFetch<{ lines: string[] }>("/api/mail/logs?lines=80");
+      setMailLogs(res.lines || []);
+    } catch (err: any) {
+      p.toast("Logs failed", err?.message || "Could not load mail logs", "bad");
+    } finally {
+      setLogsBusy(false);
+    }
+  };
+
+  const handleSavePublicIp = async () => {
+    try {
+      await apiFetch("/api/mail/public-ip", { method: "PUT", body: JSON.stringify({ ip: pubIpInput.trim() }) });
+      p.toast("Public IP saved", pubIpInput.trim() ? `MX/SPF ab ${pubIpInput.trim()} use karega — DNS records regenerate karke push karo` : "Override clear — auto-detection wapas on", "ok");
+      await loadMailStatus();
+      if (dnsDomain) await loadDnsAuth(dnsDomain);
+    } catch (err: any) {
+      p.toast("Save failed", err?.message || "Invalid IP address", "bad");
+    }
+  };
+
+  const handleDeleteQueueEntry = async (id: string) => {
+    try {
+      await apiFetch(`/api/mail/queue/${encodeURIComponent(id)}`, { method: "DELETE" });
+      p.toast("Queue entry deleted", id, "info");
+      await loadMailStatus();
+    } catch (err: any) {
+      p.toast("Delete failed", err?.message || "postsuper failed", "bad");
+    }
+  };
+
+  const [fixTransportBusy, setFixTransportBusy] = useState(false);
+  const handleFixTransport = async () => {
+    setFixTransportBusy(true);
+    try {
+      const res = await apiFetch<{ changed: boolean; notes: string[]; virtualTransport?: string }>("/api/mail/fix-transport", { method: "POST" });
+      p.toast(
+        res.changed ? "Transport fixed" : "Transport already correct",
+        res.notes?.length ? res.notes.join(" · ") : "Postfix Dovecot LMTP par hai — atki mail retry ho gayi",
+        "ok"
+      );
+      await loadMailStatus();
+    } catch (err: any) {
+      p.toast("Fix failed", err?.message || "Transport fix nahi hua — Setup Webmail chalao", "bad");
+    } finally {
+      setFixTransportBusy(false);
     }
   };
 
@@ -310,9 +450,9 @@ export function EmailPage() {
         <Stat
           label="Mail Queue"
           value={mailStatus ? mailStatus.queue : "—"}
-          sub={mailStatus?.webmail === "snappymail" ? "SnappyMail /webmail/ ready" : "Webmail pending setup"}
+          sub={mailStatus?.queueInfo && mailStatus.queueInfo.count > 0 ? `${mailStatus.queueInfo.count} stuck in queue` : mailStatus?.webmail === "snappymail" ? "SnappyMail /webmail/ ready" : "Webmail pending setup"}
           icon={Upload}
-          tone={mailStatus?.webmail === "snappymail" ? "ok" : "neutral"}
+          tone={mailStatus?.queueInfo && mailStatus.queueInfo.count > 0 ? "warn" : mailStatus?.webmail === "snappymail" ? "ok" : "neutral"}
           className="anim-fade-up"
           style={{ animationDelay: "180ms" }}
         />
@@ -387,6 +527,13 @@ export function EmailPage() {
             actions={<Badge tone={toneForSvc(mailStatus?.postfix)}>{mailStatus?.postfix || "checking"}</Badge>}
           />
           <div className="px-5 pb-5 space-y-3">
+            {mailStatusError && (
+              <div className="rounded-xl border border-bad/40 bg-bad/10 px-3.5 py-3 text-xs text-fg-2 space-y-1.5">
+                <p className="font-semibold text-bad flex items-center gap-1.5"><AlertTriangle className="h-3.5 w-3.5" /> Mail API unreachable</p>
+                <p className="font-mono text-[11px] break-words">{mailStatusError}</p>
+                <p className="text-fg-3">Backend (horeki-api) running hai? Server par check karo: <span className="font-mono text-fg-2">sudo systemctl status horeki-api</span> — jab tak API down hai, mail sirf preview state mein dikhega.</p>
+              </div>
+            )}
             <div className="rounded-xl border border-line bg-field px-4 py-1">
               <KV k="Postfix (SMTP)" v={mailStatus?.postfix || "—"} />
               <KV k="Dovecot (IMAP)" v={mailStatus?.dovecot || "—"} />
@@ -394,8 +541,92 @@ export function EmailPage() {
               <KV k="Nginx /webmail/" v={mailStatus?.nginxWebmailRoute ? "routed" : "pending"} />
               <KV k="Rspamd Filter" v={mailStatus?.rspamd || "—"} />
               <KV k="OpenDKIM" v={mailStatus?.opendkim || "—"} />
+              <KV k="DKIM Signing" v={mailStatus ? (mailStatus.dkimSigning ? "on (milter)" : "OFF — outgoing unsigned") : "—"} />
+              <KV k="Mail Transport" v={mailStatus ? (mailStatus.virtualTransport || "(empty — direct Maildir)") : "—"} mono />
+              <KV k="Maildir Perms" v={!mailStatus ? "—" : !mailStatus.vmailUser ? "—" : mailStatus.maildirPermsOk ? "vmail ✓" : "BLOCKED (root-owned)"} />
+              <KV k="Outbound :25" v={!mailStatus ? "—" : mailStatus.relay?.configured ? "via relay (587)" : mailStatus.outboundPort25 === null ? "…" : mailStatus.outboundPort25 ? "reachable" : "BLOCKED"} />
+              <KV k="Public IP (MX/SPF)" v={mailStatus?.publicIp || serverIp} mono />
               <KV k="SMTP Relay" v={mailStatus?.relay?.configured ? `${mailStatus.relay.provider} (${mailStatus.relay.host})` : "Direct"} />
             </div>
+            {mailStatus?.listeners && (
+              <div className="flex flex-wrap gap-1.5">
+                {([["25", "SMTP"], ["587", "Submission"], ["465", "SMTPS"], ["143", "IMAP"], ["993", "IMAPS"]] as const).map(([port, label]) => (
+                  <Badge key={port} tone={mailStatus.listeners?.[port] ? "ok" : "bad"}>{label} {port} {mailStatus.listeners?.[port] ? "✓" : "✗"}</Badge>
+                ))}
+              </div>
+            )}
+            {mailStatus && mailStatus.routingOk === false && (
+              <div className="rounded-xl border border-bad/40 bg-bad/10 px-3.5 py-3 text-xs space-y-1.5">
+                <p className="font-semibold text-bad flex items-center gap-1.5"><AlertTriangle className="h-3.5 w-3.5" /> Postfix routing galat hai — mail local deliver nahi ho rahi</p>
+                <p className="text-fg-2">Transport: <span className="font-mono text-fg">{mailStatus.virtualTransport || "(empty)"}</span> · Virtual domains: <span className="font-mono text-fg">{mailStatus.virtualDomains || "(empty)"}</span>. Sahi hona chahiye <span className="font-mono text-fg">lmtp:unix:private/lmtp</span> + <span className="font-mono text-fg">hash:/etc/postfix/virtual_mailbox_domains</span>. Galat routing par Postfix apne hi domain ki mail bahar MX par bhejta hai ("connect to mail.&lt;domain&gt;:25 timed out") ya defer kar deta hai. Fix dabao — panel routing, transport_maps aur 587/465 sab heal karke atki mail retry karega.</p>
+                {!isSubuser && (
+                  <Button size="sm" variant="outline" icon={RefreshCw} loading={fixTransportBusy} onClick={() => void handleFixTransport()}>
+                    Fix Transport
+                  </Button>
+                )}
+              </div>
+            )}
+            {mailStatus && mailStatus.vmailUser && mailStatus.maildirPermsOk === false && (
+              <div className="rounded-xl border border-bad/40 bg-bad/10 px-3.5 py-3 text-xs space-y-1.5">
+                <p className="font-semibold text-bad flex items-center gap-1.5"><AlertTriangle className="h-3.5 w-3.5" /> Maildir permissions blocked hain — local delivery fail ho rahi hai</p>
+                <p className="text-fg-2">Dovecot logs me <span className="font-mono text-fg-3">"Permission denied"</span> aa raha hai kyunki <span className="font-mono text-fg">/var/mail/vhosts</span> vmail user ke liye accessible nahi hai (root-owned). Isiliye apne hi mailboxes ki mail queue me atki hai. Fix dabao — ownership sahi karke atki mail retry hogi.</p>
+                {!isSubuser && (
+                  <Button size="sm" variant="outline" icon={RefreshCw} loading={fixTransportBusy} onClick={() => void handleFixTransport()}>
+                    Fix Transport &amp; Permissions
+                  </Button>
+                )}
+              </div>
+            )}
+            {mailStatus && mailStatus.dkimSigning === false && mailStatus.opendkim && mailStatus.opendkim !== "not installed" && p.emails.length > 0 && (
+              <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-3 text-xs space-y-1.5">
+                <p className="font-semibold text-amber-200 flex items-center gap-1.5"><AlertTriangle className="h-3.5 w-3.5" /> DKIM signing OFF hai — Gmail mail reject kar raha hoga</p>
+                <p className="text-fg-2">Outgoing mail unsigned ja rahi hai: DNS me DKIM record hai lekin server sign nahi kar raha, aur SPF bhi purane IP par hai to Gmail DMARC fail par <span className="font-mono text-fg-3">bounce</span> kar deta hai. Fix dabao (OpenDKIM conf + milter wire hoga), phir neeche DNS card se records push karo.</p>
+                {!isSubuser && (
+                  <Button size="sm" variant="outline" icon={RefreshCw} loading={fixTransportBusy} onClick={() => void handleFixTransport()}>
+                    Fix DKIM Signing
+                  </Button>
+                )}
+              </div>
+            )}
+            {mailStatus?.dns?.filter((d) => !d.mx.ok || !d.mailA.ok || !d.spf.ok || !d.dkim.ok || !d.dmarc.ok).map((chk) => (
+              <div key={chk.domain} className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-3 text-xs space-y-1">
+                <p className="font-semibold text-amber-200 flex items-center gap-1.5"><AlertTriangle className="h-3.5 w-3.5" /> {chk.domain} DNS incomplete hai</p>
+                <p className="text-fg-2">{chk.mx.detail}. Neeche DNS card me live check dekho aur <span className="font-semibold text-fg">1-Click Push DNS Records</span> dabao (mail.&lt;domain&gt; server IP par hona chahiye).</p>
+                <p className="text-fg-3">MX {chk.mx.ok ? "✓" : "✗"} · mail A {chk.mailA.ok ? "✓" : "✗"} ({chk.mailA.values.join(", ") || "missing"}) · SPF {chk.spf.ok ? "✓" : "✗"} · DKIM {chk.dkim.ok ? "✓" : "✗"} · DMARC {chk.dmarc.ok ? "✓" : "✗"}</p>
+              </div>
+            ))}
+            {mailStatus?.ipLooksPrivate && (
+              <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-3 text-xs space-y-1">
+                <p className="font-semibold text-amber-200 flex items-center gap-1.5"><AlertTriangle className="h-3.5 w-3.5" /> Public IP private range me hai</p>
+                <p className="text-fg-2">Detected IP <span className="font-mono">{mailStatus.publicIp}</span> routable public IP nahi lagta — MX/SPF ispar banenge to mail fail hoga. Neeche sahi VPS public IP daal kar Save karo, phir DNS records push karo.</p>
+              </div>
+            )}
+            {mailStatus && mailStatus.outboundPort25 === false && !mailStatus.relay?.configured && (
+              <div className="rounded-xl border border-bad/40 bg-bad/10 px-3.5 py-3 text-xs space-y-1.5">
+                <p className="font-semibold text-bad flex items-center gap-1.5"><AlertTriangle className="h-3.5 w-3.5" /> Outbound port 25 blocked hai</p>
+                <p className="text-fg-2">Server remote MX (Gmail etc.) se port 25 par connect nahi kar pa raha — direct mail queue me atka rahega, kabhi deliver nahi hoga. Fix: <span className="font-semibold text-fg">SMTP Relay</span> (Brevo free 587 relay) configure karo.</p>
+                {!isSubuser && <Button size="sm" variant="outline" onClick={() => setRelayOpen(true)}>Configure SMTP Relay</Button>}
+              </div>
+            )}
+            {mailStatus?.queueInfo && mailStatus.queueInfo.entries.length > 0 && (
+              <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-3 text-xs space-y-1.5">
+                <p className="font-semibold text-amber-200 flex items-center gap-1.5"><AlertTriangle className="h-3.5 w-3.5" /> {mailStatus.queueInfo.count} mail queue me atki hai</p>
+                {mailStatus.queueInfo.entries.map((e) => (
+                  <div key={e.id} className="flex items-start justify-between gap-2">
+                    <p className="font-mono text-[11px] text-fg-2 break-words">{e.id} → {e.to.join(", ") || e.sender}{e.reasons[0] ? <span className="text-fg-3"> — {e.reasons[0]}</span> : null}</p>
+                    {!isSubuser && <IconBtn icon={Trash2} label="Delete queue entry" className="h-6 w-6 shrink-0" onClick={() => void handleDeleteQueueEntry(e.id)} />}
+                  </div>
+                ))}
+              </div>
+            )}
+            {!isSubuser && (
+              <div className="flex items-end gap-2">
+                <div className="flex-1">
+                  <Input label="Public IPv4 override (MX/SPF)" placeholder="Auto-detect ya manually IP" value={pubIpInput} onChange={(e) => setPubIpInput(e.target.value)} className="font-mono" />
+                </div>
+                <Button size="sm" variant="outline" icon={Save} onClick={() => void handleSavePublicIp()}>Save</Button>
+              </div>
+            )}
             {!isSubuser && (
               <div className="flex flex-wrap gap-2">
                 <Button size="sm" variant="outline" className="flex-1" onClick={() => void handleToggleRspamd()}>
@@ -404,6 +635,66 @@ export function EmailPage() {
                 <Button size="sm" variant="outline" className="flex-1" onClick={() => setRelayOpen(true)}>
                   Configure Relay
                 </Button>
+              </div>
+            )}
+            <div className="flex flex-wrap gap-2">
+              {!isSubuser && (
+                <Button size="sm" variant="outline" className="flex-1" loading={flushBusy} onClick={() => void handleFlushQueue()}>
+                  Flush Queue
+                </Button>
+              )}
+              {!isSubuser && (
+                <Button size="sm" variant="outline" className="flex-1" loading={setupBusy} onClick={() => void handleSetupWebmail()}>
+                  Re-run Mail Setup
+                </Button>
+              )}
+              <Button size="sm" variant="outline" className="flex-1" onClick={() => setTestOpen((v) => !v)}>
+                Send Test Email
+              </Button>
+              {!isSubuser && (
+                <Button size="sm" variant="outline" className="flex-1" loading={logsBusy} onClick={() => { setShowLogs((v) => !v); void loadMailLogs(); }}>
+                  Mail Logs
+                </Button>
+              )}
+            </div>
+            {testOpen && (
+              <div className="rounded-xl border border-line bg-field p-3 space-y-2">
+                <p className="text-xs text-fg-2">Test email bhejo — backend Postfix queue check karke asal verdict dega (delivered / stuck+reason / bounced). Recipient khali chhoda to apne mailbox par local delivery test hoga.</p>
+                <div className="flex gap-2">
+                  <div className="flex-1">
+                    <Input label="Test recipient" placeholder="gmail@example.com (blank = own mailbox)" value={testTo} onChange={(e) => setTestTo(e.target.value)} />
+                  </div>
+                  <Button size="sm" icon={Send} loading={testBusy} onClick={() => void handleTestSend()} className="self-end">Send Test</Button>
+                </div>
+              </div>
+            )}
+            {testResult && (
+              <div className={`rounded-xl border px-3.5 py-3 text-xs space-y-1 ${testResult.error ? "border-bad/40 bg-bad/10" : testResult.delivered || testResult.localDelivered ? "border-ok/40 bg-ok/10" : "border-amber-500/40 bg-amber-500/10"}`}>
+                {testResult.error ? (
+                  <p className="font-semibold text-bad break-words">{testResult.error}</p>
+                ) : (
+                  <>
+                    <p className="font-semibold text-fg">Result: {testResult.from} → {testResult.to}</p>
+                    <p className="text-fg-2">
+                      {testResult.localDelivered === true ? "✓ Local delivery confirmed — mail Maildir me pahunch gaya"
+                        : testResult.localDelivered === false ? "✗ Local delivery FAILED — mail mailbox tak nahi pahuncha (Mail Logs dekho)"
+                        : testResult.bounced ? "✗ Remote server ne bounce/reject kiya"
+                        : testResult.deferred ? "⚠ Queue me atka hai (deferred) — neeche reason dekho"
+                        : testResult.delivered ? "✓ Remote server ne accept kar liya (delivered)"
+                        : "Postfix queue me hai"}
+                    </p>
+                    {testResult.reason && <p className="font-mono text-[11px] text-fg-3 break-words">{testResult.reason}</p>}
+                  </>
+                )}
+              </div>
+            )}
+            {showLogs && !isSubuser && (
+              <div className="rounded-xl border border-line bg-field p-3 space-y-2">
+                <div className="flex items-center justify-between">
+                  <p className="text-xs font-semibold text-fg">Postfix / Dovecot logs</p>
+                  <Button size="sm" variant="ghost" icon={RefreshCw} loading={logsBusy} onClick={() => void loadMailLogs()}>Refresh</Button>
+                </div>
+                <pre className="text-[10px] leading-relaxed font-mono text-fg-3 max-h-64 overflow-auto whitespace-pre-wrap break-words">{mailLogs.length ? mailLogs.join("\n") : "No log lines yet."}</pre>
               </div>
             )}
           </div>
@@ -446,6 +737,21 @@ export function EmailPage() {
             Cloudflare API token is not connected yet — copy the records below manually or ask the administrator to connect Cloudflare.
           </p>
         )}
+        {(() => {
+          const chk = mailStatus?.dns?.find((d) => d.domain === dnsDomain);
+          if (!chk) return null;
+          return (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[11px] font-semibold text-fg-2 mr-1">Live DNS check:</span>
+              <Badge tone={chk.mx.ok ? "ok" : "bad"}>MX {chk.mx.ok ? "✓" : "✗"}</Badge>
+              <Badge tone={chk.mailA.ok ? "ok" : "bad"}>mail A {chk.mailA.ok ? "✓" : "✗"}</Badge>
+              <Badge tone={chk.spf.ok ? "ok" : "bad"}>SPF {chk.spf.ok ? "✓" : "✗"}</Badge>
+              <Badge tone={chk.dkim.ok ? "ok" : "bad"}>DKIM {chk.dkim.ok ? "✓" : "✗"}</Badge>
+              <Badge tone={chk.dmarc.ok ? "ok" : "bad"}>DMARC {chk.dmarc.ok ? "✓" : "✗"}</Badge>
+              <span className="text-[11px] text-fg-3 w-full sm:w-auto">{chk.mx.detail}</span>
+            </div>
+          );
+        })()}
 
         <div className="overflow-x-auto rounded-xl border border-line">
           <table className="w-full min-w-[720px]">
@@ -930,18 +1236,20 @@ export function CronPage() {
   const [cronLogs, setCronLogs] = useState<{ cmd: string; code: number; output: string } | null>(null);
   const exprOk = expr.trim().split(/\s+/).length === 5 && cmd.trim().length > 0;
 
-  const refreshCrons = async () => {
-    try {
-      const res = await apiFetch<{ crons: CronJob[] }>("/api/crons");
-      if (Array.isArray(res.crons)) {
-        // Keep store synced via add/delete or local list
-        setLiveCrons(res.crons);
-      }
-    } catch { /* ignore */ }
-  };
-  const [liveCrons, setLiveCrons] = useState<CronJob[]>(p.crons);
-  useEffect(() => { setLiveCrons(p.crons); }, [p.crons]);
-  useEffect(() => { void refreshCrons(); }, []);
+  // Single source of truth is the store (GET/POST/PATCH/DELETE /api/crons).
+  // The page previously kept its own mirror + fired requests with swallowed
+  // errors, which made cron look like a frontend-only preview.
+  const liveCrons = p.crons;
+  const refreshCrons = () => p.refreshCrons();
+  useEffect(() => { void refreshCrons(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  const cronMeta = p.cronMeta;
+  const cronBadge = !cronMeta
+    ? { tone: "neutral" as const, label: "Checking cron service…" }
+    : cronMeta.running && cronMeta.synced
+      ? { tone: "ok" as const, label: "Cron daemon running · /etc/cron.d/horeki-jobs" }
+      : cronMeta.installed
+        ? { tone: "warn" as const, label: "Cron installed but daemon not running — jobs won't fire" }
+        : { tone: "bad" as const, label: "Cron service not installed (apt-get install -y cron)" };
 
   return (
     <div className="space-y-5">
@@ -951,7 +1259,7 @@ export function CronPage() {
         subtitle="Real server cron scheduler synced to /etc/cron.d/horeki-jobs with instant bash execution & exit-code logs."
         actions={
           <div className="flex items-center gap-2">
-            <Badge tone="ok" dot>Cron Synced (/etc/cron.d)</Badge>
+            <Badge tone={cronBadge.tone} dot>{cronBadge.label}</Badge>
             <Button variant="outline" size="sm" icon={RefreshCw} onClick={() => void refreshCrons()}>Refresh</Button>
             <Button icon={Plus} onClick={() => setCreate(true)}>Add cron job</Button>
           </div>
@@ -959,7 +1267,7 @@ export function CronPage() {
       />
       <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
         <Stat label="Scheduled Jobs" value={liveCrons.length} sub={`${liveCrons.filter((c) => c.status === "active").length} active`} icon={Clock} tone="accent" className="anim-fade-up" />
-        <Stat label="Host Crontab" value="Synced" sub="/etc/cron.d/horeki-jobs" icon={Activity} tone="ok" className="anim-fade-up" style={{ animationDelay: "60ms" }} />
+        <Stat label="Host Crontab" value={cronMeta ? (cronMeta.synced ? "Synced" : "Not synced") : "…"} sub={cronMeta?.running ? "/etc/cron.d/horeki-jobs · daemon running" : cronMeta?.installed ? "/etc/cron.d/horeki-jobs · daemon stopped" : "cron package missing on host"} icon={Activity} tone={cronMeta?.running && cronMeta?.synced ? "ok" : "warn"} className="anim-fade-up" style={{ animationDelay: "60ms" }} />
         <Stat label="Executed" value={liveCrons.filter((c) => c.lastRun && c.lastRun !== "never").length} sub="with run history" icon={Clock} tone="info" className="anim-fade-up" style={{ animationDelay: "120ms" }} />
         <Stat label="Runner" value="Bash" sub="Live exit code & stdout" icon={RotateCcw} tone="ok" className="anim-fade-up" style={{ animationDelay: "180ms" }} />
       </div>
@@ -984,7 +1292,6 @@ export function CronPage() {
                         onClick={async () => {
                           try {
                             const r = await apiFetch<{ ok: boolean; exitCode: number; stdout: string; stderr: string }>(`/api/crons/${c.id}/run`, { method: "POST" });
-                            p.updateCron(c.id, { lastRun: new Date().toISOString() });
                             setCronLogs({ cmd: c.command, code: r.exitCode, output: (r.stdout || r.stderr || "(no output)").trim() });
                             p.toast(r.ok ? "Cron executed (exit 0)" : `Exited (${r.exitCode})`, (r.stdout || r.stderr || "Done").slice(0, 140), r.ok ? "ok" : "warn");
                             await refreshCrons();
@@ -995,7 +1302,7 @@ export function CronPage() {
                       >
                         Run now
                       </Button>
-                      <IconBtn icon={c.status === "active" ? Pause : Play} label={c.status === "active" ? "Pause" : "Resume"} className="h-8 w-8" onClick={() => { const st = c.status === "active" ? "paused" : "active"; apiFetch(`/api/crons/${c.id}`, { method: "PATCH", body: JSON.stringify({ status: st }) }).then(() => { p.updateCron(c.id, { status: st }); void refreshCrons(); }).catch(() => {}); }} />
+                      <IconBtn icon={c.status === "active" ? Pause : Play} label={c.status === "active" ? "Pause" : "Resume"} className="h-8 w-8" onClick={() => { p.updateCron(c.id, { status: c.status === "active" ? "paused" : "active" }); }} />
                       <IconBtn icon={Trash2} label="Delete" className="h-8 w-8 hover:text-bad" onClick={() => setDel(c)} />
                     </div>
                   </Td>
@@ -1010,7 +1317,7 @@ export function CronPage() {
           </table>
         </div>
       </Card>
-      <Modal open={create} onClose={() => setCreate(false)} title="Add cron job" description="Synced to /etc/cron.d/horeki-jobs on the server." icon={Clock} footer={<><Button variant="ghost" onClick={() => setCreate(false)}>Cancel</Button><Button icon={Check} disabled={!exprOk} onClick={async () => { try { const r = await apiFetch<{ cron: CronJob }>("/api/crons", { method: "POST", body: JSON.stringify({ expr: expr.trim(), schedule: sched === "Custom…" ? expr.trim() : sched, command: cmd.trim(), notify }) }); if (r.cron) setLiveCrons((l) => [r.cron, ...l]); p.toast("Cron job saved", "Synced to /etc/cron.d/horeki-jobs", "ok"); setCreate(false); setCmd(""); } catch (err: any) { p.toast("Cron error", err.message, "bad"); } }}>Save job</Button></>}>
+      <Modal open={create} onClose={() => setCreate(false)} title="Add cron job" description="Synced to /etc/cron.d/horeki-jobs on the server." icon={Clock} footer={<><Button variant="ghost" onClick={() => setCreate(false)}>Cancel</Button><Button icon={Check} disabled={!exprOk} onClick={() => { p.addCron({ expr: expr.trim(), schedule: sched === "Custom…" ? expr.trim() : sched, command: cmd.trim(), notify }); p.toast("Cron job saved", "Synced to /etc/cron.d/horeki-jobs", "ok"); setCreate(false); setCmd(""); }}>Save job</Button></>}>
         <div className="space-y-4">
           <Field label="Schedule"><Select ariaLabel="Cron schedule preset" value={sched} onChange={(v) => { setSched(v); const s = SCHEDULES.find((x) => x.label === v); if (s && s.expr) setExpr(s.expr); }} options={SCHEDULES.map((s) => ({ value: s.label, label: s.label }))} /></Field>
           <Field label="Cron expression" hint="minute · hour · day · month · weekday (UTC)"><Input value={expr} onChange={(e) => { setExpr(e.target.value); setSched("Custom…"); }} className="font-mono" /></Field>
@@ -1021,7 +1328,7 @@ export function CronPage() {
       <Modal open={!!cronLogs} onClose={() => setCronLogs(null)} title={`Cron Output (exit ${cronLogs?.code ?? 0})`} description={cronLogs?.cmd} icon={Clock} size="md" footer={<Button onClick={() => setCronLogs(null)}>Close</Button>}>
         <pre className="rounded-xl border border-line bg-[#0b0f17] p-3 text-xs font-mono text-[#d7deeb] max-h-64 overflow-auto whitespace-pre-wrap">{cronLogs?.output}</pre>
       </Modal>
-      <ConfirmModal open={!!del} onClose={() => setDel(null)} onConfirm={() => { if (del) { p.deleteCron(del.id); setLiveCrons((l) => l.filter((x) => x.id !== del.id)); apiFetch(`/api/crons/${del.id}`, { method: "DELETE" }).catch(() => {}); } setDel(null); p.toast("Cron job deleted", "Removed from /etc/cron.d/horeki-jobs", "info"); }} title="Delete this cron job?" description={del?.command} />
+      <ConfirmModal open={!!del} onClose={() => setDel(null)} onConfirm={() => { if (del) p.deleteCron(del.id); setDel(null); p.toast("Cron job deleted", "Removed from /etc/cron.d/horeki-jobs", "info"); }} title="Delete this cron job?" description={del?.command} />
     </div>
   );
 }

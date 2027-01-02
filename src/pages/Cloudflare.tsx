@@ -36,6 +36,7 @@ interface CfStatusResponse {
   accountId?: string;
   tunnelId?: string;
   tunnelConfigured?: boolean;
+  discoveryErrors?: string[];
   scopedDomains?: string[];
   verified?: boolean;
   verifyError?: string | null;
@@ -70,10 +71,6 @@ export function CloudflarePage() {
   const [tokenHints, setTokenHints] = useState<string[]>([]);
 
   const [selectedZoneId, setSelectedZoneId] = useState<string>("");
-  const [records, setRecords] = useState<CfDnsRecord[]>([]);
-  const [loadingRecords, setLoadingRecords] = useState(false);
-  const [recordsError, setRecordsError] = useState<string | null>(null);
-  const [togglingId, setTogglingId] = useState<string | null>(null);
 
   const [tunnelOpen, setTunnelOpen] = useState(false);
   const [tunnelName, setTunnelName] = useState("");
@@ -82,26 +79,6 @@ export function CloudflarePage() {
   const [creatingTunnel, setCreatingTunnel] = useState(false);
   const [tunnelError, setTunnelError] = useState<string | null>(null);
   const [tunnelResult, setTunnelResult] = useState<{ steps?: string[]; config?: string; note?: string } | null>(null);
-
-  const loadRecords = useCallback(async (zoneId: string) => {
-    if (!zoneId) {
-      setRecords([]);
-      return;
-    }
-    setLoadingRecords(true);
-    setRecordsError(null);
-    try {
-      const res = await apiFetch<{ records?: CfDnsRecord[] }>(
-        `/api/cloudflare/zones/${encodeURIComponent(zoneId)}/records?perPage=100`
-      );
-      setRecords(Array.isArray(res?.records) ? res.records : []);
-    } catch (err) {
-      setRecords([]);
-      setRecordsError(errorMessage(err, "Could not load DNS records"));
-    } finally {
-      setLoadingRecords(false);
-    }
-  }, []);
 
   const loadStatus = useCallback(
     async (silent = false) => {
@@ -115,6 +92,7 @@ export function CloudflarePage() {
           accountId: data?.accountId || "",
           tunnelId: data?.tunnelId || "",
           tunnelConfigured: Boolean(data?.tunnelConfigured),
+          discoveryErrors: Array.isArray(data?.discoveryErrors) ? data.discoveryErrors : [],
           scopedDomains: Array.isArray(data?.scopedDomains) ? data.scopedDomains : [],
           verified: data?.verified,
           verifyError: data?.verifyError ?? null,
@@ -125,24 +103,22 @@ export function CloudflarePage() {
           tools: data?.tools ?? {},
         };
         setStatus(safeData);
-        if (safeData.accountId) setAccountIdInput(safeData.accountId);
-        if (safeData.tunnelId) setTunnelIdInput(safeData.tunnelId);
+        // Always sync the Shared Tunnel inputs from the server (found via
+        // auto-discovery or previously saved) — only setting non-empty values
+        // left stale blanks on screen and a later Save could wipe good IDs.
+        setAccountIdInput(safeData.accountId || "");
+        setTunnelIdInput(safeData.tunnelId || "");
 
         const zoneList = safeData.zones ?? [];
         const activeZone = zoneList.find((z) => z.id === selectedZoneId)?.id || zoneList[0]?.id || "";
         setSelectedZoneId(activeZone);
-        if (!isSubuser && safeData.connected && activeZone) {
-          void loadRecords(activeZone);
-        } else {
-          setRecords([]);
-        }
       } catch (err) {
         setPageError(errorMessage(err, "Failed to load Cloudflare status"));
       } finally {
         if (!silent) setLoading(false);
       }
     },
-    [loadRecords, selectedZoneId]
+    [selectedZoneId]
   );
 
   useEffect(() => {
@@ -168,7 +144,7 @@ export function CloudflarePage() {
     }
     setSubmittingToken(true);
     try {
-      const res = await apiFetch<{ ok?: boolean; tokenMask?: string; zoneCount?: number; warning?: string }>(
+      const res = await apiFetch<{ ok?: boolean; tokenMask?: string; zoneCount?: number; warning?: string; warnings?: string[]; discoveryErrors?: string[]; accountId?: string; tunnelId?: string }>(
         "/api/cloudflare/token",
         {
           method: "POST",
@@ -181,10 +157,11 @@ export function CloudflarePage() {
       );
       setConnectOpen(false);
       setTokenInput("");
+      const warnText = res?.warning || (res?.warnings?.length ? res.warnings.join(" · ") : "") || (res?.discoveryErrors?.length ? res.discoveryErrors.join(" · ") : "");
       toast(
         "Cloudflare connected",
-        res?.warning || `Token (${res?.tokenMask || "saved"}) verified · ${res?.zoneCount ?? 0} zone(s)`,
-        res?.warning ? "warn" : "ok"
+        warnText || `Token (${res?.tokenMask || "saved"}) verified · ${res?.zoneCount ?? 0} zone(s)${res?.tunnelId ? " · Tunnel auto-detected" : ""}`,
+        warnText ? "warn" : "ok"
       );
       addActivity(`Connected Cloudflare account (${res?.tokenMask || "token"})`, "ok");
       await loadStatus(true);
@@ -220,29 +197,6 @@ export function CloudflarePage() {
       await loadStatus(true);
     } catch (err) {
       toast("Disconnect failed", errorMessage(err), "bad");
-    }
-  };
-
-  const handleToggleProxy = async (rec: CfDnsRecord) => {
-    if (!selectedZoneId || !rec?.id) return;
-    setTogglingId(rec.id);
-    try {
-      const nextProxied = !rec.proxied;
-      const res = await apiFetch<{ ok?: boolean; record?: CfDnsRecord; note?: string }>(
-        `/api/cloudflare/zones/${encodeURIComponent(selectedZoneId)}/records/${encodeURIComponent(rec.id)}/proxy`,
-        {
-          method: "POST",
-          body: JSON.stringify({ proxied: nextProxied }),
-        }
-      );
-      setRecords((prev) =>
-        prev.map((item) => (item.id === rec.id ? { ...item, proxied: res?.record?.proxied ?? nextProxied } : item))
-      );
-      toast(`${rec.name} (${rec.type})`, res?.note || (nextProxied ? "Proxied enabled" : "DNS only enabled"), "ok");
-    } catch (err) {
-      toast("Proxy toggle failed", errorMessage(err), "bad");
-    } finally {
-      setTogglingId(null);
     }
   };
 
@@ -382,7 +336,7 @@ export function CloudflarePage() {
               <p className="text-xs text-fg-3 mt-1">
                 {status?.connected
                   ? `Token ${status.tokenMask || ""} stored on server${status.account?.name ? ` · Account: ${status.account.name}` : ""}`
-                  : "Add a Cloudflare API token with Zone:Read, DNS:Edit, and Cloudflare Tunnel:Edit permissions."}
+                  : "Add a Cloudflare API token with Zone:Read, DNS:Edit, Cloudflare Tunnel:Edit, and Analytics:Read permissions."}
               </p>
             </div>
             <div className="flex items-center gap-2">
@@ -411,7 +365,7 @@ export function CloudflarePage() {
               </div>
               <div className="rounded-xl p-3.5 bg-surface-2/60">
                 <p className="font-semibold text-fg">2. Required Scopes</p>
-                <p className="text-fg-3 mt-1">Zone:Read, DNS:Edit, and Account:Cloudflare Tunnel:Edit.</p>
+                <p className="text-fg-3 mt-1">Zone:Read, DNS:Edit, Account:Cloudflare Tunnel:Edit, and Analytics:Read (traffic monitoring).</p>
               </div>
               <div className="rounded-xl p-3.5 bg-surface-2/60">
                 <p className="font-semibold text-fg">3. Server Storage</p>
@@ -525,6 +479,19 @@ export function CloudflarePage() {
                   Save Tunnel IDs
                 </Button>
               </div>
+              {status.tunnelConfigured ? (
+                <p className="text-[11px] text-fg-3">Account + Tunnel auto-detected/saved — scoped sub-users can map tunnel routes now. Blank fields are re-detected from the token on Save.</p>
+              ) : (
+                <div className="rounded-xl p-3 bg-amber-500/10 border border-amber-500/30 text-[11px] text-amber-200/90 space-y-1">
+                  <p className="font-semibold">Tunnel IDs not configured yet — scoped tunnel routes are blocked until these are set.</p>
+                  {(status.discoveryErrors || []).map((e, i) => (
+                    <p key={i}>• {e}</p>
+                  ))}
+                  {(!status.discoveryErrors || status.discoveryErrors.length === 0) && (
+                    <p>Token ko Account:Read + Cloudflare Tunnel:Read/Edit permission do taaki IDs auto-detect hon, ya Account ID aur Tunnel ID manually daal kar “Save Tunnel IDs” dabao. Tunnel Cloudflare dashboard me pehle bana lo agar koi tunnel exist nahi karta.</p>
+                  )}
+                </div>
+              )}
             </div>
           )}
 
@@ -539,9 +506,21 @@ export function CloudflarePage() {
                       {t.hostname || t.id} {t.service ? `→ ${t.service}` : ""}
                     </p>
                   </div>
-                  <Button variant="ghost" onClick={() => void handleDeleteTunnel(t.id, t.name)}>
-                    Delete
-                  </Button>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <Button
+                      variant="ghost"
+                      onClick={() => {
+                        setTunnelIdInput(t.id);
+                        if (status?.accountId) setAccountIdInput(status.accountId);
+                        toast("Tunnel selected", `${t.name || t.id} — Save Tunnel IDs dabao taaki scoped routes is tunnel par map hon`, "info");
+                      }}
+                    >
+                      Use
+                    </Button>
+                    <Button variant="ghost" onClick={() => void handleDeleteTunnel(t.id, t.name)}>
+                      Delete
+                    </Button>
+                  </div>
                 </div>
               ))}
             </div>
@@ -573,8 +552,9 @@ export function CloudflarePage() {
         <form onSubmit={handleSaveToken} className="space-y-4">
           <p className="text-xs text-fg-3">
             Paste a Cloudflare API token with <span className="font-mono text-fg">Zone:Read</span>,{" "}
-            <span className="font-mono text-fg">DNS:Edit</span>, and{" "}
-            <span className="font-mono text-fg">Cloudflare Tunnel:Edit</span>.
+            <span className="font-mono text-fg">DNS:Edit</span>,{" "}
+            <span className="font-mono text-fg">Cloudflare Tunnel:Edit</span>, and{" "}
+            <span className="font-mono text-fg">Analytics:Read</span> (traffic monitoring). Account ID / Tunnel ID auto-detect from the token when it has Account/Tunnel read access.
           </p>
 
           <Input

@@ -85,9 +85,11 @@ export interface PanelValue {
   updateEmail: (id: string, patch: Partial<EmailAccount>) => void;
   deleteEmail: (id: string) => void;
   crons: CronJob[];
-  addCron: (c: Omit<CronJob, "id" | "lastRun" | "status">) => void;
+  cronMeta: { synced: boolean; installed: boolean; running: boolean } | null;
+  addCron: (c: Omit<CronJob, "id" | "lastRun" | "status" | "nextRun">) => void;
   updateCron: (id: string, patch: Partial<CronJob>) => void;
   deleteCron: (id: string) => void;
+  refreshCrons: () => Promise<void>;
   backups: Backup[];
   addBackup: (b: Omit<Backup, "id" | "createdAt" | "status">) => string;
   updateBackup: (id: string, patch: Partial<Backup>) => void;
@@ -307,7 +309,10 @@ export function PanelProvider({ children }: { children: ReactNode }) {
   );
 
   const logout = useCallback(() => {
-    apiFetch("/api/auth/logout", { method: "POST" }).catch(() => {});
+    // Fire the server-side session revoke with the CURRENT token first
+    // (apiFetch reads it synchronously), then always clear local state —
+    // even if the request fails, the user must land back on the login page.
+    void apiFetch("/api/auth/logout", { method: "POST" }).catch(() => {});
     setToken(null);
     try {
       localStorage.removeItem("horeki-user");
@@ -317,6 +322,14 @@ export function PanelProvider({ children }: { children: ReactNode }) {
     }
     setLoggedIn(false);
     setAiOpen(false);
+    setMobileNavOpen(false);
+    setPage("overview");
+    setParams({});
+    try {
+      if (window.location.pathname !== "/") window.history.pushState({}, "", "/");
+    } catch {
+      /* ignore */
+    }
   }, []);
 
   const navigate = useCallback((p: Page, pr: NavParams = {}) => {
@@ -447,9 +460,7 @@ export function PanelProvider({ children }: { children: ReactNode }) {
       .then((res) => setEmails(res.emails || []))
       .catch(() => {});
 
-    apiFetch<{ crons: CronJob[] }>("/api/crons")
-      .then((res) => setCrons(res.crons || []))
-      .catch(() => {});
+    void refreshCrons();
   }, [loggedIn, liveStats?.ips?.publicIpv4, liveStats?.ips?.localIpv4]);
 
   const addDomain = useCallback(
@@ -576,13 +587,52 @@ export function PanelProvider({ children }: { children: ReactNode }) {
     []
   );
 
-  /* cron */
+  /* cron — real /api/crons (synced to /etc/cron.d/horeki-jobs on the server).
+     Previously add/update/delete only mutated local state, so jobs created in
+     the panel preview never reached the server (and vanished on reload). */
   const [crons, setCrons] = useState<CronJob[]>([]);
-  const addCron = useCallback((c: Omit<CronJob, "id" | "lastRun" | "status">) => {
-    setCrons((l) => [{ ...c, id: M.uid(), lastRun: "never", status: "active" }, ...l]);
+  const [cronMeta, setCronMeta] = useState<{ synced: boolean; installed: boolean; running: boolean } | null>(null);
+  const refreshCrons = useCallback(async () => {
+    try {
+      const res = await apiFetch<{ crons: CronJob[]; cronSynced?: boolean; cronInstalled?: boolean; cronRunning?: boolean }>("/api/crons");
+      setCrons(res.crons || []);
+      setCronMeta({ synced: Boolean(res.cronSynced), installed: Boolean(res.cronInstalled), running: Boolean(res.cronRunning) });
+    } catch { /* backend unreachable — keep last known list */ }
   }, []);
-  const updateCron = useCallback((id: string, patch: Partial<CronJob>) => setCrons((l) => l.map((c) => (c.id === id ? { ...c, ...patch } : c))), []);
-  const deleteCron = useCallback((id: string) => setCrons((l) => l.filter((c) => c.id !== id)), []);
+  const addCron = useCallback((c: Omit<CronJob, "id" | "lastRun" | "status" | "nextRun">) => {
+    const tempId = M.uid();
+    setCrons((l) => [{ ...c, id: tempId, lastRun: "never", status: "active", nextRun: "" }, ...l]);
+    apiFetch<{ cron: CronJob }>("/api/crons", {
+      method: "POST",
+      body: JSON.stringify({ expr: c.expr, schedule: c.schedule, command: c.command, notify: c.notify }),
+    })
+      .then((res) => {
+        if (res.cron) setCrons((l) => l.map((x) => (x.id === tempId ? res.cron : x)));
+        void refreshCrons();
+      })
+      .catch((err) => {
+        setCrons((l) => l.filter((x) => x.id !== tempId));
+        toast("Cron job failed", err.message, "bad");
+      });
+  }, [refreshCrons, toast]);
+  const updateCron = useCallback((id: string, patch: Partial<CronJob>) => {
+    setCrons((l) => l.map((c) => (c.id === id ? { ...c, ...patch } : c)));
+    apiFetch(`/api/crons/${id}`, { method: "PATCH", body: JSON.stringify(patch) })
+      .then(() => void refreshCrons())
+      .catch((err) => {
+        toast("Cron update failed", err.message, "bad");
+        void refreshCrons();
+      });
+  }, [refreshCrons, toast]);
+  const deleteCron = useCallback((id: string) => {
+    setCrons((l) => l.filter((c) => c.id !== id));
+    apiFetch(`/api/crons/${id}`, { method: "DELETE" })
+      .then(() => void refreshCrons())
+      .catch((err) => {
+        toast("Cron delete failed", err.message, "bad");
+        void refreshCrons();
+      });
+  }, [refreshCrons, toast]);
 
   /* backups */
   const [backups, setBackups] = useState<Backup[]>([]);
@@ -635,7 +685,7 @@ export function PanelProvider({ children }: { children: ReactNode }) {
       if (!active) return;
       await refreshAssistants();
       if (!active) return;
-      apiFetch<{ crons: CronJob[] }>("/api/crons").then((r) => setCrons(r.crons || [])).catch(() => {});
+      void refreshCrons();
       apiFetch<{ customization: PanelCustomization }>("/api/customization")
         .then((r) => { if (r.customization && active) setCustomization(r.customization); })
         .catch(() => {});
@@ -650,7 +700,7 @@ export function PanelProvider({ children }: { children: ReactNode }) {
       sidebarCollapsed, setSidebarCollapsed, mobileNavOpen, setMobileNavOpen, metrics, liveStats,
       domains, addDomain, updateDomain, deleteDomain, certs, addCert, updateCert, deleteCert,
       dbs, addDb, updateDb, deleteDb, assistants, attachAssistant, updateAssistant, detachAssistant,
-      emails, addEmail, updateEmail, deleteEmail, crons, addCron, updateCron, deleteCron,
+      emails, addEmail, updateEmail, deleteEmail, crons, cronMeta, addCron, updateCron, deleteCron, refreshCrons,
       backups, addBackup, updateBackup, activity, addActivity, notifications, markAllRead,
       toasts, toast, dismissToast, aiOpen, setAiOpen, prefs, setPrefs, customization, setCustomization, refreshBackups, refreshDbs, refreshCerts, refreshAssistants,
     }),
@@ -658,7 +708,7 @@ export function PanelProvider({ children }: { children: ReactNode }) {
       loggedIn, login, logout, user, theme, page, params, navigate, sidebarCollapsed, mobileNavOpen, metrics, liveStats,
       domains, addDomain, updateDomain, deleteDomain, certs, addCert, updateCert, deleteCert,
       dbs, addDb, updateDb, deleteDb, assistants, attachAssistant, updateAssistant, detachAssistant,
-      emails, addEmail, updateEmail, deleteEmail, crons, addCron, updateCron, deleteCron,
+      emails, addEmail, updateEmail, deleteEmail, crons, cronMeta, addCron, updateCron, deleteCron, refreshCrons,
       backups, addBackup, updateBackup, activity, addActivity, notifications, markAllRead,
       toasts, toast, dismissToast, aiOpen, prefs, setPrefs, customization, setCustomization, refreshBackups, refreshDbs, refreshCerts, refreshAssistants,
     ]

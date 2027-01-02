@@ -318,7 +318,16 @@ export function registerAnalyticsRoutes(app, { requireAuth, loadState, saveState
     });
 
     if (!gqlRes.ok) {
-      return res.status(gqlRes.status || 502).json({ error: gqlRes.message });
+      // Surface the real reason (this used to be swallowed as empty series):
+      // GraphQL answers 200+errors when the token lacks Analytics:Read, and
+      // cfFetch now converts that into !ok — tell the admin exactly what to fix.
+      const needsAnalytics = /auth|permission|forbidden|10000|9109|unauthorized/i.test(gqlRes.message || '');
+      return res.status(gqlRes.status || 502).json({
+        error: needsAnalytics
+          ? `${gqlRes.message} — this token is missing Analytics:Read permission. Re-create the Cloudflare API token with Zone:Read + DNS:Edit + Account:Cloudflare Tunnel:Edit + Analytics:Read, then reconnect it under Cloudflare → Connect account.`
+          : gqlRes.message,
+        code: gqlRes.code,
+      });
     }
 
     const groups = gqlRes.payload?.data?.viewer?.zones?.[0]?.httpRequests1dGroups || [];

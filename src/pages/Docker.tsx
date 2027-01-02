@@ -33,9 +33,12 @@ interface DockerStat {
 export function DockerPage() {
   const p = usePanel();
   const [loading, setLoading] = useState(true);
+  const [apiError, setApiError] = useState("");
   const [installed, setInstalled] = useState(false);
   const [daemonRunning, setDaemonRunning] = useState(false);
   const [daemonError, setDaemonError] = useState("");
+  const [nestingHint, setNestingHint] = useState("");
+  const [setupBusy, setSetupBusy] = useState(false);
   const [version, setVersion] = useState("");
   const [composeVersion, setComposeVersion] = useState("");
   const [containers, setContainers] = useState<DockerContainer[]>([]);
@@ -69,11 +72,14 @@ export function DockerPage() {
 
   const load = async () => {
     setLoading(true);
+    setApiError("");
     try {
       const res = await apiFetch<{
         installed: boolean;
         daemonRunning?: boolean;
         daemonError?: string;
+        virtualization?: string;
+        nestingHint?: string;
         version: string;
         composeVersion?: string;
         containers: DockerContainer[];
@@ -82,6 +88,7 @@ export function DockerPage() {
       setInstalled(Boolean(res.installed));
       setDaemonRunning(res.daemonRunning !== false);
       setDaemonError(res.daemonError || "");
+      setNestingHint(res.nestingHint || "");
       setVersion(res.version || "");
       setComposeVersion(res.composeVersion || "");
       setContainers(res.containers || []);
@@ -100,9 +107,27 @@ export function DockerPage() {
           .catch(() => {});
       }
     } catch (err: unknown) {
-      p.toast("Docker error", err instanceof Error ? err.message : "Failed to query Docker", "bad");
+      // A failed request (backend down / no /api proxy in preview) must NOT
+      // render as "Docker not installed" — show the real API error instead.
+      setApiError(err instanceof Error ? err.message : "Failed to query Docker");
+      setInstalled(false);
+      setDaemonRunning(false);
     } finally {
       setLoading(false);
+    }
+  };
+
+  const setupDocker = async () => {
+    setSetupBusy(true);
+    try {
+      await apiFetch("/api/docker/setup", { method: "POST" });
+      p.toast("Docker setup complete", "Engine installed and daemon started — see terminal hint if LXC nesting is required on the host", "ok");
+      await load();
+    } catch (err: unknown) {
+      p.toast("Docker setup failed", err instanceof Error ? err.message : "Setup script failed", "bad");
+      await load();
+    } finally {
+      setSetupBusy(false);
     }
   };
 
@@ -114,8 +139,8 @@ export function DockerPage() {
   const startDaemon = async () => {
     setStartingDaemon(true);
     try {
-      await apiFetch("/api/docker/daemon/start", { method: "POST" });
-      p.toast("Docker Engine started", "systemd docker.service is active", "ok");
+      const res = await apiFetch<{ method?: string }>("/api/docker/daemon/start", { method: "POST" });
+      p.toast("Docker Engine started", res.method ? `Started via ${res.method}` : "Docker daemon is active", "ok");
       await load();
     } catch (err: unknown) {
       p.toast("Start failed", err instanceof Error ? err.message : "Could not start Docker", "bad");
@@ -273,15 +298,30 @@ export function DockerPage() {
         }
       />
 
-      {!loading && !installed ? (
+      {!loading && apiError ? (
+        <Card className="p-6 border border-bad/40">
+          <EmptyState
+            icon={AlertTriangle}
+            title="Docker API unreachable"
+            description={`Could not reach the Horeki backend (${apiError}). Is horeki-api.service running? In a browser preview without the backend this page cannot show real containers — check: sudo systemctl status horeki-api`}
+            action={
+              <div className="flex gap-2">
+                <Button size="sm" variant="outline" icon={RefreshCw} onClick={() => void load()}>Retry</Button>
+                <Button size="sm" variant="outline" icon={Terminal} onClick={() => p.navigate("terminal")}>Open Terminal</Button>
+              </div>
+            }
+          />
+        </Card>
+      ) : !loading && !installed ? (
         <Card className="p-6">
           <EmptyState
             icon={Boxes}
             title="Docker Engine not installed"
-            description="Install Docker Engine from App & Module Store or via Terminal (`apt-get install -y docker.io docker-compose-v2`) and click Refresh."
+            description={`One-click setup installs Docker + Compose v2 and diagnoses LXC nesting.${nestingHint ? ` ${nestingHint}` : ""}`}
             action={
-              <div className="flex gap-2">
-                <Button size="sm" onClick={() => p.navigate("apps")}>Open App Store</Button>
+              <div className="flex flex-wrap gap-2 justify-center">
+                <Button size="sm" icon={Download} loading={setupBusy} onClick={() => void setupDocker()}>Setup Docker</Button>
+                <Button size="sm" variant="outline" onClick={() => p.navigate("apps")}>Open App Store</Button>
                 <Button size="sm" variant="outline" icon={Terminal} onClick={() => p.navigate("terminal")}>Open Terminal</Button>
               </div>
             }
@@ -296,6 +336,7 @@ export function DockerPage() {
                 <div>
                   <p className="font-semibold text-fg">Docker daemon is not responding</p>
                   <p className="text-fg-3 mt-0.5 font-mono">{daemonError || "Cannot connect to /var/run/docker.sock"}</p>
+                  {nestingHint && <p className="text-fg-2 mt-1.5">{nestingHint}</p>}
                 </div>
               </div>
               <Button size="sm" icon={Play} loading={startingDaemon} onClick={() => void startDaemon()}>

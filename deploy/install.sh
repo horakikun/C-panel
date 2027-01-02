@@ -137,11 +137,24 @@ confirm() {
 }
 install_packages() {
   info "Installing system packages"
-  step "apt: nginx git curl ca-certificates rclone"
+  step "apt: nginx git curl ca-certificates cron rclone"
   export DEBIAN_FRONTEND=noninteractive
   apt-get update -qq >/dev/null
   apt-get install -y -qq nginx git curl ca-certificates >/dev/null
+  # Cron daemon: panel jobs sync to /etc/cron.d/horeki-jobs — without the
+  # cron package/daemon they silently never fire (minimal LXC images often
+  # lack it). Best-effort enable; the panel now reports real cron status.
+  apt-get install -y -qq cron >/dev/null 2>&1 || true
+  systemctl enable --now cron >/dev/null 2>&1 || service cron start >/dev/null 2>&1 || true
   apt-get install -y -qq rclone redis-server >/dev/null 2>&1 || true
+  # LXC hosts: Docker-in-container needs nesting on the Proxmox host — warn
+  # early (the panel's Docker page repeats this with a one-click setup).
+  local virt
+  virt="$(systemd-detect-virt -c 2>/dev/null || true)"
+  if [[ "$virt" == lxc* ]]; then
+    warn "LXC detected: for Docker to work inside this container, enable nesting on the Proxmox host:"
+    warn "  pct set <VMID> -features nesting=1,keyctl=1   (then restart this container)"
+  fi
 }
 install_node() {
   if node_ok; then step "Node.js $(node -v) already installed"; return; fi
