@@ -37,6 +37,8 @@ interface MailStatusData {
   transportOk?: boolean;
   virtualDomains?: string;
   routingOk?: boolean;
+  maildirPermsOk?: boolean;
+  milterChain?: string;
   vmailUser?: boolean;
   publicIp?: string;
   publicIpOverride?: string;
@@ -284,7 +286,14 @@ export function EmailPage() {
         { method: "POST", body: JSON.stringify({ domain: dnsDomain }) }
       );
       const okCount = (res.results || []).filter((r) => r.ok).length;
-      p.toast("DNS Auth pushed to Cloudflare", `${okCount}/${res.results?.length || 0} records synced on ${res.zone}`, res.ok ? "ok" : "warn");
+      const firstErr = (res.results || []).find((r) => !r.ok);
+      p.toast(
+        "DNS Auth pushed to Cloudflare",
+        firstErr
+          ? `${okCount}/${res.results?.length || 0} records synced on ${res.zone} — failed: ${firstErr.type} ${firstErr.name}: ${firstErr.error || "unknown error"} (token ko Zone:Read + DNS:Edit hona chahiye)`
+          : `${okCount}/${res.results?.length || 0} records synced on ${res.zone}`,
+        res.ok ? "ok" : "warn"
+      );
     } catch (err: any) {
       p.toast("Cloudflare push failed", err?.message || "Could not push DNS records", "bad");
     } finally {
@@ -532,6 +541,7 @@ export function EmailPage() {
               <KV k="OpenDKIM" v={mailStatus?.opendkim || "—"} />
               <KV k="DKIM Signing" v={mailStatus ? (mailStatus.dkimSigning ? "on (milter)" : "OFF — outgoing unsigned") : "—"} />
               <KV k="Mail Transport" v={mailStatus ? (mailStatus.virtualTransport || "(empty — direct Maildir)") : "—"} mono />
+              <KV k="Maildir Perms" v={!mailStatus ? "—" : !mailStatus.vmailUser ? "—" : mailStatus.maildirPermsOk ? "vmail ✓" : "BLOCKED (root-owned)"} />
               <KV k="Outbound :25" v={!mailStatus ? "—" : mailStatus.relay?.configured ? "via relay (587)" : mailStatus.outboundPort25 === null ? "…" : mailStatus.outboundPort25 ? "reachable" : "BLOCKED"} />
               <KV k="Public IP (MX/SPF)" v={mailStatus?.publicIp || serverIp} mono />
               <KV k="SMTP Relay" v={mailStatus?.relay?.configured ? `${mailStatus.relay.provider} (${mailStatus.relay.host})` : "Direct"} />
@@ -550,6 +560,28 @@ export function EmailPage() {
                 {!isSubuser && (
                   <Button size="sm" variant="outline" icon={RefreshCw} loading={fixTransportBusy} onClick={() => void handleFixTransport()}>
                     Fix Transport
+                  </Button>
+                )}
+              </div>
+            )}
+            {mailStatus && mailStatus.vmailUser && mailStatus.maildirPermsOk === false && (
+              <div className="rounded-xl border border-bad/40 bg-bad/10 px-3.5 py-3 text-xs space-y-1.5">
+                <p className="font-semibold text-bad flex items-center gap-1.5"><AlertTriangle className="h-3.5 w-3.5" /> Maildir permissions blocked hain — local delivery fail ho rahi hai</p>
+                <p className="text-fg-2">Dovecot logs me <span className="font-mono text-fg-3">"Permission denied"</span> aa raha hai kyunki <span className="font-mono text-fg">/var/mail/vhosts</span> vmail user ke liye accessible nahi hai (root-owned). Isiliye apne hi mailboxes ki mail queue me atki hai. Fix dabao — ownership sahi karke atki mail retry hogi.</p>
+                {!isSubuser && (
+                  <Button size="sm" variant="outline" icon={RefreshCw} loading={fixTransportBusy} onClick={() => void handleFixTransport()}>
+                    Fix Transport &amp; Permissions
+                  </Button>
+                )}
+              </div>
+            )}
+            {mailStatus && mailStatus.dkimSigning === false && mailStatus.opendkim && mailStatus.opendkim !== "not installed" && p.emails.length > 0 && (
+              <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-3 text-xs space-y-1.5">
+                <p className="font-semibold text-amber-200 flex items-center gap-1.5"><AlertTriangle className="h-3.5 w-3.5" /> DKIM signing OFF hai — Gmail mail reject kar raha hoga</p>
+                <p className="text-fg-2">Outgoing mail unsigned ja rahi hai: DNS me DKIM record hai lekin server sign nahi kar raha, aur SPF bhi purane IP par hai to Gmail DMARC fail par <span className="font-mono text-fg-3">bounce</span> kar deta hai. Fix dabao (OpenDKIM conf + milter wire hoga), phir neeche DNS card se records push karo.</p>
+                {!isSubuser && (
+                  <Button size="sm" variant="outline" icon={RefreshCw} loading={fixTransportBusy} onClick={() => void handleFixTransport()}>
+                    Fix DKIM Signing
                   </Button>
                 )}
               </div>

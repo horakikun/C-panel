@@ -154,18 +154,24 @@ function getQueueEntries() {
 }
 
 function scanPostfixLog(queueId) {
-  if (!queueId) return '';
+  const none = { status: '', detail: '' };
+  if (!queueId) return none;
   try {
     const out = execFileSync('journalctl', ['-u', 'postfix', '--no-pager', '-n', '400'], { encoding: 'utf8', timeout: 6000 });
     let status = '';
+    let detail = '';
     for (const line of out.split('\n')) {
       if (!line.includes(queueId)) continue;
-      const m = /status=(sent|bounced|deferred)/.exec(line);
-      if (m) status = m[1];
+      // "... status=bounced (host gmail... said: 550-5.7.26 ...)"
+      const m = /status=(sent|bounced|deferred)(?: \(([^)]+)\))?/.exec(line);
+      if (m) {
+        status = m[1];
+        if (m[2]) detail = m[2];
+      }
     }
-    return status;
+    return { status, detail };
   } catch {
-    return '';
+    return none;
   }
 }
 
@@ -225,11 +231,11 @@ async function deliverViaPostfix({ from, to, subject, text }) {
     const reason = lastHit.reasons.join(' ').trim() || 'Still sitting in the Postfix queue';
     return { ok: true, delivered: false, deferred: true, reason, queueId: via.queueId, method, messageId, raw };
   }
-  const logStatus = scanPostfixLog(via.queueId);
-  if (logStatus === 'bounced') {
-    return { ok: true, delivered: false, bounced: true, reason: 'Remote server rejected/bounced the message — see Mail Logs for the exact SMTP reply', queueId: via.queueId, method, messageId, raw };
+  const log = scanPostfixLog(via.queueId);
+  if (log.status === 'bounced') {
+    return { ok: true, delivered: false, bounced: true, reason: log.detail ? `Remote server rejected the message: ${log.detail}` : 'Remote server rejected/bounced the message — see Mail Logs for the exact SMTP reply', queueId: via.queueId, method, messageId, raw };
   }
-  return { ok: true, delivered: true, deferred: false, confirmed: logStatus === 'sent', queueId: via.queueId, method, messageId, raw };
+  return { ok: true, delivered: true, deferred: false, confirmed: log.status === 'sent', queueId: via.queueId, method, messageId, raw };
 }
 
 function storeSentCopy(acc, raw) {
@@ -483,7 +489,38 @@ function ensureSubmissionServices() {
 // with:  connect to transport private/dovecot: No such file or directory
 // Fix = Dovecot LMTP (the socket the setup script configures), purge stale
 // transport_maps dovecot lines, reload, and retry the stuck queue.
-function ensurePostfixLmtpTransport(notes, domains = []) {
+// /var/mail/vhosts must be traversable by the vmail user. When the panel
+// creates the tree first (mkdir recursive mode 0700 as root) and only the
+// per-domain subdirs get chowned, LMTP delivery dies with Permission
+// denied and every local delivery stalls in the queue. Heal root + domains.
+function ensureMaildirPermissions(notes, domains = []) {
+  let wrong = false;
+  try {
+    if (fs.existsSync(VMAIL_ROOT)) {
+      const before = fs.statSync(VMAIL_ROOT);
+      const mode = before.mode & 0o777;
+      if (before.uid !== 5000) wrong = true;
+      spawnSync('chown', ['vmail:vmail', VMAIL_ROOT], { timeout: 3000 });
+      try { fs.chmodSync(VMAIL_ROOT, 0o750); } catch { /* ignore */ }
+      if (wrong && notes) {
+        notes.push(`Fixed ${VMAIL_ROOT} ownership/permissions (was uid ${before.uid} mode 0${mode.toString(8)} — Dovecot/LMTP got Permission denied, local delivery stalled)`);
+      }
+      for (const d of domains) {
+        const domDir = path.join(VMAIL_ROOT, normalizeHost(d));
+        if (fs.existsSync(domDir)) spawnSync('chown', ['-R', 'vmail:vmail', domDir], { timeout: 8000 });
+      }
+    }
+  } catch { /* ignore */ }
+  try {
+    if (fs.existsSync(DOVECOT_USERS)) {
+      spawnSync('chown', ['root:dovecot', DOVECOT_USERS], { timeout: 3000 });
+      fs.chmodSync(DOVECOT_USERS, 0o640);
+    }
+  } catch { /* ignore */ }
+  return wrong;
+}
+
+function ensurePostfixLmtpTransport(notes, domains = [], rspamdEnabled = false) {
   if (!hasBin('postconf')) return false;
   let changed = false;
   const panelDomains = [...new Set((domains || []).map((d) => normalizeHost(d)).filter(Boolean))];
@@ -579,6 +616,21 @@ function ensurePostfixLmtpTransport(notes, domains = []) {
       changed = true;
       if (notes) notes.push('Enabled Postfix submission (587) + smtps (465) in master.cf');
     }
+  } catch { /* ignore */ }
+
+  // 6) DKIM signing must actually be wired: opendkim.conf present, tables
+  //    registered for panel domains, milter chain includes 8891. Without
+  //    this, outgoing mail is unsigned and Gmail rejects it on DMARC.
+  try {
+    ensureOpenDkimConfig();
+    if (panelDomains.length) syncDkimTables(panelDomains);
+    applyMilterConfig(!!rspamdEnabled);
+  } catch { /* ignore */ }
+
+  // 7) Maildir tree permissions (LMTP runs as vmail; a root-owned 0700
+  //    /var/mail/vhosts makes every local delivery fail Permission denied).
+  try {
+    if (ensureMaildirPermissions(notes, panelDomains)) changed = true;
   } catch { /* ignore */ }
 
   if (changed) {
@@ -712,7 +764,7 @@ function syncDovecotAndPostfix(emails, rspamdEnabled = false) {
 
   // 1b. Self-heal stale 'dovecot' pipe-transport config (see helper).
   try {
-    ensurePostfixLmtpTransport(notes, [...new Set(activeEmails.map((e) => e.domain).filter(Boolean))]);
+    ensurePostfixLmtpTransport(notes, [...new Set(activeEmails.map((e) => e.domain).filter(Boolean))], rspamdEnabled);
   } catch { /* best effort */ }
 
   // 2. Sync Postfix virtual maps
@@ -749,15 +801,9 @@ function syncDovecotAndPostfix(emails, rspamdEnabled = false) {
     notes.push(`Postfix sync skipped: ${err.message}`);
   }
 
-  // DKIM signing must follow virtual domains: register keys with OpenDKIM
-  // so outgoing mail gets signed (setup script writes the base config).
-  try {
-    const domains = Array.from(new Set(activeEmails.filter((e) => e.status !== 'suspended').map((e) => e.domain).filter(Boolean)));
-    if (domains.length && fs.existsSync('/etc/opendkim')) syncDkimTables(domains);
-    // Keep the milter chain correct (rspamd? + opendkim signing) in sync
-    // with whatever is actually configured right now.
-    try { applyMilterConfig(!!rspamdEnabled); } catch { /* best effort */ }
-  } catch { /* best effort */ }
+  // DKIM tables + milter chain are handled by ensurePostfixLmtpTransport
+  // above (step 6) so every heal path (sync / Fix / Setup Webmail) wires
+  // signing the same way.
 
   return notes;
 }
@@ -910,6 +956,16 @@ export function registerMailRoutes(app, { requireAuth, loadState, saveState, get
     try { virtualDomains = postconfGet('virtual_mailbox_domains') || ''; } catch { /* ignore */ }
     const routingOk = transportOk && virtualDomains.includes('/etc/postfix/virtual_mailbox_domains');
 
+    let maildirPermsOk = false;
+    try {
+      const st = fs.statSync(VMAIL_ROOT);
+      const vUid = Number(execFileSync('id', ['-u', 'vmail'], { encoding: 'utf8', timeout: 3000 }).trim());
+      const vGid = Number(execFileSync('id', ['-g', 'vmail'], { encoding: 'utf8', timeout: 3000 }).trim());
+      maildirPermsOk = st.uid === vUid || (st.gid === vGid && (st.mode & 0o050) === 0o050) || (st.mode & 0o005) === 0o005;
+    } catch { /* vmail/root missing */ }
+    let milterChain = '';
+    try { milterChain = postconfGet('smtpd_milters') || ''; } catch { /* ignore */ }
+
     let vmailUser = false;
     try { execFileSync('id', ['-u', 'vmail'], { stdio: 'ignore' }); vmailUser = true; } catch { /* not created yet */ }
 
@@ -935,6 +991,8 @@ export function registerMailRoutes(app, { requireAuth, loadState, saveState, get
       transportOk,
       virtualDomains,
       routingOk,
+      maildirPermsOk,
+      milterChain,
       vmailUser,
       publicIp: effectiveIp,
       publicIpOverride: state.mailPublicIp || '',
@@ -1231,7 +1289,7 @@ export function registerMailRoutes(app, { requireAuth, loadState, saveState, get
     const transportNotes = [];
     try {
       const st = loadState();
-      ensurePostfixLmtpTransport(transportNotes, [...new Set((st.emails || []).map((e) => e.domain).filter(Boolean))]);
+      ensurePostfixLmtpTransport(transportNotes, [...new Set((st.emails || []).map((e) => e.domain).filter(Boolean))], Boolean(st.mailRspamdEnabled));
     } catch { /* best effort */ }
     res.json({ ok: true, output: String(r.stdout || '').trim().slice(-3000), transportNotes });
   });
@@ -1385,7 +1443,10 @@ export function registerMailRoutes(app, { requireAuth, loadState, saveState, get
 
     const zonesRes = await cfFetch('/zones?per_page=50', { token: cfToken });
     if (!zonesRes.ok) {
-      return res.status(zonesRes.status || 502).json({ error: zonesRes.message });
+      const permHint = /10000|auth|403|forbidden/i.test(zonesRes.message || '')
+        ? ' — Cloudflare token ko is zone par Zone:Read + DNS:Edit permissions chahiye. Cloudflare dashboard me token edit karke DNS:Edit add karo, phir panel me token dobara save karo.'
+        : '';
+      return res.status(zonesRes.status || 502).json({ error: zonesRes.message + permHint });
     }
     const zones = Array.isArray(zonesRes.result) ? zonesRes.result : [];
     const zone = zones
@@ -1402,20 +1463,35 @@ export function registerMailRoutes(app, { requireAuth, loadState, saveState, get
     const serverIp = effectiveServerIp(state);
     const authRecords = buildAuthRecords(domain, serverIp, state.mailRelay?.provider);
 
-    const existingRes = await cfFetch(`/zones/${encodeURIComponent(zone.id)}/dns_records?per_page=100`, { token: cfToken });
+    const existingRes = await cfFetch(`/zones/${encodeURIComponent(zone.id)}/dns_records?per_page=500`, { token: cfToken });
     const existingList = existingRes.ok && Array.isArray(existingRes.result) ? existingRes.result : [];
+
+    const txtKindMatches = (existingContent, wantedContent) => {
+      const c = String(existingContent || '');
+      if (wantedContent.startsWith('v=spf1')) return c.startsWith('v=spf1');
+      if (wantedContent.startsWith('v=DKIM1')) return c.startsWith('v=DKIM1');
+      if (wantedContent.startsWith('v=DMARC1')) return c.startsWith('v=DMARC1');
+      return true;
+    };
 
     const results = [];
     for (const rec of authRecords) {
-      const match = existingList.find((e) => {
-        if (e.type !== rec.type || normalizeHost(e.name) !== normalizeHost(rec.name)) return false;
-        if (rec.type === 'TXT') {
-          if (rec.content.startsWith('v=spf1')) return String(e.content || '').startsWith('v=spf1');
-          if (rec.content.startsWith('v=DKIM1')) return String(e.content || '').startsWith('v=DKIM1');
-          if (rec.content.startsWith('v=DMARC1')) return String(e.content || '').startsWith('v=DMARC1');
+      // Targeted type+name lookup first: on zones with >100 records the
+      // bulk list can miss existing MX/SPF/A records, and creating a second
+      // SPF TXT silently invalidates SPF — a classic "push doesn't work".
+      let match = null;
+      try {
+        const q = new URLSearchParams({ type: rec.type, name: rec.name });
+        const exRes = await cfFetch(`/zones/${encodeURIComponent(zone.id)}/dns_records?${q.toString()}`, { token: cfToken });
+        if (exRes.ok && Array.isArray(exRes.result)) {
+          match = exRes.result.find((e) => rec.type !== 'TXT' || txtKindMatches(e.content, rec.content)) || null;
         }
-        return true;
-      });
+      } catch { /* fall back to bulk list below */ }
+      if (!match) {
+        match = existingList.find((e) => e.type === rec.type
+          && normalizeHost(e.name) === normalizeHost(rec.name)
+          && (rec.type !== 'TXT' || txtKindMatches(e.content, rec.content))) || null;
+      }
 
       const body = {
         type: rec.type,
@@ -1596,7 +1672,7 @@ export function registerMailRoutes(app, { requireAuth, loadState, saveState, get
     }
     const notes = [];
     const st2 = loadState();
-    const changed = ensurePostfixLmtpTransport(notes, [...new Set((st2.emails || []).map((e) => e.domain).filter(Boolean))]);
+    const changed = ensurePostfixLmtpTransport(notes, [...new Set((st2.emails || []).map((e) => e.domain).filter(Boolean))], Boolean(st2.mailRspamdEnabled));
     spawnSync('postqueue', ['-f'], { timeout: 10000 });
     let virtualTransport = '';
     try {
