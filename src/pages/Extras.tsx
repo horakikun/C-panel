@@ -10,6 +10,15 @@ import type { Backup, CronJob, EmailAccount } from "../types";
 import { Badge, Button, Card, CardHeader, ConfirmModal, CopyButton, Field, IconBtn, Input, KV, Modal, PageHeader, PasswordInput, Progress, RadioCard, Select, Stat, Td, Th, Toggle, StrengthMeter } from "../components/ui";
 
 /* ════════════════════════ Email (Commercial Mail + SnappyMail + Relay + DKIM + Gmail Connect) ════════════════════════ */
+interface MailDnsCheck {
+  domain: string;
+  mx: { ok: boolean; records: string[]; detail: string };
+  mailA: { ok: boolean; values: string[] };
+  spf: { ok: boolean; value: string | null };
+  dkim: { ok: boolean };
+  dmarc: { ok: boolean };
+}
+
 interface MailStatusData {
   postfix: string;
   dovecot: string;
@@ -19,6 +28,15 @@ interface MailStatusData {
   webmailUrl: string;
   nginxWebmailRoute: boolean;
   queue: number;
+  queueInfo?: { count: number; entries: Array<{ id: string; sender: string; to: string[]; reasons: string[] }> };
+  listeners?: Record<string, boolean>;
+  outboundPort25?: boolean | null;
+  dns?: MailDnsCheck[];
+  dkimSigning?: boolean;
+  vmailUser?: boolean;
+  publicIp?: string;
+  publicIpOverride?: string;
+  ipLooksPrivate?: boolean;
   vmailRoot: string;
   ips?: { publicIpv4?: string; localIpv4?: string };
   relay?: {
@@ -78,6 +96,17 @@ export function EmailPage() {
   const [wmBody, setWmBody] = useState("");
   const [wmSending, setWmSending] = useState(false);
 
+  // Mail diagnostics (listeners / queue / DNS / test / logs / public IP)
+  const [testOpen, setTestOpen] = useState(false);
+  const [testTo, setTestTo] = useState("");
+  const [testBusy, setTestBusy] = useState(false);
+  const [testResult, setTestResult] = useState<any>(null);
+  const [showLogs, setShowLogs] = useState(false);
+  const [mailLogs, setMailLogs] = useState<string[]>([]);
+  const [logsBusy, setLogsBusy] = useState(false);
+  const [flushBusy, setFlushBusy] = useState(false);
+  const [pubIpInput, setPubIpInput] = useState("");
+
   const openBuiltInWebmail = async (acc: EmailAccount) => {
     setWebmailBox(acc);
     setWmTab("inbox");
@@ -97,11 +126,19 @@ export function EmailPage() {
     if (!webmailBox || !wmTo.trim() || !wmBody.trim() || wmSending) return;
     setWmSending(true);
     try {
-      const res = await apiFetch<{ delivered: boolean; method: string }>(`/api/mail/${encodeURIComponent(webmailBox.id)}/send`, {
+      const res = await apiFetch<{ delivered: boolean; deferred?: boolean; bounced?: boolean; reason?: string; method: string }>(`/api/mail/${encodeURIComponent(webmailBox.id)}/send`, {
         method: "POST",
         body: JSON.stringify({ to: wmTo.trim(), subject: wmSubject.trim() || "(no subject)", body: wmBody }),
       });
-      p.toast(res.delivered ? "Email sent via Postfix" : "Saved to Sent folder", `${webmailBox.address} → ${wmTo.trim()} (${res.method})`, res.delivered ? "ok" : "info");
+      if (res.bounced) {
+        p.toast("Mail bounced by remote server", res.reason || `${webmailBox.address} → ${wmTo.trim()}`, "bad");
+      } else if (res.deferred) {
+        // Accepted into the local queue but NOT delivered — say so plainly
+        // (this used to show a green "sent" while mail sat stuck forever).
+        p.toast("Mail stuck in queue — not delivered yet", res.reason || "Postfix queue me deferred hai — Live Mail Stack dekho", "warn");
+      } else {
+        p.toast(res.delivered ? "Email sent via Postfix" : "Saved to Sent folder", `${webmailBox.address} → ${wmTo.trim()} (${res.method})`, res.delivered ? "ok" : "info");
+      }
       setWmTo("");
       setWmSubject("");
       setWmBody("");
@@ -133,6 +170,7 @@ export function EmailPage() {
     try {
       const s = await apiFetch<MailStatusData>("/api/mail/status");
       setMailStatus(s);
+      setPubIpInput(s.publicIpOverride || s.publicIp || "");
       if (s.relay) {
         setRelayProvider(s.relay.provider || "none");
         setRelayHost(s.relay.host || "");
@@ -250,6 +288,72 @@ export function EmailPage() {
     }
   };
 
+  const handleTestSend = async () => {
+    setTestBusy(true);
+    try {
+      const res = await apiFetch<any>("/api/mail/test", { method: "POST", body: JSON.stringify({ to: testTo.trim() || undefined }) });
+      setTestResult(res);
+      if (res.localDelivered === true) p.toast("Local delivery works", "Mail Postfix → Dovecot → Maildir tak gaya ✓", "ok");
+      else if (res.localDelivered === false) p.toast("Local delivery FAILED", "Mail mailbox tak nahi pahuncha — Mail Logs dekho", "bad");
+      else if (res.bounced) p.toast("Mail bounced", res.reason || "Remote server ne reject kiya", "bad");
+      else if (res.deferred) p.toast("Mail stuck in queue", res.reason || "Deferred — Live Mail Stack me reason hai", "warn");
+      else if (res.delivered) p.toast("Test mail delivered", `${res.from} → ${res.to} (${res.method})`, "ok");
+      else p.toast("Test mail queued", `${res.from} → ${res.to}`, "info");
+      await loadMailStatus();
+    } catch (err: any) {
+      setTestResult({ error: err?.message || "Test failed" });
+      p.toast("Test failed", err?.message || "Could not send test mail", "bad");
+    } finally {
+      setTestBusy(false);
+    }
+  };
+
+  const handleFlushQueue = async () => {
+    setFlushBusy(true);
+    try {
+      await apiFetch("/api/mail/flush", { method: "POST" });
+      p.toast("Queue flushed", "Deferred mail retry shuru — atki mail ka reason Live Mail Stack me dikhega", "ok");
+      await loadMailStatus();
+    } catch (err: any) {
+      p.toast("Flush failed", err?.message || "postqueue -f failed", "bad");
+    } finally {
+      setFlushBusy(false);
+    }
+  };
+
+  const loadMailLogs = async () => {
+    setLogsBusy(true);
+    try {
+      const res = await apiFetch<{ lines: string[] }>("/api/mail/logs?lines=80");
+      setMailLogs(res.lines || []);
+    } catch (err: any) {
+      p.toast("Logs failed", err?.message || "Could not load mail logs", "bad");
+    } finally {
+      setLogsBusy(false);
+    }
+  };
+
+  const handleSavePublicIp = async () => {
+    try {
+      await apiFetch("/api/mail/public-ip", { method: "PUT", body: JSON.stringify({ ip: pubIpInput.trim() }) });
+      p.toast("Public IP saved", pubIpInput.trim() ? `MX/SPF ab ${pubIpInput.trim()} use karega — DNS records regenerate karke push karo` : "Override clear — auto-detection wapas on", "ok");
+      await loadMailStatus();
+      if (dnsDomain) await loadDnsAuth(dnsDomain);
+    } catch (err: any) {
+      p.toast("Save failed", err?.message || "Invalid IP address", "bad");
+    }
+  };
+
+  const handleDeleteQueueEntry = async (id: string) => {
+    try {
+      await apiFetch(`/api/mail/queue/${encodeURIComponent(id)}`, { method: "DELETE" });
+      p.toast("Queue entry deleted", id, "info");
+      await loadMailStatus();
+    } catch (err: any) {
+      p.toast("Delete failed", err?.message || "postsuper failed", "bad");
+    }
+  };
+
   const toneForSvc = (s?: string) => (s === "running" || s === "snappymail" ? "ok" : s === "inactive" ? "warn" : "neutral");
 
   return (
@@ -313,9 +417,9 @@ export function EmailPage() {
         <Stat
           label="Mail Queue"
           value={mailStatus ? mailStatus.queue : "—"}
-          sub={mailStatus?.webmail === "snappymail" ? "SnappyMail /webmail/ ready" : "Webmail pending setup"}
+          sub={mailStatus?.queueInfo && mailStatus.queueInfo.count > 0 ? `${mailStatus.queueInfo.count} stuck in queue` : mailStatus?.webmail === "snappymail" ? "SnappyMail /webmail/ ready" : "Webmail pending setup"}
           icon={Upload}
-          tone={mailStatus?.webmail === "snappymail" ? "ok" : "neutral"}
+          tone={mailStatus?.queueInfo && mailStatus.queueInfo.count > 0 ? "warn" : mailStatus?.webmail === "snappymail" ? "ok" : "neutral"}
           className="anim-fade-up"
           style={{ animationDelay: "180ms" }}
         />
@@ -404,8 +508,50 @@ export function EmailPage() {
               <KV k="Nginx /webmail/" v={mailStatus?.nginxWebmailRoute ? "routed" : "pending"} />
               <KV k="Rspamd Filter" v={mailStatus?.rspamd || "—"} />
               <KV k="OpenDKIM" v={mailStatus?.opendkim || "—"} />
+              <KV k="DKIM Signing" v={mailStatus ? (mailStatus.dkimSigning ? "on (milter)" : "OFF — outgoing unsigned") : "—"} />
+              <KV k="Outbound :25" v={!mailStatus ? "—" : mailStatus.relay?.configured ? "via relay (587)" : mailStatus.outboundPort25 === null ? "…" : mailStatus.outboundPort25 ? "reachable" : "BLOCKED"} />
+              <KV k="Public IP (MX/SPF)" v={mailStatus?.publicIp || serverIp} mono />
               <KV k="SMTP Relay" v={mailStatus?.relay?.configured ? `${mailStatus.relay.provider} (${mailStatus.relay.host})` : "Direct"} />
             </div>
+            {mailStatus?.listeners && (
+              <div className="flex flex-wrap gap-1.5">
+                {([["25", "SMTP"], ["587", "Submission"], ["465", "SMTPS"], ["143", "IMAP"], ["993", "IMAPS"]] as const).map(([port, label]) => (
+                  <Badge key={port} tone={mailStatus.listeners?.[port] ? "ok" : "bad"}>{label} {port} {mailStatus.listeners?.[port] ? "✓" : "✗"}</Badge>
+                ))}
+              </div>
+            )}
+            {mailStatus?.ipLooksPrivate && (
+              <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-3 text-xs space-y-1">
+                <p className="font-semibold text-amber-200 flex items-center gap-1.5"><AlertTriangle className="h-3.5 w-3.5" /> Public IP private range me hai</p>
+                <p className="text-fg-2">Detected IP <span className="font-mono">{mailStatus.publicIp}</span> routable public IP nahi lagta — MX/SPF ispar banenge to mail fail hoga. Neeche sahi VPS public IP daal kar Save karo, phir DNS records push karo.</p>
+              </div>
+            )}
+            {mailStatus && mailStatus.outboundPort25 === false && !mailStatus.relay?.configured && (
+              <div className="rounded-xl border border-bad/40 bg-bad/10 px-3.5 py-3 text-xs space-y-1.5">
+                <p className="font-semibold text-bad flex items-center gap-1.5"><AlertTriangle className="h-3.5 w-3.5" /> Outbound port 25 blocked hai</p>
+                <p className="text-fg-2">Server remote MX (Gmail etc.) se port 25 par connect nahi kar pa raha — direct mail queue me atka rahega, kabhi deliver nahi hoga. Fix: <span className="font-semibold text-fg">SMTP Relay</span> (Brevo free 587 relay) configure karo.</p>
+                {!isSubuser && <Button size="sm" variant="outline" onClick={() => setRelayOpen(true)}>Configure SMTP Relay</Button>}
+              </div>
+            )}
+            {mailStatus?.queueInfo && mailStatus.queueInfo.entries.length > 0 && (
+              <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-3 text-xs space-y-1.5">
+                <p className="font-semibold text-amber-200 flex items-center gap-1.5"><AlertTriangle className="h-3.5 w-3.5" /> {mailStatus.queueInfo.count} mail queue me atki hai</p>
+                {mailStatus.queueInfo.entries.map((e) => (
+                  <div key={e.id} className="flex items-start justify-between gap-2">
+                    <p className="font-mono text-[11px] text-fg-2 break-words">{e.id} → {e.to.join(", ") || e.sender}{e.reasons[0] ? <span className="text-fg-3"> — {e.reasons[0]}</span> : null}</p>
+                    {!isSubuser && <IconBtn icon={Trash2} label="Delete queue entry" className="h-6 w-6 shrink-0" onClick={() => void handleDeleteQueueEntry(e.id)} />}
+                  </div>
+                ))}
+              </div>
+            )}
+            {!isSubuser && (
+              <div className="flex items-end gap-2">
+                <div className="flex-1">
+                  <Input label="Public IPv4 override (MX/SPF)" placeholder="Auto-detect ya manually IP" value={pubIpInput} onChange={(e) => setPubIpInput(e.target.value)} className="font-mono" />
+                </div>
+                <Button size="sm" variant="outline" icon={Save} onClick={() => void handleSavePublicIp()}>Save</Button>
+              </div>
+            )}
             {!isSubuser && (
               <div className="flex flex-wrap gap-2">
                 <Button size="sm" variant="outline" className="flex-1" onClick={() => void handleToggleRspamd()}>
@@ -414,6 +560,61 @@ export function EmailPage() {
                 <Button size="sm" variant="outline" className="flex-1" onClick={() => setRelayOpen(true)}>
                   Configure Relay
                 </Button>
+              </div>
+            )}
+            <div className="flex flex-wrap gap-2">
+              {!isSubuser && (
+                <Button size="sm" variant="outline" className="flex-1" loading={flushBusy} onClick={() => void handleFlushQueue()}>
+                  Flush Queue
+                </Button>
+              )}
+              <Button size="sm" variant="outline" className="flex-1" onClick={() => setTestOpen((v) => !v)}>
+                Send Test Email
+              </Button>
+              {!isSubuser && (
+                <Button size="sm" variant="outline" className="flex-1" loading={logsBusy} onClick={() => { setShowLogs((v) => !v); void loadMailLogs(); }}>
+                  Mail Logs
+                </Button>
+              )}
+            </div>
+            {testOpen && (
+              <div className="rounded-xl border border-line bg-field p-3 space-y-2">
+                <p className="text-xs text-fg-2">Test email bhejo — backend Postfix queue check karke asal verdict dega (delivered / stuck+reason / bounced). Recipient khali chhoda to apne mailbox par local delivery test hoga.</p>
+                <div className="flex gap-2">
+                  <div className="flex-1">
+                    <Input label="Test recipient" placeholder="gmail@example.com (blank = own mailbox)" value={testTo} onChange={(e) => setTestTo(e.target.value)} />
+                  </div>
+                  <Button size="sm" icon={Send} loading={testBusy} onClick={() => void handleTestSend()} className="self-end">Send Test</Button>
+                </div>
+              </div>
+            )}
+            {testResult && (
+              <div className={`rounded-xl border px-3.5 py-3 text-xs space-y-1 ${testResult.error ? "border-bad/40 bg-bad/10" : testResult.delivered || testResult.localDelivered ? "border-ok/40 bg-ok/10" : "border-amber-500/40 bg-amber-500/10"}`}>
+                {testResult.error ? (
+                  <p className="font-semibold text-bad break-words">{testResult.error}</p>
+                ) : (
+                  <>
+                    <p className="font-semibold text-fg">Result: {testResult.from} → {testResult.to}</p>
+                    <p className="text-fg-2">
+                      {testResult.localDelivered === true ? "✓ Local delivery confirmed — mail Maildir me pahunch gaya"
+                        : testResult.localDelivered === false ? "✗ Local delivery FAILED — mail mailbox tak nahi pahuncha (Mail Logs dekho)"
+                        : testResult.bounced ? "✗ Remote server ne bounce/reject kiya"
+                        : testResult.deferred ? "⚠ Queue me atka hai (deferred) — neeche reason dekho"
+                        : testResult.delivered ? "✓ Remote server ne accept kar liya (delivered)"
+                        : "Postfix queue me hai"}
+                    </p>
+                    {testResult.reason && <p className="font-mono text-[11px] text-fg-3 break-words">{testResult.reason}</p>}
+                  </>
+                )}
+              </div>
+            )}
+            {showLogs && !isSubuser && (
+              <div className="rounded-xl border border-line bg-field p-3 space-y-2">
+                <div className="flex items-center justify-between">
+                  <p className="text-xs font-semibold text-fg">Postfix / Dovecot logs</p>
+                  <Button size="sm" variant="ghost" icon={RefreshCw} loading={logsBusy} onClick={() => void loadMailLogs()}>Refresh</Button>
+                </div>
+                <pre className="text-[10px] leading-relaxed font-mono text-fg-3 max-h-64 overflow-auto whitespace-pre-wrap break-words">{mailLogs.length ? mailLogs.join("\n") : "No log lines yet."}</pre>
               </div>
             )}
           </div>
@@ -456,6 +657,21 @@ export function EmailPage() {
             Cloudflare API token is not connected yet — copy the records below manually or ask the administrator to connect Cloudflare.
           </p>
         )}
+        {(() => {
+          const chk = mailStatus?.dns?.find((d) => d.domain === dnsDomain);
+          if (!chk) return null;
+          return (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[11px] font-semibold text-fg-2 mr-1">Live DNS check:</span>
+              <Badge tone={chk.mx.ok ? "ok" : "bad"}>MX {chk.mx.ok ? "✓" : "✗"}</Badge>
+              <Badge tone={chk.mailA.ok ? "ok" : "bad"}>mail A {chk.mailA.ok ? "✓" : "✗"}</Badge>
+              <Badge tone={chk.spf.ok ? "ok" : "bad"}>SPF {chk.spf.ok ? "✓" : "✗"}</Badge>
+              <Badge tone={chk.dkim.ok ? "ok" : "bad"}>DKIM {chk.dkim.ok ? "✓" : "✗"}</Badge>
+              <Badge tone={chk.dmarc.ok ? "ok" : "bad"}>DMARC {chk.dmarc.ok ? "✓" : "✗"}</Badge>
+              <span className="text-[11px] text-fg-3 w-full sm:w-auto">{chk.mx.detail}</span>
+            </div>
+          );
+        })()}
 
         <div className="overflow-x-auto rounded-xl border border-line">
           <table className="w-full min-w-[720px]">

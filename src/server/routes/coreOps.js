@@ -131,20 +131,11 @@ export function registerCoreOpsRoutes(app, { requireAuth, loadState, saveState, 
     res.json({ ok: true, policy: state.tlsPolicy });
   });
 
-  // ── 3. Mail PATCH (Quota, Forwarders, Autoresponder, Spam Filter, Status) ──
-  app.patch('/api/mail/:id', requireAuth, (req, res) => {
-    const state = loadState();
-    const m = (state.emails || []).find((e) => e.id === req.params.id);
-    if (!m) return res.status(404).json({ error: 'Mailbox not found' });
-    const b = req.body || {};
-    if (b.status === 'active' || b.status === 'suspended') m.status = b.status;
-    if (b.quota !== undefined) m.quota = Number(b.quota) || 0;
-    if (Array.isArray(b.forwarders)) m.forwarders = b.forwarders;
-    if (typeof b.autoresponder === 'string') m.autoresponder = b.autoresponder;
-    if (typeof b.spamFilter === 'boolean') m.spamFilter = b.spamFilter;
-    saveState(state);
-    res.json({ ok: true, email: m });
-  });
+  // Mail PATCH lives in mailOps.js (routes/mailOps.js) — it owns mailbox
+  // sync (Dovecot users + Postfix maps), domain ownership checks, and
+  // password-hash stripping. The old state-only handler that lived here was
+  // registered first, shadowed the real one, never synced, and leaked
+  // _passwordHash in its response.
 
   // ── 4. Real Cron Jobs CRUD + Execute Now + /etc/cron.d sync (Tenant Scoped) ──
   function syncCronFile(crons) {

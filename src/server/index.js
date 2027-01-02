@@ -233,6 +233,22 @@ function getServerIps() {
   const now = Date.now();
   if (cachedIps && now - lastIpCheck < 300_000) return cachedIps;
 
+  // Explicit override wins: behind NAT/LXC the container IP is not the
+  // public one, and a wrong IP silently breaks MX/SPF for mail.
+  const envIp = String(process.env.HOREKI_PUBLIC_IP || '').trim();
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(envIp)) {
+    let envLocal = '127.0.0.1';
+    const nets0 = os.networkInterfaces();
+    outer0: for (const name of Object.keys(nets0)) {
+      for (const net of nets0[name] || []) {
+        if (net.family === 'IPv4' && !net.internal) { envLocal = net.address; break outer0; }
+      }
+    }
+    cachedIps = { publicIpv4: envIp, localIpv4: envLocal };
+    lastIpCheck = now;
+    return cachedIps;
+  }
+
   let localIpv4 = '127.0.0.1';
   const nets = os.networkInterfaces();
   outer: for (const name of Object.keys(nets)) {

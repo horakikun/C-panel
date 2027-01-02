@@ -1,6 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import net from 'node:net';
+import dns from 'node:dns/promises';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { cfFetch } from '../lib/cloudflare.js';
 import { isAllowedDomainForUser, normalizeHost } from './cloudflareScoped.js';
@@ -14,6 +16,362 @@ const POSTFIX_SASL = '/etc/postfix/sasl_passwd';
 const OPENDKIM_KEYS = '/etc/opendkim/keys';
 const WEBMAIL_DIR = '/var/www/webmail';
 const NGINX_SNIPPET = '/etc/nginx/snippets/horeki-static.conf';
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function isPrivateIpv4(ip) {
+  const m = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(String(ip || ''));
+  if (!m) return false;
+  const a = Number(m[1]); const b = Number(m[2]);
+  if (a === 10 || a === 127) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
+  return false;
+}
+
+function tcpProbe(host, port, timeoutMs = 800) {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (v) => { if (done) return; done = true; try { socket.destroy(); } catch { /* ignore */ } resolve(v); };
+    const socket = net.connect({ host, port });
+    socket.setTimeout(timeoutMs);
+    socket.once('connect', () => finish(true));
+    socket.once('timeout', () => finish(false));
+    socket.once('error', () => finish(false));
+  });
+}
+
+async function dnsWithTimeout(fn, ms = 3500) {
+  let timer;
+  const timeout = new Promise((res) => { timer = setTimeout(() => res(null), ms); });
+  try {
+    return await Promise.race([fn(), timeout]);
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Minimal SMTP client for loopback Postfix submission: captures the real
+// server response + queue id instead of blindly trusting sendmail's exit 0
+// (which only means "accepted into the local queue" — the old code reported
+// that as delivered even when the mail sat deferred forever).
+function smtpDialogue(from, to, raw) {
+  return new Promise((resolve) => {
+    let step = 0;
+    let buf = '';
+    let queueId = '';
+    let finished = false;
+    const socket = net.connect({ host: '127.0.0.1', port: 25 });
+    socket.setTimeout(10000);
+    const done = (result) => {
+      if (finished) return;
+      finished = true;
+      try { socket.destroy(); } catch { /* ignore */ }
+      resolve(result);
+    };
+    const send = (line) => socket.write(`${line}\r\n`);
+    const dotStuffed = raw.split(/\r?\n/).map((l) => (l.startsWith('.') ? `.${l}` : l)).join('\r\n');
+    const dataPayload = `${dotStuffed.endsWith('\r\n') ? dotStuffed : `${dotStuffed}\r\n`}.\r\n`;
+    socket.on('timeout', () => done({ ok: false, error: 'SMTP timeout talking to Postfix (127.0.0.1:25)' }));
+    socket.on('error', (err) => done({ ok: false, error: `SMTP connect to 127.0.0.1:25 failed: ${err.message}` }));
+    socket.on('data', (chunk) => {
+      buf += chunk.toString('utf8');
+      let idx;
+      while ((idx = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 1);
+        if (line.length < 3) continue;
+        const code = parseInt(line.slice(0, 3), 10);
+        if (line[3] === '-') continue; // multi-line reply continues
+        if (step === 0) {
+          if (code !== 220) return done({ ok: false, error: `SMTP greeting rejected: ${line}` });
+          send('EHLO horeki.local'); step = 1;
+        } else if (step === 1) {
+          if (code >= 400) return done({ ok: false, error: `EHLO rejected: ${line}` });
+          send(`MAIL FROM:<${from}>`); step = 2;
+        } else if (step === 2) {
+          if (code >= 400) return done({ ok: false, error: `MAIL FROM rejected: ${line}` });
+          send(`RCPT TO:<${to}>`); step = 3;
+        } else if (step === 3) {
+          if (code >= 400) return done({ ok: false, error: `RCPT TO rejected — recipient not accepted: ${line}` });
+          send('DATA'); step = 4;
+        } else if (step === 4) {
+          if (code >= 400) return done({ ok: false, error: `DATA rejected: ${line}` });
+          socket.write(dataPayload); step = 5;
+        } else if (step === 5) {
+          if (code >= 400) return done({ ok: false, error: `Message rejected by Postfix: ${line}` });
+          const m = /queued as ([0-9A-F]+)/i.exec(line);
+          if (m) queueId = m[1];
+          send('QUIT');
+          return done({ ok: true, queueId });
+        }
+      }
+    });
+  });
+}
+
+function sendmailInject(from, raw) {
+  const bin = fs.existsSync('/usr/sbin/sendmail') ? '/usr/sbin/sendmail' : (hasBin('sendmail') ? 'sendmail' : null);
+  if (!bin) return { ok: false, error: 'sendmail binary not found' };
+  const r = spawnSync(bin, ['-t', '-i', '-f', from], { input: raw, encoding: 'utf8', timeout: 15000 });
+  if (r.status === 0) return { ok: true };
+  return { ok: false, error: String(r.stderr || r.stdout || 'sendmail failed').trim() };
+}
+
+// Parse `postqueue -p` into entries with deferred reasons — this is how we
+// detect "accepted but stuck" mail (e.g. outbound port 25 blocked by VPS).
+function getQueueEntries() {
+  if (!hasBin('postqueue')) return [];
+  let out = '';
+  try {
+    out = execFileSync('postqueue', ['-p'], { encoding: 'utf8', timeout: 5000 });
+  } catch (err) {
+    out = String(err.stdout || '');
+  }
+  if (!out || /Mail queue is empty/.test(out)) return [];
+  const entries = [];
+  let cur = null;
+  for (const line of out.split('\n')) {
+    const idm = /^([0-9A-F]{8,})([*!])?\s+(\d+)\s+/.exec(line);
+    if (idm) {
+      const toks = line.trim().split(/\s+/);
+      cur = { id: idm[1], active: idm[2] === '*', size: Number(idm[3]), sender: toks[toks.length - 1] || '', to: [], reasons: [] };
+      entries.push(cur);
+      continue;
+    }
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('-Queue') || trimmed.startsWith('--')) { cur = null; continue; }
+    if (cur) {
+      if (trimmed.startsWith('(')) cur.reasons.push(trimmed.replace(/^\(|\)$/g, ''));
+      else if (trimmed.includes('@')) cur.to.push(trimmed);
+    }
+  }
+  return entries;
+}
+
+function scanPostfixLog(queueId) {
+  if (!queueId) return '';
+  try {
+    const out = execFileSync('journalctl', ['-u', 'postfix', '--no-pager', '-n', '400'], { encoding: 'utf8', timeout: 6000 });
+    let status = '';
+    for (const line of out.split('\n')) {
+      if (!line.includes(queueId)) continue;
+      const m = /status=(sent|bounced|deferred)/.exec(line);
+      if (m) status = m[1];
+    }
+    return status;
+  } catch {
+    return '';
+  }
+}
+
+function encodeMimeWord(str) {
+  const s = String(str || '');
+  // eslint-disable-next-line no-control-regex
+  if (/[^\x00-\x7F]/.test(s)) return `=?UTF-8?B?${Buffer.from(s, 'utf8').toString('base64')}?=`;
+  return s;
+}
+
+// Full send pipeline: SMTP to loopback Postfix → queue poll → log verdict.
+// Returns honest delivery state (delivered vs deferred-with-reason vs bounced).
+async function deliverViaPostfix({ from, to, subject, text }) {
+  const domain = String(from).split('@')[1] || 'localhost';
+  const messageId = `${crypto.randomUUID()}@${domain}`;
+  const raw = [
+    `From: <${from}>`,
+    `To: <${to}>`,
+    `Subject: ${encodeMimeWord(String(subject || '(no subject)').replace(/[\r\n]/g, ' '))}`,
+    `Date: ${new Date().toUTCString()}`,
+    `Message-ID: <${messageId}>`,
+    'MIME-Version: 1.0',
+    'Content-Type: text/plain; charset=UTF-8',
+    'Content-Transfer-Encoding: 8bit',
+    '',
+    String(text || ''),
+    '',
+  ].join('\r\n');
+
+  let method = 'smtp';
+  let via = await smtpDialogue(from, to, raw);
+  if (!via.ok) {
+    const sm = sendmailInject(from, raw);
+    if (sm.ok) {
+      via = { ok: true, queueId: '' };
+      method = 'sendmail';
+    } else {
+      return {
+        ok: false, method, messageId, raw,
+        error: `Postfix SMTP failed (${via.error}); sendmail fallback also failed (${sm.error}). Is Postfix running? Panel → Email → Setup Webmail installs the full stack.`,
+      };
+    }
+  }
+
+  // Poll the mail queue: accepted-into-queue is NOT delivered. If the entry
+  // is still there with a defer reason (port 25 blocked, DNS fail, remote
+  // greylist...), surface the reason instead of pretending success.
+  let lastHit = null;
+  for (let i = 0; i < 3; i += 1) {
+    await sleep(2000);
+    const entries = getQueueEntries();
+    const hit = entries.find((e) => (via.queueId && e.id === via.queueId) || e.to.includes(to));
+    lastHit = hit || null;
+    if (!hit) break;
+  }
+  if (lastHit) {
+    const reason = lastHit.reasons.join(' ').trim() || 'Still sitting in the Postfix queue';
+    return { ok: true, delivered: false, deferred: true, reason, queueId: via.queueId, method, messageId, raw };
+  }
+  const logStatus = scanPostfixLog(via.queueId);
+  if (logStatus === 'bounced') {
+    return { ok: true, delivered: false, bounced: true, reason: 'Remote server rejected/bounced the message — see Mail Logs for the exact SMTP reply', queueId: via.queueId, method, messageId, raw };
+  }
+  return { ok: true, delivered: true, deferred: false, confirmed: logStatus === 'sent', queueId: via.queueId, method, messageId, raw };
+}
+
+function storeSentCopy(acc, raw) {
+  try {
+    const [local, dom] = acc.address.split('@');
+    // Real Dovecot Maildir folder (.Sent/cur with ":2,S") so SnappyMail and
+    // IMAP clients actually see it — the old plain "sent/" dir was invisible
+    // to everything except this panel's own reader.
+    const curDir = path.join(VMAIL_ROOT, dom, local, '.Sent', 'cur');
+    fs.mkdirSync(curDir, { recursive: true, mode: 0o700 });
+    const file = path.join(curDir, `${Date.now()}.${crypto.randomBytes(6).toString('hex')}:2,S`);
+    fs.writeFileSync(file, raw, { mode: 0o600 });
+    spawnSync('chown', ['-R', 'vmail:vmail', path.join(VMAIL_ROOT, dom)], { timeout: 4000 });
+  } catch { /* non-root */ }
+}
+
+function maildirUsedMb(address) {
+  try {
+    const [local, dom] = String(address || '').split('@');
+    if (!local || !dom) return 0;
+    const root = path.join(VMAIL_ROOT, dom, local);
+    if (!fs.existsSync(root)) return 0;
+    let bytes = 0;
+    let count = 0;
+    const stack = [root];
+    while (stack.length && count < 4000) {
+      const dir = stack.pop();
+      let ents = [];
+      try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch { continue; }
+      for (const ent of ents) {
+        if (count >= 4000) break;
+        const full = path.join(dir, ent.name);
+        if (ent.isDirectory()) stack.push(full);
+        else if (ent.isFile()) {
+          try { bytes += fs.statSync(full).size; count += 1; } catch { /* ignore */ }
+        }
+      }
+    }
+    return Math.round((bytes / 1048576) * 100) / 100;
+  } catch {
+    return 0;
+  }
+}
+
+async function checkDomainDns(domain, serverIp) {
+  const clean = normalizeHost(domain);
+  const joinTxt = (arr) => (Array.isArray(arr) ? arr.map((parts) => parts.join('')).join(' ') : '');
+  const [mx, mailA, txtRoot, txtDkim, txtDmarc] = await Promise.all([
+    dnsWithTimeout(() => dns.resolveMx(clean)),
+    dnsWithTimeout(() => dns.resolve4(`mail.${clean}`)),
+    dnsWithTimeout(() => dns.resolveTxt(clean)),
+    dnsWithTimeout(() => dns.resolveTxt(`default._domainkey.${clean}`)),
+    dnsWithTimeout(() => dns.resolveTxt(`_dmarc.${clean}`)),
+  ]);
+  const mxList = Array.isArray(mx) ? mx.map((r) => `${r.priority} ${String(r.exchange).replace(/\.$/, '')}`) : [];
+  let mxOk = false;
+  let mxDetail = 'No MX record found — inbound mail has nowhere to go';
+  if (Array.isArray(mx) && mx.length) {
+    const exchanges = [...new Set(mx.map((r) => String(r.exchange).replace(/\.$/, '').toLowerCase()))];
+    if (exchanges.includes(`mail.${clean}`)) {
+      const aVals = Array.isArray(mailA) ? mailA : [];
+      mxOk = aVals.includes(serverIp);
+      mxDetail = mxOk
+        ? `MX → mail.${clean} → ${serverIp}`
+        : `MX → mail.${clean}, but mail.${clean} A = ${aVals.join(', ') || 'missing'} (expected ${serverIp})`;
+    } else {
+      const resolved = await Promise.all(exchanges.slice(0, 3).map((ex) => dnsWithTimeout(() => dns.resolve4(ex))));
+      mxOk = resolved.some((r) => Array.isArray(r) && r.includes(serverIp));
+      mxDetail = mxOk
+        ? `MX → ${exchanges.join(', ')} → ${serverIp}`
+        : `MX points to ${exchanges.join(', ')} — not this server (${serverIp})`;
+    }
+  }
+  const spfValue = (Array.isArray(txtRoot) ? txtRoot.map((parts) => parts.join('')) : []).find((t) => t.startsWith('v=spf1')) || '';
+  const spfOk = Boolean(spfValue) && (spfValue.includes(serverIp) || /\bmx\b/.test(spfValue) || /\ba\b/.test(spfValue) || spfValue.includes('include:'));
+  return {
+    domain: clean,
+    mx: { ok: mxOk, records: mxList, detail: mxDetail },
+    mailA: { ok: Array.isArray(mailA) && mailA.includes(serverIp), values: Array.isArray(mailA) ? mailA : [] },
+    spf: { ok: spfOk, value: spfValue || null },
+    dkim: { ok: /v=DKIM1/i.test(joinTxt(txtDkim)) },
+    dmarc: { ok: /v=DMARC1/i.test(joinTxt(txtDmarc)) },
+  };
+}
+
+// Keep /etc/opendkim/{KeyTable,SigningTable} in sync with mailbox domains so
+// outgoing mail is actually DKIM-signed (previously OpenDKIM was installed
+// but never configured, so DNS DKIM records existed yet nothing was signed).
+function syncDkimTables(domains) {
+  try {
+    if (!fs.existsSync('/etc/opendkim')) return;
+    fs.mkdirSync(OPENDKIM_KEYS, { recursive: true, mode: 0o750 });
+    const cleanDomains = [...new Set((domains || []).map((d) => normalizeHost(d)).filter((d) => d && d.includes('.')))];
+    for (const d of cleanDomains) {
+      try { getOrCreateDkimKey(d); } catch { /* best effort */ }
+    }
+    // Union with existing entries so single-domain calls never clobber others.
+    const existing = new Set();
+    try {
+      const cur = fs.readFileSync('/etc/opendkim/SigningTable', 'utf8');
+      for (const m of cur.matchAll(/@([a-z0-9.-]+)\s+/gi)) existing.add(m[1].toLowerCase());
+    } catch { /* ignore */ }
+    const all = [...new Set([...cleanDomains, ...existing])];
+    if (!all.length) return;
+    const keyLines = [];
+    const signLines = [];
+    for (const d of all) {
+      const priv = path.join(OPENDKIM_KEYS, d, 'default.private');
+      if (fs.existsSync(priv)) {
+        keyLines.push(`default._domainkey.${d} ${d}:default:${priv}`);
+        signLines.push(`*@${d} default._domainkey.${d}`);
+      }
+    }
+    if (!keyLines.length) return;
+    fs.writeFileSync('/etc/opendkim/KeyTable', `${keyLines.join('\n')}\n`, { mode: 0o640 });
+    fs.writeFileSync('/etc/opendkim/SigningTable', `${signLines.join('\n')}\n`, { mode: 0o640 });
+    spawnSync('chown', ['root:opendkim', '/etc/opendkim/KeyTable', '/etc/opendkim/SigningTable'], { timeout: 3000 });
+    const r = spawnSync('systemctl', ['reload', 'opendkim'], { timeout: 8000 });
+    if (r.status !== 0) spawnSync('systemctl', ['restart', 'opendkim'], { timeout: 10000 });
+  } catch { /* best effort */ }
+}
+
+// Milter chain: Rspamd (optional, first) → OpenDKIM (signing). Replaces the
+// old toggle that overwrote smtpd_milters with rspamd only, killing DKIM.
+function applyMilterConfig(rspamdEnabled) {
+  if (!hasBin('postconf')) return false;
+  const chain = [];
+  if (rspamdEnabled) chain.push('inet:127.0.0.1:11332');
+  if (fs.existsSync('/etc/opendkim.conf') && fs.existsSync('/etc/opendkim/SigningTable')) chain.push('inet:127.0.0.1:8891');
+  try {
+    execFileSync('postconf', ['-e', `smtpd_milters = ${chain.join(', ')}`], { timeout: 5000 });
+    execFileSync('postconf', ['-e', `non_smtpd_milters = ${chain.join(', ')}`], { timeout: 5000 });
+    execFileSync('postconf', ['-e', 'milter_default_action = accept'], { timeout: 5000 });
+    execFileSync('postconf', ['-e', 'milter_protocol = 6'], { timeout: 5000 });
+    spawnSync('systemctl', ['reload', 'postfix'], { timeout: 5000 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+let outbound25Cache = { at: 0, value: null };
 
 function hasBin(bin) {
   try {
@@ -62,8 +420,10 @@ function hashMailPassword(plainPassword) {
       }).trim();
     } catch { /* fallback below */ }
   }
-  const salt = crypto.randomBytes(8).toString('hex');
-  return `{SHA512-CRYPT}$6$${salt}$${crypto.scryptSync(pw, salt, 32).toString('hex')}`;
+  // No doveadm/openssl available: do NOT invent a fake hash format Dovecot
+  // can never verify. Return null — sync then warns loudly instead of
+  // silently creating a mailbox nobody can log into.
+  return null;
 }
 
 function syncDovecotAndPostfix(emails) {
@@ -94,12 +454,13 @@ function syncDovecotAndPostfix(emails) {
       }
 
       const dovecotRows = [];
+      let missingHashes = 0;
       for (const acc of activeEmails) {
         if (acc.status === 'suspended') continue;
         const [local, dom] = acc.address.split('@');
         const maildir = path.join(VMAIL_ROOT, dom, local);
         try {
-          for (const sub of ['cur', 'new', 'tmp']) {
+          for (const sub of ['cur', 'new', 'tmp', '.Sent/cur', '.Sent/new', '.Sent/tmp', '.Drafts/cur', '.Drafts/new', '.Drafts/tmp', '.Trash/cur', '.Trash/new', '.Trash/tmp', '.Junk/cur', '.Junk/new', '.Junk/tmp', '.Archive/cur', '.Archive/new', '.Archive/tmp']) {
             fs.mkdirSync(path.join(maildir, sub), { recursive: true, mode: 0o700 });
           }
           spawnSync('chown', ['-R', 'vmail:vmail', path.join(VMAIL_ROOT, dom)], { timeout: 4000 });
@@ -109,11 +470,22 @@ function syncDovecotAndPostfix(emails) {
         if (hash) {
           const quotaRule = acc.quota ? `userdb_quota_rule=*:storage=${Number(acc.quota)}M` : '';
           dovecotRows.push(`${acc.address}:${hash}:5000:5000::${maildir}::${quotaRule}`);
+        } else if (acc.status !== 'suspended') {
+          missingHashes += 1;
         }
       }
 
       fs.writeFileSync(DOVECOT_USERS, dovecotRows.length ? `${dovecotRows.join('\n')}\n` : '', { mode: 0o640 });
+      // Dovecot's auth process runs as user "dovecot" — root:root 0640 would
+      // make EVERY mailbox login fail. Force root:dovecot 0640 on each sync.
+      try {
+        spawnSync('chown', ['root:dovecot', DOVECOT_USERS], { timeout: 3000 });
+        fs.chmodSync(DOVECOT_USERS, 0o640);
+      } catch { /* non-root */ }
       notes.push(`Dovecot users synced (${dovecotRows.length})`);
+      if (missingHashes > 0) {
+        notes.push(`${missingHashes} mailbox(es) have no password hash (doveadm/openssl missing?) — IMAP/webmail login will NOT work for them until fixed`);
+      }
     } else {
       notes.push('Dovecot not installed on this host — click "Setup Webmail" (or run sudo bash deploy/setup-mail.sh) so real mailbox login works');
     }
@@ -154,6 +526,13 @@ function syncDovecotAndPostfix(emails) {
   } catch (err) {
     notes.push(`Postfix sync skipped: ${err.message}`);
   }
+
+  // DKIM signing must follow virtual domains: register keys with OpenDKIM
+  // so outgoing mail gets signed (setup script writes the base config).
+  try {
+    const domains = Array.from(new Set(activeEmails.filter((e) => e.status !== 'suspended').map((e) => e.domain).filter(Boolean)));
+    if (domains.length && fs.existsSync('/etc/opendkim')) syncDkimTables(domains);
+  } catch { /* best effort */ }
 
   return notes;
 }
@@ -201,6 +580,8 @@ function getOrCreateDkimKey(domain) {
     fs.mkdirSync(domDir, { recursive: true, mode: 0o750 });
     fs.writeFileSync(privFile, privateKey, { mode: 0o600 });
     fs.writeFileSync(txtFile, `default._domainkey IN TXT ( "v=DKIM1; h=sha256; k=rsa; p=${pubB64}" )\n`, { mode: 0o644 });
+    // OpenDKIM daemon runs as "opendkim" — a root-owned 0600 key is unreadable.
+    spawnSync('chown', ['-R', 'opendkim:opendkim', domDir], { timeout: 4000 });
   } catch { /* non-root */ }
   return { selector: 'default', publicKeyB64: pubB64, source: 'generated' };
 }
@@ -232,22 +613,22 @@ export function registerMailRoutes(app, { requireAuth, loadState, saveState, get
     return { selector: 'default', publicKeyB64: pubB64, source: fallbackTxt };
   }
 
+  // Public IP used for MX/SPF generation: panel override (state) wins,
+  // then env, then detection. A private/container IP here silently breaks
+  // inbound mail (MX points at an unroutable address), so it is overrideable.
+  function effectiveServerIp(state) {
+    return state?.mailPublicIp || process.env.HOREKI_PUBLIC_IP || getServerIps().publicIpv4 || getServerIps().localIpv4 || '127.0.0.1';
+  }
+
   // ── 1. Live Mail Stack Status ──
-  app.get('/api/mail/status', requireAuth, (_req, res) => {
+  app.get('/api/mail/status', requireAuth, async (req, res) => {
     const state = loadState();
     const postfix = hasBin('postconf') || hasBin('postqueue') ? svcState(['postfix']) : 'not installed';
     const dovecot = hasBin('doveadm') || hasBin('dovecot') ? svcState(['dovecot']) : 'not installed';
     const rspamd = hasBin('rspamd') || hasBin('rspamadm') ? svcState(['rspamd']) : 'not installed';
     const opendkim = hasBin('opendkim') || hasBin('opendkim-genkey') ? svcState(['opendkim']) : 'not installed';
 
-    let queue = 0;
-    if (hasBin('postqueue')) {
-      try {
-        const out = execFileSync('postqueue', ['-p'], { encoding: 'utf8', timeout: 4000 });
-        const m = /--\s+\d+\s+Kbytes\s+in\s+(\d+)\s+Request/.exec(out);
-        queue = m ? Number(m[1]) : 0;
-      } catch { queue = 0; }
-    }
+    const queueEntries = getQueueEntries();
 
     const snappymailInstalled = fs.existsSync(path.join(WEBMAIL_DIR, 'index.php'));
     let nginxWebmailRoute = false;
@@ -258,6 +639,38 @@ export function registerMailRoutes(app, { requireAuth, loadState, saveState, get
     } catch { /* ignore */ }
 
     const relay = state.mailRelay || {};
+    const effectiveIp = effectiveServerIp(state);
+
+    // Which mail ports actually accept connections on loopback?
+    const listenerPorts = [25, 587, 465, 143, 993];
+    const probeResults = await Promise.all(listenerPorts.map((port) => tcpProbe('127.0.0.1', port, 700)));
+    const listeners = {};
+    listenerPorts.forEach((port, i) => { listeners[String(port)] = probeResults[i]; });
+
+    // Can this host even reach the internet on port 25? (Many VPS/LXC
+    // providers block outbound 25 → direct delivery stalls in the queue
+    // forever; the fix is an SMTP relay.) Cached 2 minutes.
+    let outboundPort25 = null;
+    if (!relay.host || relay.provider === 'none') {
+      if (!outbound25Cache.value || Date.now() - outbound25Cache.at > 120000) {
+        outbound25Cache = { at: Date.now(), value: await tcpProbe('gmail-smtp-in.l.google.com', 25, 4000) };
+      }
+      outboundPort25 = outbound25Cache.value;
+    }
+
+    // Live DNS health per mailbox domain (MX / mail A / SPF / DKIM / DMARC).
+    let dnsDomains = [...new Set((state.emails || []).map((e) => e.domain).filter(Boolean))];
+    if (req.user?.role === 'subuser') dnsDomains = dnsDomains.filter((d) => isAllowedDomainForUser(req.user, d));
+    const dnsChecks = await Promise.all(dnsDomains.slice(0, 5).map((d) => checkDomainDns(d, effectiveIp)));
+
+    let dkimSigning = false;
+    try {
+      dkimSigning = fs.existsSync('/etc/opendkim/SigningTable')
+        && String(execFileSync('postconf', ['smtpd_milters'], { encoding: 'utf8', timeout: 4000 })).includes('8891');
+    } catch { /* ignore */ }
+    let vmailUser = false;
+    try { execFileSync('id', ['-u', 'vmail'], { stdio: 'ignore' }); vmailUser = true; } catch { /* not created yet */ }
+
     res.json({
       ok: true,
       postfix,
@@ -267,7 +680,19 @@ export function registerMailRoutes(app, { requireAuth, loadState, saveState, get
       webmail: snappymailInstalled ? 'snappymail' : 'not installed',
       webmailUrl: '/webmail/',
       nginxWebmailRoute,
-      queue,
+      queue: queueEntries.length,
+      queueInfo: {
+        count: queueEntries.length,
+        entries: queueEntries.slice(0, 5).map((e) => ({ id: e.id, sender: e.sender, to: e.to, reasons: e.reasons.slice(0, 2) })),
+      },
+      listeners,
+      outboundPort25,
+      dns: dnsChecks,
+      dkimSigning,
+      vmailUser,
+      publicIp: effectiveIp,
+      publicIpOverride: state.mailPublicIp || '',
+      ipLooksPrivate: isPrivateIpv4(effectiveIp),
       vmailRoot: VMAIL_ROOT,
       ips: getServerIps(),
       relay: {
@@ -284,7 +709,7 @@ export function registerMailRoutes(app, { requireAuth, loadState, saveState, get
   // ── 2. Scoped Mailbox List / Create / Delete ──
   app.get('/api/mail', requireAuth, (req, res) => {
     const state = loadState();
-    const list = (state.emails || []).map(({ _passwordHash, ...safe }) => safe);
+    const list = (state.emails || []).map(({ _passwordHash, ...safe }) => ({ ...safe, used: maildirUsedMb(safe.address) }));
     if (req.user?.role === 'subuser') {
       return res.json({ emails: list.filter((e) => isAllowedDomainForUser(req.user, e.domain)) });
     }
@@ -327,12 +752,20 @@ export function registerMailRoutes(app, { requireAuth, loadState, saveState, get
       createdAt: new Date().toISOString(),
     };
 
-    const forSync = [...(state.emails || []), { ...record, _passwordHash: pwStr ? hashMailPassword(pwStr) : undefined }];
-    const syncNotes = syncDovecotAndPostfix(forSync);
+    // Persist the password HASH (never the plain password) server-side so a
+    // suspend→activate cycle or users-file rewrite can never lose the login.
+    // GET /api/mail strips _passwordHash before responding.
+    const pwHash = pwStr ? hashMailPassword(pwStr) : null;
+    if (pwStr && !pwHash) {
+      return res.status(500).json({ error: 'Could not hash the mailbox password (doveadm/openssl missing on host) — run Setup Webmail first, then create the mailbox' });
+    }
+    const stored = { ...record, ...(pwHash ? { _passwordHash: pwHash } : {}) };
+    const syncNotes = syncDovecotAndPostfix([...(state.emails || []), stored]);
 
-    state.emails.push(record);
+    state.emails.push(stored);
     saveState(state);
-    res.status(201).json({ email: record, syncNotes });
+    const { _passwordHash, ...safeRecord } = stored;
+    res.status(201).json({ email: safeRecord, syncNotes });
   });
 
   app.delete('/api/mail/:id', requireAuth, (req, res) => {
@@ -350,21 +783,94 @@ export function registerMailRoutes(app, { requireAuth, loadState, saveState, get
   });
 
   // ── 2b. Built-In Webmail Inbox Reader & Outbound Mail Sender ──
+  function decodeMimeHeader(str) {
+    return String(str || '').replace(/=\?([^?]+)\?([BbQq])\?([^?]*)\?=/g, (_m, _charset, enc, text) => {
+      try {
+        if (enc.toLowerCase() === 'b') return Buffer.from(text, 'base64').toString('utf8');
+        const bytes = [];
+        const clean = String(text).replace(/_/g, ' ');
+        for (let i = 0; i < clean.length; i += 1) {
+          if (clean[i] === '=' && /^[0-9A-F]{2}$/i.test(clean.slice(i + 1, i + 3))) {
+            bytes.push(parseInt(clean.slice(i + 1, i + 3), 16)); i += 2;
+          } else bytes.push(clean.charCodeAt(i) & 0xff);
+        }
+        return Buffer.from(bytes).toString('utf8');
+      } catch {
+        return text;
+      }
+    });
+  }
+
+  function decodeBodyPart(text, encoding) {
+    const enc = String(encoding || '').toLowerCase().trim();
+    try {
+      if (enc === 'base64') return Buffer.from(String(text).replace(/\s+/g, ''), 'base64').toString('utf8');
+      if (enc === 'quoted-printable') {
+        const bytes = [];
+        const clean = String(text).replace(/=\r?\n/g, '');
+        for (let i = 0; i < clean.length; i += 1) {
+          if (clean[i] === '=' && /^[0-9A-F]{2}$/i.test(clean.slice(i + 1, i + 3))) {
+            bytes.push(parseInt(clean.slice(i + 1, i + 3), 16)); i += 2;
+          } else bytes.push(clean.charCodeAt(i) & 0xff);
+        }
+        return Buffer.from(bytes).toString('utf8');
+      }
+    } catch { /* fall through */ }
+    return text;
+  }
+
+  function extractTextBody(rawBody, contentType, encoding) {
+    const ct = String(contentType || '').toLowerCase();
+    if (ct.includes('multipart/')) {
+      const m = /boundary="?([^"\r\n]+)"?/i.exec(contentType);
+      if (m) {
+        const parts = rawBody.split(`--${m[1]}`);
+        let html = '';
+        for (const part of parts) {
+          const splitIdx = part.search(/\r?\n\r?\n/);
+          if (splitIdx < 0) continue;
+          const head = part.slice(0, splitIdx);
+          const pbody = part.slice(splitIdx).replace(/^\r?\n\r?\n/, '').replace(/\r?\n--$/, '');
+          const pct = (/^content-type:\s*(.+)$/im.exec(head) || [])[1] || '';
+          const penc = (/^content-transfer-encoding:\s*(.+)$/im.exec(head) || [])[1] || '';
+          if (/text\/plain/i.test(pct)) {
+            const t = decodeBodyPart(pbody, penc).trim();
+            if (t) return t;
+          }
+          if (/text\/html/i.test(pct) && !html) html = decodeBodyPart(pbody, penc);
+        }
+        if (html) {
+          return html
+            .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+            .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+            .replace(/<[^>]+>/g, ' ')
+            .replace(/&nbsp;/gi, ' ')
+            .replace(/&amp;/gi, '&').replace(/&lt;/gi, '<').replace(/&gt;/gi, '>')
+            .replace(/[ \t]+/g, ' ')
+            .trim();
+        }
+        return '';
+      }
+    }
+    return decodeBodyPart(rawBody, encoding);
+  }
+
   function parseMaildirFile(raw, filename) {
     const splitIdx = raw.search(/\r?\n\r?\n/);
-    const headerBlock = splitIdx >= 0 ? raw.slice(0, splitIdx) : raw;
-    const body = splitIdx >= 0 ? raw.slice(splitIdx).replace(/^\r?\n\r?\n/, '') : '';
+    const headerBlock = (splitIdx >= 0 ? raw.slice(0, splitIdx) : raw).replace(/\r?\n[ \t]+/g, ' ');
+    const bodyRaw = splitIdx >= 0 ? raw.slice(splitIdx).replace(/^\r?\n\r?\n/, '') : '';
     const getHeader = (name) => {
       const m = new RegExp(`^${name}:\\s*(.+)$`, 'im').exec(headerBlock);
-      return m ? m[1].trim() : '';
+      return m ? decodeMimeHeader(m[1].trim()) : '';
     };
+    const body = extractTextBody(bodyRaw, getHeader('Content-Type'), getHeader('Content-Transfer-Encoding')).slice(0, 16000);
     return {
       id: filename,
       from: getHeader('From') || 'unknown',
       to: getHeader('To') || '',
       subject: getHeader('Subject') || '(no subject)',
       date: getHeader('Date') || '',
-      body: body.slice(0, 16000),
+      body,
       snippet: body.replace(/\s+/g, ' ').trim().slice(0, 140),
     };
   }
@@ -380,18 +886,26 @@ export function registerMailRoutes(app, { requireAuth, loadState, saveState, get
     const [local, dom] = acc.address.split('@');
     const messages = [];
     for (const baseRoot of [VMAIL_ROOT, '/var/vmail']) {
-      for (const box of ['new', 'cur', 'sent']) {
-        const dir = path.join(baseRoot, dom, local, box);
+      const folderDefs = [
+        { rel: 'new', folder: 'Inbox' },
+        { rel: 'cur', folder: 'Inbox' },
+        { rel: path.join('.Sent', 'cur'), folder: 'Sent' },
+        { rel: path.join('.Sent', 'new'), folder: 'Sent' },
+        { rel: 'sent', folder: 'Sent' },
+      ];
+      for (const { rel, folder } of folderDefs) {
+        const dir = path.join(baseRoot, dom, local, rel);
         if (!fs.existsSync(dir)) continue;
         try {
           const files = fs.readdirSync(dir)
+            .filter((name) => !name.startsWith('.') && !name.includes('dovecot-uidlist'))
             .map((name) => ({ name, full: path.join(dir, name), mtime: fs.statSync(path.join(dir, name)).mtimeMs }))
             .sort((a, b) => b.mtime - a.mtime)
             .slice(0, 30);
           for (const f of files) {
             try {
               const raw = fs.readFileSync(f.full, 'utf8');
-              messages.push({ ...parseMaildirFile(raw, f.name), folder: box === 'sent' ? 'Sent' : 'Inbox' });
+              messages.push({ ...parseMaildirFile(raw, f.name), folder });
             } catch { /* skip unreadable */ }
           }
         } catch { /* skip */ }
@@ -400,7 +914,7 @@ export function registerMailRoutes(app, { requireAuth, loadState, saveState, get
     res.json({ ok: true, address: acc.address, messages: messages.slice(0, 50) });
   });
 
-  app.post('/api/mail/:id/send', requireAuth, (req, res) => {
+  app.post('/api/mail/:id/send', requireAuth, async (req, res) => {
     const state = loadState();
     const acc = (state.emails || []).find((e) => e.id === req.params.id);
     if (!acc) return res.status(404).json({ error: 'Mailbox not found' });
@@ -419,41 +933,26 @@ export function registerMailRoutes(app, { requireAuth, loadState, saveState, get
     }
     if (!textBody) return res.status(400).json({ error: 'Message body required' });
 
-    const rfcMsg = [
-      `From: <${acc.address}>`,
-      `To: <${to}>`,
-      `Subject: ${subject}`,
-      `Date: ${new Date().toUTCString()}`,
-      `Message-ID: <${crypto.randomUUID()}@${acc.domain}>`,
-      'MIME-Version: 1.0',
-      'Content-Type: text/plain; charset=UTF-8',
-      '',
-      textBody,
-      '',
-    ].join('\r\n');
-
-    let method = 'local-sent-copy';
-    let delivered = false;
-    const sendmailBin = hasBin('sendmail') ? 'sendmail' : (fs.existsSync('/usr/sbin/sendmail') ? '/usr/sbin/sendmail' : null);
-    if (sendmailBin) {
-      const r = spawnSync(sendmailBin, ['-t', '-i', '-f', acc.address], { input: rfcMsg, encoding: 'utf8', timeout: 10000 });
-      if (r.status === 0) {
-        delivered = true;
-        method = 'postfix-sendmail';
-      } else {
-        return res.status(502).json({ error: (r.stderr || r.stdout || 'sendmail failed').trim() });
-      }
+    const result = await deliverViaPostfix({ from: acc.address, to, subject, text: textBody });
+    if (result.raw) storeSentCopy(acc, result.raw);
+    if (!result.ok) {
+      return res.status(502).json({ error: result.error || 'Mail delivery failed', method: result.method });
     }
-
-    // Store sent copy in Maildir/sent so Webmail UI displays Sent history
-    try {
-      const [local, dom] = acc.address.split('@');
-      const sentDir = path.join(VMAIL_ROOT, dom, local, 'sent');
-      fs.mkdirSync(sentDir, { recursive: true, mode: 0o700 });
-      fs.writeFileSync(path.join(sentDir, `${Date.now()}.${crypto.randomBytes(4).toString('hex')}.eml`), rfcMsg, { mode: 0o600 });
-    } catch { /* non-root */ }
-
-    res.json({ ok: true, delivered, method, to, subject });
+    // delivered=false + deferred=true means Postfix accepted it but the mail
+    // is stuck in the queue (usually outbound port 25 blocked / remote down).
+    // The UI must show that honestly instead of a green "sent".
+    res.json({
+      ok: true,
+      delivered: Boolean(result.delivered),
+      deferred: Boolean(result.deferred),
+      bounced: Boolean(result.bounced),
+      confirmed: Boolean(result.confirmed),
+      reason: result.reason || '',
+      queueId: result.queueId || '',
+      method: result.method,
+      to,
+      subject,
+    });
   });
 
   // ── 3. Install SnappyMail + Configure Nginx /webmail/ + Dovecot/Postfix/Rspamd ──
@@ -517,6 +1016,7 @@ export function registerMailRoutes(app, { requireAuth, loadState, saveState, get
         try {
           execFileSync('postconf', ['-e', 'relayhost ='], { timeout: 5000 });
           spawnSync('systemctl', ['reload', 'postfix'], { timeout: 5000 });
+          spawnSync('postqueue', ['-f'], { timeout: 10000 });
         } catch { /* ignore */ }
       }
       saveState(state);
@@ -542,6 +1042,8 @@ export function registerMailRoutes(app, { requireAuth, loadState, saveState, get
         execFileSync('postconf', ['-e', 'smtp_sasl_security_options = noanonymous'], { timeout: 5000 });
         execFileSync('postconf', ['-e', 'smtp_tls_security_level = encrypt'], { timeout: 5000 });
         spawnSync('systemctl', ['reload', 'postfix'], { timeout: 5000 });
+        // Retry everything stuck in the queue through the new relay right away.
+        spawnSync('postqueue', ['-f'], { timeout: 10000 });
       } catch (err) {
         return res.status(500).json({ error: `Postfix relay setup failed: ${err.message}` });
       }
@@ -567,14 +1069,14 @@ export function registerMailRoutes(app, { requireAuth, loadState, saveState, get
     }
     try {
       execFileSync('systemctl', [enable ? 'enable' : 'disable', '--now', 'rspamd'], { timeout: 8000 });
-      if (hasBin('postconf')) {
-        execFileSync('postconf', ['-e', enable ? 'smtpd_milters = inet:127.0.0.1:11332' : 'smtpd_milters ='], { timeout: 5000 });
-        spawnSync('systemctl', ['reload', 'postfix'], { timeout: 5000 });
-      }
-      res.json({ ok: true, rspamd: enable ? 'running' : 'inactive' });
     } catch (err) {
-      res.status(500).json({ error: err.message });
+      return res.status(500).json({ error: err.message });
     }
+    const state = loadState();
+    state.mailRspamdEnabled = enable;
+    saveState(state);
+    applyMilterConfig(enable); // chains rspamd + opendkim (was: rspamd overwrote DKIM)
+    res.json({ ok: true, rspamd: enable ? 'running' : 'inactive' });
   });
 
   // ── 6. Auto DNS Auth Generator (MX, A, SPF, DKIM, DMARC) + 1-Click Scoped Cloudflare Push ──
@@ -605,8 +1107,7 @@ export function registerMailRoutes(app, { requireAuth, loadState, saveState, get
     }
 
     const state = loadState();
-    const ips = getServerIps();
-    const serverIp = ips.publicIpv4 || ips.localIpv4 || '127.0.0.1';
+    const serverIp = effectiveServerIp(state);
     const records = buildAuthRecords(domain, serverIp, state.mailRelay?.provider);
     res.json({
       ok: true,
@@ -647,8 +1148,7 @@ export function registerMailRoutes(app, { requireAuth, loadState, saveState, get
       return res.status(404).json({ error: `No Cloudflare zone found matching ${domain}` });
     }
 
-    const ips = getServerIps();
-    const serverIp = ips.publicIpv4 || ips.localIpv4 || '127.0.0.1';
+    const serverIp = effectiveServerIp(state);
     const authRecords = buildAuthRecords(domain, serverIp, state.mailRelay?.provider);
 
     const existingRes = await cfFetch(`/zones/${encodeURIComponent(zone.id)}/dns_records?per_page=100`, { token: cfToken });
@@ -699,4 +1199,139 @@ export function registerMailRoutes(app, { requireAuth, loadState, saveState, get
     const allOk = results.every((r) => r.ok);
     res.status(allOk ? 200 : 207).json({ ok: allOk, zone: zone.name, results });
   });
+  // ── 7. Mailbox PATCH (status/quota/forwarders) — the panel UI has called
+  // this for suspend/activate, but the route never existed (404 every time).
+  app.patch('/api/mail/:id', requireAuth, (req, res) => {
+    const state = loadState();
+    const acc = (state.emails || []).find((e) => e.id === req.params.id);
+    if (!acc) return res.status(404).json({ error: 'Mailbox not found' });
+    if (!isAllowedDomainForUser(req.user, acc.domain)) {
+      return res.status(403).json({ error: 'Forbidden: mailbox belongs to another domain' });
+    }
+    const b = req.body || {};
+    if (b.status && ['active', 'suspended'].includes(b.status)) acc.status = b.status;
+    if (b.quota !== undefined) acc.quota = Math.max(0, Number(b.quota) || 0);
+    if (Array.isArray(b.forwarders)) {
+      acc.forwarders = b.forwarders
+        .map((f) => String(f).trim().toLowerCase())
+        .filter((f) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(f));
+    }
+    if (typeof b.autoresponder === 'string') acc.autoresponder = b.autoresponder;
+    if (typeof b.spamFilter === 'boolean') acc.spamFilter = b.spamFilter;
+    const syncNotes = syncDovecotAndPostfix(state.emails);
+    saveState(state);
+    const { _passwordHash, ...safeAcc } = acc;
+    res.json({ ok: true, email: safeAcc, syncNotes });
+  });
+
+  // ── 8. End-to-end delivery test (panel → Postfix → queue verdict, and
+  // local Maildir arrival check when testing to the mailbox itself) ──
+  app.post('/api/mail/test', requireAuth, async (req, res) => {
+    const state = loadState();
+    const all = state.emails || [];
+    let acc = req.body?.fromId ? all.find((e) => e.id === req.body.fromId) : null;
+    if (!acc) {
+      acc = req.user?.role === 'subuser'
+        ? all.find((e) => isAllowedDomainForUser(req.user, e.domain) && e.status !== 'suspended')
+        : all.find((e) => e.status !== 'suspended');
+    }
+    if (!acc) return res.status(400).json({ error: 'Create a mailbox first, then send a test email' });
+    if (!isAllowedDomainForUser(req.user, acc.domain)) {
+      return res.status(403).json({ error: 'Forbidden: mailbox belongs to another domain' });
+    }
+    const to = String(req.body?.to || acc.address).trim().toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(to)) {
+      return res.status(400).json({ error: 'Valid recipient email address required' });
+    }
+    const token = `horeki-test-${Date.now()}`;
+    const result = await deliverViaPostfix({
+      from: acc.address,
+      to,
+      subject: `Horeki mail test ${token}`,
+      text: `This is a Horeki panel mail delivery test (${token}).\nIf you can read this outside the panel, the full chain works: panel → Postfix → ${to === acc.address ? 'Dovecot LMTP → Maildir' : 'remote MX'}.`,
+    });
+    if (result.raw) storeSentCopy(acc, result.raw);
+    if (!result.ok) {
+      return res.status(502).json({ ok: false, error: result.error, from: acc.address, to, token });
+    }
+    let localDelivered = null;
+    if (to === acc.address) {
+      await sleep(1500);
+      try {
+        const [local, dom] = acc.address.split('@');
+        for (const sub of ['new', 'cur']) {
+          const dir = path.join(VMAIL_ROOT, dom, local, sub);
+          if (!fs.existsSync(dir)) continue;
+          for (const f of fs.readdirSync(dir).filter((n) => !n.startsWith('.')).slice(0, 25)) {
+            try {
+              if (fs.readFileSync(path.join(dir, f), 'utf8').includes(result.messageId)) { localDelivered = true; break; }
+            } catch { /* ignore */ }
+          }
+          if (localDelivered) break;
+        }
+        if (localDelivered === null) localDelivered = false;
+      } catch {
+        localDelivered = false;
+      }
+    }
+    const { raw, ...verdict } = result;
+    res.json({ ok: true, ...verdict, from: acc.address, to, token, localDelivered });
+  });
+
+  // ── 9. Postfix/Dovecot logs (admin) — the first place to look when mail
+  // "doesn't arrive": defer reasons, LMTP errors, SASL failures. ──
+  app.get('/api/mail/logs', requireAuth, (req, res) => {
+    if (req.user?.role === 'subuser') return res.status(403).json({ error: 'Admin access required' });
+    const lines = Math.min(200, Math.max(10, Number(req.query.lines) || 80));
+    let out = [];
+    try {
+      const s2 = execFileSync('journalctl', ['-u', 'postfix', '-u', 'dovecot', '--no-pager', '-n', String(lines)], { encoding: 'utf8', timeout: 8000 });
+      out = s2.split('\n').filter(Boolean);
+    } catch (err) {
+      try {
+        const raw = fs.readFileSync('/var/log/mail.log', 'utf8');
+        out = raw.split('\n').filter(Boolean).slice(-lines);
+      } catch {
+        out = [String(err.stdout || err.message || 'No logs available')].filter(Boolean);
+      }
+    }
+    res.json({ ok: true, lines: out });
+  });
+
+  // ── 10. Queue operations (admin): flush retries + delete stuck entries ──
+  app.post('/api/mail/flush', requireAuth, (req, res) => {
+    if (req.user?.role === 'subuser') return res.status(403).json({ error: 'Admin access required' });
+    if (!hasBin('postqueue')) return res.status(400).json({ error: 'postqueue not found — Postfix is not installed on this host' });
+    const r = spawnSync('postqueue', ['-f'], { encoding: 'utf8', timeout: 15000 });
+    if (r.status !== 0) {
+      return res.status(500).json({ error: String(r.stderr || r.stdout || 'postqueue -f failed').trim() });
+    }
+    res.json({ ok: true, output: String(r.stdout || '').trim() });
+  });
+
+  app.delete('/api/mail/queue/:queueId', requireAuth, (req, res) => {
+    if (req.user?.role === 'subuser') return res.status(403).json({ error: 'Admin access required' });
+    const id = String(req.params.queueId || '');
+    if (!/^[0-9A-Fa-f]{6,}$/.test(id)) return res.status(400).json({ error: 'Invalid queue ID' });
+    const r = spawnSync('postsuper', ['-d', id], { encoding: 'utf8', timeout: 10000 });
+    if (r.status !== 0) {
+      return res.status(500).json({ error: String(r.stderr || r.stdout || 'postsuper failed').trim() });
+    }
+    res.json({ ok: true, output: String(r.stdout || '').trim() });
+  });
+
+  // ── 11. Public IP override (admin) — MX/SPF must point at the REAL public
+  // IP; behind NAT/LXC the detected container IP is wrong. ──
+  app.put('/api/mail/public-ip', requireAuth, (req, res) => {
+    if (req.user?.role === 'subuser') return res.status(403).json({ error: 'Admin access required' });
+    const ip = String(req.body?.ip || '').trim();
+    if (ip && !/^(\d{1,3}\.){3}\d{1,3}$/.test(ip)) {
+      return res.status(400).json({ error: 'Valid IPv4 address required (or empty to clear)' });
+    }
+    const state = loadState();
+    if (ip) state.mailPublicIp = ip; else delete state.mailPublicIp;
+    saveState(state);
+    res.json({ ok: true, publicIp: ip || null, effectiveIp: effectiveServerIp(state) });
+  });
+
 }
