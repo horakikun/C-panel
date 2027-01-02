@@ -321,6 +321,7 @@ async function checkDomainDns(domain, serverIp) {
 function syncDkimTables(domains) {
   try {
     if (!fs.existsSync('/etc/opendkim')) return;
+    ensureOpenDkimConfig();
     fs.mkdirSync(OPENDKIM_KEYS, { recursive: true, mode: 0o750 });
     const cleanDomains = [...new Set((domains || []).map((d) => normalizeHost(d)).filter((d) => d && d.includes('.')))];
     for (const d of cleanDomains) {
@@ -371,48 +372,218 @@ function applyMilterConfig(rspamdEnabled) {
   }
 }
 
+function postconfGet(name) {
+  try {
+    return String(execFileSync('postconf', [name], { encoding: 'utf8', timeout: 4000 }))
+      .replace(new RegExp(`^${name}\\s*=\\s*`), '').trim();
+  } catch {
+    return null;
+  }
+}
+
+function postconfSet(name, value) {
+  execFileSync('postconf', ['-e', `${name} = ${value}`], { timeout: 5000 });
+}
+
+// Write a known-good /etc/opendkim.conf when OpenDKIM is installed but was
+// never configured (the old setup script only installed the package, so
+// DKIM DNS records existed while nothing ever signed). Idempotent: only
+// fills in MISSING pieces, never overwrites an existing admin config.
+function ensureOpenDkimConfig() {
+  try {
+    if (!fs.existsSync('/etc/opendkim')) return;
+    if (!fs.existsSync('/etc/opendkim.conf') || fs.statSync('/etc/opendkim.conf').size === 0) {
+      fs.writeFileSync('/etc/opendkim.conf', [
+        '# Managed by Horeki c-Panel',
+        'AutoRestart Yes',
+        'AutoRestartRate 10/1h',
+        'UMask 002',
+        'Syslog yes',
+        'SyslogFacility mail',
+        'Canonicalization relaxed/simple',
+        'Mode sv',
+        'SubDomains no',
+        'OversignHeaders From',
+        'ExternalIgnoreList /etc/opendkim/TrustedHosts',
+        'InternalHosts refile:/etc/opendkim/TrustedHosts',
+        'KeyTable refile:/etc/opendkim/KeyTable',
+        'SigningTable refile:/etc/opendkim/SigningTable',
+        'Socket inet:8891@127.0.0.1',
+        'PidFile /run/opendkim/opendkim.pid',
+        '',
+      ].join('\n'));
+    }
+    if (!fs.existsSync('/etc/opendkim/TrustedHosts')) {
+      fs.writeFileSync('/etc/opendkim/TrustedHosts', '127.0.0.1\nlocalhost\n');
+    }
+    for (const f of ['KeyTable', 'SigningTable']) {
+      if (!fs.existsSync(path.join('/etc/opendkim', f))) fs.writeFileSync(path.join('/etc/opendkim', f), '');
+    }
+    spawnSync('mkdir', ['-p', '/run/opendkim'], { timeout: 3000 });
+    spawnSync('chown', ['opendkim:opendkim', '/run/opendkim'], { timeout: 3000 });
+  } catch { /* best effort */ }
+}
+
+// Enable submission (587) + smtps (465) in master.cf when they are still in
+// their commented-out Debian/Ubuntu default state. Mirrors setup-mail.sh;
+// runs from the panel so mail works even if the script was never re-run.
+function ensureSubmissionServices() {
+  try {
+    const masterCf = '/etc/postfix/master.cf';
+    if (!fs.existsSync(masterCf)) return false;
+    let src = fs.readFileSync(masterCf, 'utf8');
+    const orig = src;
+    const blocks = {
+      submission: [
+        'submission inet n - y - - smtpd',
+        ' -o syslog_name=postfix/submission',
+        ' -o smtpd_tls_security_level=encrypt',
+        ' -o smtpd_sasl_auth_enable=yes',
+        ' -o smtpd_sasl_type=dovecot',
+        ' -o smtpd_sasl_path=private/auth',
+        ' -o smtpd_client_restrictions=permit_sasl_authenticated,reject',
+        ' -o milter_macro_daemon_name=ORIGINATING',
+      ].join('\n'),
+      smtps: [
+        'smtps inet n - y - - smtpd',
+        ' -o syslog_name=postfix/smtps',
+        ' -o smtpd_tls_wrappermode=yes',
+        ' -o smtpd_sasl_auth_enable=yes',
+        ' -o smtpd_sasl_type=dovecot',
+        ' -o smtpd_sasl_path=private/auth',
+        ' -o smtpd_client_restrictions=permit_sasl_authenticated,reject',
+        ' -o milter_macro_daemon_name=ORIGINATING',
+      ].join('\n'),
+    };
+    for (const [name, block] of Object.entries(blocks)) {
+      if (new RegExp(`^${name} inet `, 'm').test(src)) continue; // already enabled
+      const commented = new RegExp(`^#\\s*${name} inet [^\\n]*(?:\\n#\\s*-o[^\\n]*)*`, 'm');
+      if (commented.test(src)) {
+        src = src.replace(commented, block);
+      } else if (new RegExp(`^#\\s*${name} inet `, 'm').test(src)) {
+        src = src.replace(new RegExp(`^#\\s*${name} inet [^\\n]*`, 'm'), block);
+      } else {
+        src = `${src.replace(/\\s*$/, '\n')}${block}\n`;
+      }
+    }
+    if (src !== orig) {
+      try { fs.copyFileSync(masterCf, `${masterCf}.horeki-bak`); } catch { /* ignore */ }
+      fs.writeFileSync(masterCf, src);
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 // Self-heal the classic broken Postfix delivery config: an older setup
 // pointed virtual_transport / transport_maps at a "dovecot" pipe service
 // that no longer exists in master.cf. Every message then defers forever
 // with:  connect to transport private/dovecot: No such file or directory
 // Fix = Dovecot LMTP (the socket the setup script configures), purge stale
 // transport_maps dovecot lines, reload, and retry the stuck queue.
-function ensurePostfixLmtpTransport(notes) {
+function ensurePostfixLmtpTransport(notes, domains = []) {
   if (!hasBin('postconf')) return false;
   let changed = false;
+  const panelDomains = [...new Set((domains || []).map((d) => normalizeHost(d)).filter(Boolean))];
+  const domainMatches = (raw) => {
+    const d = normalizeHost(String(raw || '').replace(/^\./, ''));
+    return panelDomains.includes(d);
+  };
+
+  // 1) Delivery transport must be Dovecot LMTP (old setups used a dead
+  //    "dovecot" pipe service -> "connect to transport private/dovecot").
   try {
-    const cur = String(execFileSync('postconf', ['virtual_transport'], { encoding: 'utf8', timeout: 4000 }))
-      .replace(/^virtual_transport\s*=\s*/, '').trim();
+    const cur = postconfGet('virtual_transport') || '';
     if (!/lmtp/i.test(cur)) {
-      execFileSync('postconf', ['-e', 'virtual_transport = lmtp:unix:private/lmtp'], { timeout: 5000 });
+      postconfSet('virtual_transport', 'lmtp:unix:private/lmtp');
       changed = true;
       if (notes) notes.push(`Fixed Postfix virtual_transport ("${cur || '(empty/default)'}" -> lmtp:unix:private/lmtp)`);
     }
   } catch { /* ignore */ }
 
+  // 2) Virtual mailbox config must point at the panel-managed files. If an
+  //    old main.cf references different paths (or none), Postfix does not
+  //    consider mailbox domains local at all and sends their mail OUT via
+  //    MX to mail.<domain> — exactly the "connect to mail.<domain>:25 timed
+  //    out" symptom for mail addressed to our own mailboxes.
   try {
-    const tm = String(execFileSync('postconf', ['transport_maps'], { encoding: 'utf8', timeout: 4000 }))
-      .replace(/^transport_maps\s*=\s*/, '').trim();
+    const desired = {
+      virtual_mailbox_domains: `hash:${POSTFIX_DOMAINS}`,
+      virtual_mailbox_maps: `hash:${POSTFIX_MAPS}`,
+      virtual_alias_maps: `hash:${POSTFIX_ALIASES}`,
+      virtual_mailbox_base: VMAIL_ROOT,
+    };
+    for (const [name, want] of Object.entries(desired)) {
+      const cur = postconfGet(name);
+      if (cur !== null && cur !== want) {
+        postconfSet(name, want);
+        changed = true;
+        if (notes) notes.push(`Fixed Postfix ${name} ("${cur || '(empty)'}" -> ${want})`);
+      }
+    }
+  } catch { /* ignore */ }
+
+  // 3) Mailbox domains must NOT be in mydestination — otherwise Postfix
+  //    tries local(8) unix delivery instead of virtual LMTP delivery.
+  if (panelDomains.length) {
+    try {
+      const md = postconfGet('mydestination');
+      if (md !== null) {
+        const parts = md.split(',').map((x) => x.trim()).filter(Boolean);
+        const kept = parts.filter((x) => !domainMatches(x));
+        if (kept.length !== parts.length) {
+          postconfSet('mydestination', kept.length ? kept.join(', ') : 'localhost');
+          changed = true;
+          if (notes) notes.push('Removed mailbox domains from Postfix mydestination (they must route via virtual LMTP, not local delivery)');
+        }
+      }
+    } catch { /* ignore */ }
+  }
+
+  // 4) transport_maps overrides virtual_transport per-domain: purge dead
+  //    "dovecot" pipe entries AND any entry that sends a panel mailbox
+  //    domain out via smtp/other instead of local LMTP. Other domains'
+  //    entries (relays etc.) are left untouched.
+  try {
+    const tm = postconfGet('transport_maps') || '';
     if (tm) {
       for (const part of tm.split(/[,\s]+/).filter(Boolean)) {
         const file = part.replace(/^hash:/, '');
         if (!fs.existsSync(file)) continue;
         const lines = fs.readFileSync(file, 'utf8').split('\n');
-        const kept = lines.filter((l) => !/^\s*[^#\s]+\s+dovecot:/i.test(l) && !/^\s*[^#\s]+\s+dovecot\s*$/i.test(l));
+        const kept = lines.filter((l) => {
+          const m = /^\s*(\S+)\s+(\S+)/.exec(l);
+          if (!m || l.trim().startsWith('#')) return true;
+          const dom = m[1];
+          const transport = m[2].toLowerCase();
+          if (/^dovecot:/.test(transport) || transport === 'dovecot') return false;
+          if (domainMatches(dom) && !/lmtp/.test(transport)) return false;
+          return true;
+        });
         if (kept.length !== lines.length) {
           try { fs.copyFileSync(file, `${file}.horeki-bak`); } catch { /* ignore */ }
           fs.writeFileSync(file, kept.join('\n'));
           if (hasBin('postmap')) spawnSync('postmap', [file], { timeout: 5000 });
           changed = true;
-          if (notes) notes.push(`Removed stale "dovecot" transport_maps entries from ${file} (backup: ${file}.horeki-bak)`);
+          if (notes) notes.push(`Removed stale transport_maps entries routing panel domains away from local delivery in ${file} (backup: ${file}.horeki-bak)`);
         }
       }
     }
   } catch { /* ignore */ }
 
+  // 5) Submission (587) + smtps (465) services in master.cf.
+  try {
+    if (ensureSubmissionServices()) {
+      changed = true;
+      if (notes) notes.push('Enabled Postfix submission (587) + smtps (465) in master.cf');
+    }
+  } catch { /* ignore */ }
+
   if (changed) {
     spawnSync('systemctl', ['reload', 'postfix'], { timeout: 5000 });
-    spawnSync('postqueue', ['-f'], { timeout: 10000 }); // retry mail stuck behind the broken transport
+    spawnSync('postqueue', ['-f'], { timeout: 10000 }); // retry mail stuck behind broken routing
   }
   return changed;
 }
@@ -472,7 +643,7 @@ function hashMailPassword(plainPassword) {
   return null;
 }
 
-function syncDovecotAndPostfix(emails) {
+function syncDovecotAndPostfix(emails, rspamdEnabled = false) {
   const notes = [];
   const activeEmails = (emails || []).filter((e) => e.address && e.address.includes('@'));
 
@@ -540,7 +711,9 @@ function syncDovecotAndPostfix(emails) {
   }
 
   // 1b. Self-heal stale 'dovecot' pipe-transport config (see helper).
-  try { ensurePostfixLmtpTransport(notes); } catch { /* best effort */ }
+  try {
+    ensurePostfixLmtpTransport(notes, [...new Set(activeEmails.map((e) => e.domain).filter(Boolean))]);
+  } catch { /* best effort */ }
 
   // 2. Sync Postfix virtual maps
   try {
@@ -581,6 +754,9 @@ function syncDovecotAndPostfix(emails) {
   try {
     const domains = Array.from(new Set(activeEmails.filter((e) => e.status !== 'suspended').map((e) => e.domain).filter(Boolean)));
     if (domains.length && fs.existsSync('/etc/opendkim')) syncDkimTables(domains);
+    // Keep the milter chain correct (rspamd? + opendkim signing) in sync
+    // with whatever is actually configured right now.
+    try { applyMilterConfig(!!rspamdEnabled); } catch { /* best effort */ }
   } catch { /* best effort */ }
 
   return notes;
@@ -682,10 +858,17 @@ export function registerMailRoutes(app, { requireAuth, loadState, saveState, get
     const snappymailInstalled = fs.existsSync(path.join(WEBMAIL_DIR, 'index.php'));
     let nginxWebmailRoute = false;
     try {
-      if (fs.existsSync(NGINX_SNIPPET)) {
-        nginxWebmailRoute = fs.readFileSync(NGINX_SNIPPET, 'utf8').includes('/webmail/');
-      }
-    } catch { /* ignore */ }
+      // nginx -T dumps the effective config regardless of which snippet
+      // file this install uses — the reliable way to detect the route.
+      nginxWebmailRoute = String(execFileSync('nginx', ['-T'], { encoding: 'utf8', timeout: 5000 })).includes('/webmail/');
+    } catch { /* fall back to snippet file below */ }
+    if (!nginxWebmailRoute) {
+      try {
+        if (fs.existsSync(NGINX_SNIPPET)) {
+          nginxWebmailRoute = fs.readFileSync(NGINX_SNIPPET, 'utf8').includes('/webmail/');
+        }
+      } catch { /* ignore */ }
+    }
 
     const relay = state.mailRelay || {};
     const effectiveIp = effectiveServerIp(state);
@@ -723,6 +906,9 @@ export function registerMailRoutes(app, { requireAuth, loadState, saveState, get
         .replace(/^virtual_transport\s*=\s*/, '').trim();
     } catch { /* postfix missing */ }
     const transportOk = /lmtp/i.test(virtualTransport);
+    let virtualDomains = '';
+    try { virtualDomains = postconfGet('virtual_mailbox_domains') || ''; } catch { /* ignore */ }
+    const routingOk = transportOk && virtualDomains.includes('/etc/postfix/virtual_mailbox_domains');
 
     let vmailUser = false;
     try { execFileSync('id', ['-u', 'vmail'], { stdio: 'ignore' }); vmailUser = true; } catch { /* not created yet */ }
@@ -747,6 +933,8 @@ export function registerMailRoutes(app, { requireAuth, loadState, saveState, get
       dkimSigning,
       virtualTransport,
       transportOk,
+      virtualDomains,
+      routingOk,
       vmailUser,
       publicIp: effectiveIp,
       publicIpOverride: state.mailPublicIp || '',
@@ -818,7 +1006,7 @@ export function registerMailRoutes(app, { requireAuth, loadState, saveState, get
       return res.status(500).json({ error: 'Could not hash the mailbox password (doveadm/openssl missing on host) — run Setup Webmail first, then create the mailbox' });
     }
     const stored = { ...record, ...(pwHash ? { _passwordHash: pwHash } : {}) };
-    const syncNotes = syncDovecotAndPostfix([...(state.emails || []), stored]);
+    const syncNotes = syncDovecotAndPostfix([...(state.emails || []), stored], Boolean(state.mailRspamdEnabled));
 
     state.emails.push(stored);
     saveState(state);
@@ -835,7 +1023,7 @@ export function registerMailRoutes(app, { requireAuth, loadState, saveState, get
     }
 
     state.emails = (state.emails || []).filter((e) => e.id !== req.params.id);
-    const syncNotes = syncDovecotAndPostfix(state.emails);
+    const syncNotes = syncDovecotAndPostfix(state.emails, Boolean(state.mailRspamdEnabled));
     saveState(state);
     res.json({ ok: true, syncNotes });
   });
@@ -1041,7 +1229,10 @@ export function registerMailRoutes(app, { requireAuth, loadState, saveState, get
       return res.status(500).json({ error: detail.slice(-3000) });
     }
     const transportNotes = [];
-    try { ensurePostfixLmtpTransport(transportNotes); } catch { /* best effort */ }
+    try {
+      const st = loadState();
+      ensurePostfixLmtpTransport(transportNotes, [...new Set((st.emails || []).map((e) => e.domain).filter(Boolean))]);
+    } catch { /* best effort */ }
     res.json({ ok: true, output: String(r.stdout || '').trim().slice(-3000), transportNotes });
   });
 
@@ -1278,7 +1469,7 @@ export function registerMailRoutes(app, { requireAuth, loadState, saveState, get
     }
     if (typeof b.autoresponder === 'string') acc.autoresponder = b.autoresponder;
     if (typeof b.spamFilter === 'boolean') acc.spamFilter = b.spamFilter;
-    const syncNotes = syncDovecotAndPostfix(state.emails);
+    const syncNotes = syncDovecotAndPostfix(state.emails, Boolean(state.mailRspamdEnabled));
     saveState(state);
     const { _passwordHash, ...safeAcc } = acc;
     res.json({ ok: true, email: safeAcc, syncNotes });
@@ -1404,7 +1595,8 @@ export function registerMailRoutes(app, { requireAuth, loadState, saveState, get
       return res.status(400).json({ error: 'Postfix is not installed on this host — run Setup Webmail first' });
     }
     const notes = [];
-    const changed = ensurePostfixLmtpTransport(notes);
+    const st2 = loadState();
+    const changed = ensurePostfixLmtpTransport(notes, [...new Set((st2.emails || []).map((e) => e.domain).filter(Boolean))]);
     spawnSync('postqueue', ['-f'], { timeout: 10000 });
     let virtualTransport = '';
     try {

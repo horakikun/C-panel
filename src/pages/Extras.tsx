@@ -35,6 +35,8 @@ interface MailStatusData {
   dkimSigning?: boolean;
   virtualTransport?: string;
   transportOk?: boolean;
+  virtualDomains?: string;
+  routingOk?: boolean;
   vmailUser?: boolean;
   publicIp?: string;
   publicIpOverride?: string;
@@ -541,10 +543,10 @@ export function EmailPage() {
                 ))}
               </div>
             )}
-            {mailStatus && mailStatus.transportOk === false && (
+            {mailStatus && mailStatus.routingOk === false && (
               <div className="rounded-xl border border-bad/40 bg-bad/10 px-3.5 py-3 text-xs space-y-1.5">
-                <p className="font-semibold text-bad flex items-center gap-1.5"><AlertTriangle className="h-3.5 w-3.5" /> Postfix transport galat hai — saari mail atki hai</p>
-                <p className="text-fg-2">Current transport: <span className="font-mono text-fg">{mailStatus.virtualTransport || "(empty)"}</span> — hona chahiye <span className="font-mono text-fg">lmtp:unix:private/lmtp</span>. Logs me <span className="font-mono text-fg-3">"connect to transport private/dovecot"</span> dikh raha hai to purana dovecot-pipe setup reh gaya hai; isiliye har mail <span className="font-mono text-fg-3">deferred (mail transport unavailable)</span> ho rahi hai. Fix dabao — panel transport LMTP par set karke stale entries saaf karega aur atki mail retry karegi.</p>
+                <p className="font-semibold text-bad flex items-center gap-1.5"><AlertTriangle className="h-3.5 w-3.5" /> Postfix routing galat hai — mail local deliver nahi ho rahi</p>
+                <p className="text-fg-2">Transport: <span className="font-mono text-fg">{mailStatus.virtualTransport || "(empty)"}</span> · Virtual domains: <span className="font-mono text-fg">{mailStatus.virtualDomains || "(empty)"}</span>. Sahi hona chahiye <span className="font-mono text-fg">lmtp:unix:private/lmtp</span> + <span className="font-mono text-fg">hash:/etc/postfix/virtual_mailbox_domains</span>. Galat routing par Postfix apne hi domain ki mail bahar MX par bhejta hai ("connect to mail.&lt;domain&gt;:25 timed out") ya defer kar deta hai. Fix dabao — panel routing, transport_maps aur 587/465 sab heal karke atki mail retry karega.</p>
                 {!isSubuser && (
                   <Button size="sm" variant="outline" icon={RefreshCw} loading={fixTransportBusy} onClick={() => void handleFixTransport()}>
                     Fix Transport
@@ -552,6 +554,13 @@ export function EmailPage() {
                 )}
               </div>
             )}
+            {mailStatus?.dns?.filter((d) => !d.mx.ok || !d.mailA.ok || !d.spf.ok || !d.dkim.ok || !d.dmarc.ok).map((chk) => (
+              <div key={chk.domain} className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-3 text-xs space-y-1">
+                <p className="font-semibold text-amber-200 flex items-center gap-1.5"><AlertTriangle className="h-3.5 w-3.5" /> {chk.domain} DNS incomplete hai</p>
+                <p className="text-fg-2">{chk.mx.detail}. Neeche DNS card me live check dekho aur <span className="font-semibold text-fg">1-Click Push DNS Records</span> dabao (mail.&lt;domain&gt; server IP par hona chahiye).</p>
+                <p className="text-fg-3">MX {chk.mx.ok ? "✓" : "✗"} · mail A {chk.mailA.ok ? "✓" : "✗"} ({chk.mailA.values.join(", ") || "missing"}) · SPF {chk.spf.ok ? "✓" : "✗"} · DKIM {chk.dkim.ok ? "✓" : "✗"} · DMARC {chk.dmarc.ok ? "✓" : "✗"}</p>
+              </div>
+            ))}
             {mailStatus?.ipLooksPrivate && (
               <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-3 text-xs space-y-1">
                 <p className="font-semibold text-amber-200 flex items-center gap-1.5"><AlertTriangle className="h-3.5 w-3.5" /> Public IP private range me hai</p>
@@ -598,6 +607,11 @@ export function EmailPage() {
               {!isSubuser && (
                 <Button size="sm" variant="outline" className="flex-1" loading={flushBusy} onClick={() => void handleFlushQueue()}>
                   Flush Queue
+                </Button>
+              )}
+              {!isSubuser && (
+                <Button size="sm" variant="outline" className="flex-1" loading={setupBusy} onClick={() => void handleSetupWebmail()}>
+                  Re-run Mail Setup
                 </Button>
               )}
               <Button size="sm" variant="outline" className="flex-1" onClick={() => setTestOpen((v) => !v)}>

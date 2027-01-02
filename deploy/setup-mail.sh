@@ -255,6 +255,16 @@ if command -v postconf >/dev/null 2>&1; then
     fi
   done
 
+  # Mailbox domains must NOT be in mydestination (local(8) delivery would
+  # bypass virtual LMTP). Strip any panel domains found in /etc/dovecot/users.
+  if [[ -s "$DOVECOT_USERS" ]]; then
+    while IFS= read -r __dom; do
+      [[ -z "$__dom" ]] && continue
+      CUR_MD="$(postconf -h mydestination 2>/dev/null | tr ',' '\n' | sed 's/^ *//; s/ *$//' | grep -vx "$__dom" | paste -sd ',' - || true)"
+      [[ -n "$CUR_MD" ]] && postconf -e "mydestination = ${CUR_MD}" || true
+    done < <(cut -d@ -f2 "$DOVECOT_USERS" | sort -u)
+  fi
+
   # Enable submission (587, STARTTLS) + smtps (465, implicit TLS) in master.cf
   python3 - <<'PY'
 import re, pathlib
@@ -364,6 +374,11 @@ if [[ -f "$NGINX_SNIPPET" ]] && grep -q "location \^~ /webmail/" "$NGINX_SNIPPET
 fi
 
 # ── 10. Inject /webmail/ FastCGI location into the Nginx panel snippet ─────
+# Create the snippet if install.sh never did (or it was deleted) — the panel
+# server block includes this file, so an empty start is safe and the
+# injection below appends the /webmail/ block.
+mkdir -p "$(dirname "$NGINX_SNIPPET")"
+touch "$NGINX_SNIPPET"
 if [[ -f "$NGINX_SNIPPET" ]]; then
   cp "$NGINX_SNIPPET" "${NGINX_SNIPPET}.bak"
   if ! grep -q "location \^~ /webmail/" "$NGINX_SNIPPET"; then
