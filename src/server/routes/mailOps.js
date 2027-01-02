@@ -371,6 +371,52 @@ function applyMilterConfig(rspamdEnabled) {
   }
 }
 
+// Self-heal the classic broken Postfix delivery config: an older setup
+// pointed virtual_transport / transport_maps at a "dovecot" pipe service
+// that no longer exists in master.cf. Every message then defers forever
+// with:  connect to transport private/dovecot: No such file or directory
+// Fix = Dovecot LMTP (the socket the setup script configures), purge stale
+// transport_maps dovecot lines, reload, and retry the stuck queue.
+function ensurePostfixLmtpTransport(notes) {
+  if (!hasBin('postconf')) return false;
+  let changed = false;
+  try {
+    const cur = String(execFileSync('postconf', ['virtual_transport'], { encoding: 'utf8', timeout: 4000 }))
+      .replace(/^virtual_transport\s*=\s*/, '').trim();
+    if (!/lmtp/i.test(cur)) {
+      execFileSync('postconf', ['-e', 'virtual_transport = lmtp:unix:private/lmtp'], { timeout: 5000 });
+      changed = true;
+      if (notes) notes.push(`Fixed Postfix virtual_transport ("${cur || '(empty/default)'}" -> lmtp:unix:private/lmtp)`);
+    }
+  } catch { /* ignore */ }
+
+  try {
+    const tm = String(execFileSync('postconf', ['transport_maps'], { encoding: 'utf8', timeout: 4000 }))
+      .replace(/^transport_maps\s*=\s*/, '').trim();
+    if (tm) {
+      for (const part of tm.split(/[,\s]+/).filter(Boolean)) {
+        const file = part.replace(/^hash:/, '');
+        if (!fs.existsSync(file)) continue;
+        const lines = fs.readFileSync(file, 'utf8').split('\n');
+        const kept = lines.filter((l) => !/^\s*[^#\s]+\s+dovecot:/i.test(l) && !/^\s*[^#\s]+\s+dovecot\s*$/i.test(l));
+        if (kept.length !== lines.length) {
+          try { fs.copyFileSync(file, `${file}.horeki-bak`); } catch { /* ignore */ }
+          fs.writeFileSync(file, kept.join('\n'));
+          if (hasBin('postmap')) spawnSync('postmap', [file], { timeout: 5000 });
+          changed = true;
+          if (notes) notes.push(`Removed stale "dovecot" transport_maps entries from ${file} (backup: ${file}.horeki-bak)`);
+        }
+      }
+    }
+  } catch { /* ignore */ }
+
+  if (changed) {
+    spawnSync('systemctl', ['reload', 'postfix'], { timeout: 5000 });
+    spawnSync('postqueue', ['-f'], { timeout: 10000 }); // retry mail stuck behind the broken transport
+  }
+  return changed;
+}
+
 let outbound25Cache = { at: 0, value: null };
 
 function hasBin(bin) {
@@ -492,6 +538,9 @@ function syncDovecotAndPostfix(emails) {
   } catch (err) {
     notes.push(`Dovecot sync skipped: ${err.message}`);
   }
+
+  // 1b. Self-heal stale 'dovecot' pipe-transport config (see helper).
+  try { ensurePostfixLmtpTransport(notes); } catch { /* best effort */ }
 
   // 2. Sync Postfix virtual maps
   try {
@@ -668,6 +717,13 @@ export function registerMailRoutes(app, { requireAuth, loadState, saveState, get
       dkimSigning = fs.existsSync('/etc/opendkim/SigningTable')
         && String(execFileSync('postconf', ['smtpd_milters'], { encoding: 'utf8', timeout: 4000 })).includes('8891');
     } catch { /* ignore */ }
+    let virtualTransport = '';
+    try {
+      virtualTransport = String(execFileSync('postconf', ['virtual_transport'], { encoding: 'utf8', timeout: 4000 }))
+        .replace(/^virtual_transport\s*=\s*/, '').trim();
+    } catch { /* postfix missing */ }
+    const transportOk = /lmtp/i.test(virtualTransport);
+
     let vmailUser = false;
     try { execFileSync('id', ['-u', 'vmail'], { stdio: 'ignore' }); vmailUser = true; } catch { /* not created yet */ }
 
@@ -689,6 +745,8 @@ export function registerMailRoutes(app, { requireAuth, loadState, saveState, get
       outboundPort25,
       dns: dnsChecks,
       dkimSigning,
+      virtualTransport,
+      transportOk,
       vmailUser,
       publicIp: effectiveIp,
       publicIpOverride: state.mailPublicIp || '',
@@ -982,7 +1040,9 @@ export function registerMailRoutes(app, { requireAuth, loadState, saveState, get
       const detail = (r.stderr || r.stdout || r.error?.message || 'Setup failed').trim();
       return res.status(500).json({ error: detail.slice(-3000) });
     }
-    res.json({ ok: true, output: String(r.stdout || '').trim().slice(-3000) });
+    const transportNotes = [];
+    try { ensurePostfixLmtpTransport(transportNotes); } catch { /* best effort */ }
+    res.json({ ok: true, output: String(r.stdout || '').trim().slice(-3000), transportNotes });
   });
 
   // ── 4. External SMTP Relay (Brevo / Amazon SES / Mailgun / Custom) ──
@@ -1332,6 +1392,25 @@ export function registerMailRoutes(app, { requireAuth, loadState, saveState, get
     if (ip) state.mailPublicIp = ip; else delete state.mailPublicIp;
     saveState(state);
     res.json({ ok: true, publicIp: ip || null, effectiveIp: effectiveServerIp(state) });
+  });
+
+  // ── 12. Fix broken Postfix transport (admin) — rescues servers where an
+  // old setup left virtual_transport/transport_maps pointing at the dead
+  // "dovecot" pipe service ("connect to transport private/dovecot" +
+  // everything deferred). Sets LMTP, purges stale entries, retries queue.
+  app.post('/api/mail/fix-transport', requireAuth, (req, res) => {
+    if (req.user?.role === 'subuser') return res.status(403).json({ error: 'Admin access required' });
+    if (!hasBin('postconf')) {
+      return res.status(400).json({ error: 'Postfix is not installed on this host — run Setup Webmail first' });
+    }
+    const notes = [];
+    const changed = ensurePostfixLmtpTransport(notes);
+    spawnSync('postqueue', ['-f'], { timeout: 10000 });
+    let virtualTransport = '';
+    try {
+      virtualTransport = String(execFileSync('postconf', ['virtual_transport'], { encoding: 'utf8', timeout: 4000 })).trim();
+    } catch { /* ignore */ }
+    res.json({ ok: true, changed, notes, virtualTransport });
   });
 
 }

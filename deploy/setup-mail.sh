@@ -239,6 +239,22 @@ if command -v postconf >/dev/null 2>&1; then
   postconf -e "milter_protocol = 6"
   postconf -e "milter_default_action = accept"
 
+  # Purge stale 'dovecot' pipe-transport entries from older setups. Symptom:
+  # "connect to transport private/dovecot: No such file or directory" with
+  # ALL mail deferred forever — transport_maps overrides virtual_transport
+  # per-domain, so an old tutorial entry keeps breaking that domain even
+  # after the line above fixes main.cf.
+  TMAPS_RAW="$(postconf -h transport_maps 2>/dev/null | tr ',' ' ' || true)"
+  for pair in ${TMAPS_RAW}; do
+    f="${pair#hash:}"
+    if [[ -f "$f" ]] && grep -qiE '^[[:space:]]*[^#[:space:]]+[[:space:]]+dovecot:' "$f"; then
+      cp "$f" "${f}.horeki-bak" || true
+      sed -i -E '/^[[:space:]]*[^#[:space:]]+[[:space:]]+dovecot:/Id' "$f"
+      postmap "$f" 2>/dev/null || true
+      echo "Removed stale dovecot transport_maps entries from ${f} (backup: ${f}.horeki-bak)"
+    fi
+  done
+
   # Enable submission (587, STARTTLS) + smtps (465, implicit TLS) in master.cf
   python3 - <<'PY'
 import re, pathlib
@@ -407,6 +423,15 @@ if [[ -n "$FIRST_USER" ]]; then
   fi
 else
   echo "No mailboxes in ${DOVECOT_USERS} yet — create one in the panel, then re-run this script to smoke-test delivery."
+fi
+
+# Retry anything that was stuck behind a previously broken transport and
+# report what is still queued (defer reasons: journalctl -u postfix -n 50).
+if command -v postqueue >/dev/null 2>&1; then
+  postqueue -f >/dev/null 2>&1 || true
+  sleep 2
+  STUCK="$(postqueue -p 2>/dev/null | grep -cE '^[0-9A-F]{8,}' || true)"
+  echo "Mail queue: ${STUCK} entr(ies) still queued — reasons via: journalctl -u postfix -n 50 --no-pager"
 fi
 
 cat <<EOF

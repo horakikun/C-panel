@@ -33,6 +33,8 @@ interface MailStatusData {
   outboundPort25?: boolean | null;
   dns?: MailDnsCheck[];
   dkimSigning?: boolean;
+  virtualTransport?: string;
+  transportOk?: boolean;
   vmailUser?: boolean;
   publicIp?: string;
   publicIpOverride?: string;
@@ -354,6 +356,24 @@ export function EmailPage() {
     }
   };
 
+  const [fixTransportBusy, setFixTransportBusy] = useState(false);
+  const handleFixTransport = async () => {
+    setFixTransportBusy(true);
+    try {
+      const res = await apiFetch<{ changed: boolean; notes: string[]; virtualTransport?: string }>("/api/mail/fix-transport", { method: "POST" });
+      p.toast(
+        res.changed ? "Transport fixed" : "Transport already correct",
+        res.notes?.length ? res.notes.join(" · ") : "Postfix Dovecot LMTP par hai — atki mail retry ho gayi",
+        "ok"
+      );
+      await loadMailStatus();
+    } catch (err: any) {
+      p.toast("Fix failed", err?.message || "Transport fix nahi hua — Setup Webmail chalao", "bad");
+    } finally {
+      setFixTransportBusy(false);
+    }
+  };
+
   const toneForSvc = (s?: string) => (s === "running" || s === "snappymail" ? "ok" : s === "inactive" ? "warn" : "neutral");
 
   return (
@@ -509,6 +529,7 @@ export function EmailPage() {
               <KV k="Rspamd Filter" v={mailStatus?.rspamd || "—"} />
               <KV k="OpenDKIM" v={mailStatus?.opendkim || "—"} />
               <KV k="DKIM Signing" v={mailStatus ? (mailStatus.dkimSigning ? "on (milter)" : "OFF — outgoing unsigned") : "—"} />
+              <KV k="Mail Transport" v={mailStatus ? (mailStatus.virtualTransport || "(empty — direct Maildir)") : "—"} mono />
               <KV k="Outbound :25" v={!mailStatus ? "—" : mailStatus.relay?.configured ? "via relay (587)" : mailStatus.outboundPort25 === null ? "…" : mailStatus.outboundPort25 ? "reachable" : "BLOCKED"} />
               <KV k="Public IP (MX/SPF)" v={mailStatus?.publicIp || serverIp} mono />
               <KV k="SMTP Relay" v={mailStatus?.relay?.configured ? `${mailStatus.relay.provider} (${mailStatus.relay.host})` : "Direct"} />
@@ -518,6 +539,17 @@ export function EmailPage() {
                 {([["25", "SMTP"], ["587", "Submission"], ["465", "SMTPS"], ["143", "IMAP"], ["993", "IMAPS"]] as const).map(([port, label]) => (
                   <Badge key={port} tone={mailStatus.listeners?.[port] ? "ok" : "bad"}>{label} {port} {mailStatus.listeners?.[port] ? "✓" : "✗"}</Badge>
                 ))}
+              </div>
+            )}
+            {mailStatus && mailStatus.transportOk === false && (
+              <div className="rounded-xl border border-bad/40 bg-bad/10 px-3.5 py-3 text-xs space-y-1.5">
+                <p className="font-semibold text-bad flex items-center gap-1.5"><AlertTriangle className="h-3.5 w-3.5" /> Postfix transport galat hai — saari mail atki hai</p>
+                <p className="text-fg-2">Current transport: <span className="font-mono text-fg">{mailStatus.virtualTransport || "(empty)"}</span> — hona chahiye <span className="font-mono text-fg">lmtp:unix:private/lmtp</span>. Logs me <span className="font-mono text-fg-3">"connect to transport private/dovecot"</span> dikh raha hai to purana dovecot-pipe setup reh gaya hai; isiliye har mail <span className="font-mono text-fg-3">deferred (mail transport unavailable)</span> ho rahi hai. Fix dabao — panel transport LMTP par set karke stale entries saaf karega aur atki mail retry karegi.</p>
+                {!isSubuser && (
+                  <Button size="sm" variant="outline" icon={RefreshCw} loading={fixTransportBusy} onClick={() => void handleFixTransport()}>
+                    Fix Transport
+                  </Button>
+                )}
               </div>
             )}
             {mailStatus?.ipLooksPrivate && (
