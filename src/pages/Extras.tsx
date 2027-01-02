@@ -39,6 +39,7 @@ interface MailStatusData {
   routingOk?: boolean;
   maildirPermsOk?: boolean;
   milterChain?: string;
+  ptr?: { present: boolean; name: string | null; resolvesToIp: boolean };
   vmailUser?: boolean;
   publicIp?: string;
   publicIpOverride?: string;
@@ -137,7 +138,11 @@ export function EmailPage() {
         body: JSON.stringify({ to: wmTo.trim(), subject: wmSubject.trim() || "(no subject)", body: wmBody }),
       });
       if (res.bounced) {
-        p.toast("Mail bounced by remote server", res.reason || `${webmailBox.address} → ${wmTo.trim()}`, "bad");
+        const r = res.reason || "";
+        const authHint = /not authorized|NotAuthorized|550-5\.7\.1|550-5\.7\.26|spf|dkim/i.test(r)
+          ? " — pehle DNS Push karke SPF sahi karo; phir bhi aaye to SMTP Relay (Brevo free) lagao, us IP se direct mail Gmail nahi lega."
+          : "";
+        p.toast("Mail bounced by remote server", `${r.length > 260 ? `${r.slice(0, 260)}…` : r || `${webmailBox.address} → ${wmTo.trim()}`}${authHint}`, "bad");
       } else if (res.deferred) {
         // Accepted into the local queue but NOT delivered — say so plainly
         // (this used to show a green "sent" while mail sat stuck forever).
@@ -542,6 +547,7 @@ export function EmailPage() {
               <KV k="DKIM Signing" v={mailStatus ? (mailStatus.dkimSigning ? "on (milter)" : "OFF — outgoing unsigned") : "—"} />
               <KV k="Mail Transport" v={mailStatus ? (mailStatus.virtualTransport || "(empty — direct Maildir)") : "—"} mono />
               <KV k="Maildir Perms" v={!mailStatus ? "—" : !mailStatus.vmailUser ? "—" : mailStatus.maildirPermsOk ? "vmail ✓" : "BLOCKED (root-owned)"} />
+              <KV k="PTR (rDNS)" v={!mailStatus ? "—" : mailStatus.ptr?.present ? `${mailStatus.ptr.name}${mailStatus.ptr.resolvesToIp ? "" : " (IP par wapas nahi)"}` : "missing — Gmail direct reject karega"} mono />
               <KV k="Outbound :25" v={!mailStatus ? "—" : mailStatus.relay?.configured ? "via relay (587)" : mailStatus.outboundPort25 === null ? "…" : mailStatus.outboundPort25 ? "reachable" : "BLOCKED"} />
               <KV k="Public IP (MX/SPF)" v={mailStatus?.publicIp || serverIp} mono />
               <KV k="SMTP Relay" v={mailStatus?.relay?.configured ? `${mailStatus.relay.provider} (${mailStatus.relay.host})` : "Direct"} />
@@ -682,6 +688,12 @@ export function EmailPage() {
                         : "Postfix queue me hai"}
                     </p>
                     {testResult.reason && <p className="font-mono text-[11px] text-fg-3 break-words">{testResult.reason}</p>}
+                    {/550|not authorized|NotAuthorized|spf|dkim/i.test(testResult.reason || "") && !mailStatus?.relay?.configured && (
+                      <div className="pt-1 space-y-1.5">
+                        <p className="text-fg-2">Gmail is IP ko authorized sender nahi maan raha (SPF/PTR check). Pehle <span className="font-semibold text-fg">1-Click Push DNS Records</span> se SPF sahi karo aur <span className="font-semibold text-fg">DKIM Signing on</span> dekho. Agar PTR missing hai ya bounce phir bhi aaye, to direct delivery is IP se nahi hogi — <span className="font-semibold text-fg">SMTP Relay</span> hi rasta hai (Brevo free tier, 2 minute setup).</p>
+                        {!isSubuser && <Button size="sm" variant="outline" icon={Send} onClick={() => setRelayOpen(true)}>Configure SMTP Relay</Button>}
+                      </div>
+                    )}
                   </>
                 )}
               </div>

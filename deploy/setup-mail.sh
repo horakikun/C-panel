@@ -32,7 +32,21 @@ PHP_SOCK="/run/php/php${PHP_VER}-fpm.sock"
 systemctl enable --now "php${PHP_VER}-fpm" >/dev/null 2>&1 || true
 
 # ── 2. Mail stack packages: Postfix + Dovecot + OpenDKIM + Rspamd ──────────
-MAILNAME="$(hostname -f 2>/dev/null || echo mail.local)"
+MAILNAME="$(hostname -f 2>/dev/null || true)"
+# HELO/myhostname must be an FQDN — Gmail rejects bare hostnames ("horaki").
+# On LXC, hostname -f often returns a bare word; derive mail.<domain> from
+# the first existing mailbox instead (re-runs after mailboxes exist).
+if [[ "$MAILNAME" != *.* ]]; then
+  FIRST_DOM="$(awk -F'[@:]' 'NF>1 {print $2}' "$DOVECOT_USERS" 2>/dev/null | grep -v '^$' | head -1 || true)"
+  if [[ -n "$FIRST_DOM" ]]; then
+    MAILNAME="mail.${FIRST_DOM}"
+  elif [[ -n "$MAILNAME" ]]; then
+    MAILNAME="${MAILNAME}.localdomain"
+  else
+    MAILNAME="mail.localdomain"
+  fi
+fi
+grep -q " ${MAILNAME}$" /etc/hosts 2>/dev/null || echo "127.0.1.1 ${MAILNAME} $(hostname 2>/dev/null | awk '{print $1}')" >> /etc/hosts || true
 MAIL_IP="$(hostname -I 2>/dev/null | awk '{for(i=1;i<=NF;i++) if ($i !~ /^127\./) {print $i; exit}}')"
 debconf-set-selections <<DEBCONF
 postfix postfix/main_mailer_type select Internet Site
@@ -216,6 +230,7 @@ if command -v postconf >/dev/null 2>&1; then
   postconf -e "inet_interfaces = all"
   postconf -e "inet_protocols = ipv4"
   postconf -e "mydestination = localhost.localdomain, localhost, \$myhostname"
+  postconf -e "myhostname = ${MAILNAME}"
   postconf -e "smtpd_sasl_type = dovecot"
   postconf -e "smtpd_sasl_path = private/auth"
   postconf -e "smtpd_sasl_auth_enable = yes"

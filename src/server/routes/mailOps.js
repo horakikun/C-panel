@@ -633,6 +633,19 @@ function ensurePostfixLmtpTransport(notes, domains = [], rspamdEnabled = false) 
     if (ensureMaildirPermissions(notes, panelDomains)) changed = true;
   } catch { /* ignore */ }
 
+  // 8) HELO identity: Gmail rejects mail whose HELO is not a resolving FQDN
+  //    (common on LXC where hostname is a bare word like "horaki"). Pin
+  //    myhostname to mail.<panel-domain> when it has no dot.
+  try {
+    const mh = postconfGet('myhostname') || '';
+    if (mh && !mh.includes('.') && panelDomains.length) {
+      const want = `mail.${panelDomains[0]}`;
+      postconfSet('myhostname', want);
+      changed = true;
+      if (notes) notes.push(`Fixed Postfix myhostname/HELO ("${mh}" -> ${want}) — Gmail rejects non-FQDN HELO`);
+    }
+  } catch { /* ignore */ }
+
   if (changed) {
     spawnSync('systemctl', ['reload', 'postfix'], { timeout: 5000 });
     spawnSync('postqueue', ['-f'], { timeout: 10000 }); // retry mail stuck behind broken routing
@@ -963,6 +976,20 @@ export function registerMailRoutes(app, { requireAuth, loadState, saveState, get
       const vGid = Number(execFileSync('id', ['-g', 'vmail'], { encoding: 'utf8', timeout: 3000 }).trim());
       maildirPermsOk = st.uid === vUid || (st.gid === vGid && (st.mode & 0o050) === 0o050) || (st.mode & 0o005) === 0o005;
     } catch { /* vmail/root missing */ }
+    // PTR (reverse DNS): Gmail heavily penalizes/rejects mail from IPs
+    // without forward-confirmed PTR. We cannot set PTR from the panel
+    // (that's the VPS provider's job), but we can show the truth so the
+    // admin knows when an SMTP relay is the only reliable path.
+    let ptr = { present: false, name: null, resolvesToIp: false };
+    try {
+      const names = await dnsWithTimeout(() => dns.reverse(effectiveIp));
+      if (Array.isArray(names) && names.length) {
+        const name = String(names[0]).replace(/\.$/, '');
+        const back = await dnsWithTimeout(() => dns.resolve4(name));
+        ptr = { present: true, name, resolvesToIp: Array.isArray(back) && back.includes(effectiveIp) };
+      }
+    } catch { /* keep defaults */ }
+
     let milterChain = '';
     try { milterChain = postconfGet('smtpd_milters') || ''; } catch { /* ignore */ }
 
@@ -993,6 +1020,7 @@ export function registerMailRoutes(app, { requireAuth, loadState, saveState, get
       routingOk,
       maildirPermsOk,
       milterChain,
+      ptr,
       vmailUser,
       publicIp: effectiveIp,
       publicIpOverride: state.mailPublicIp || '',
